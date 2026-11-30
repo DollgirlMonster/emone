@@ -20,7 +20,7 @@ struct NetworkIconTests {
 
     @Test func everyStepMovesEveryLayerAndStaysInBounds() {
         var generator = SplitMix(state: 7)
-        var previous = NetworkIcon.Path.resting
+        var previous = NetworkIcon.Path([1, 2, 0])
         var seen: Set<[Int]> = []
         for _ in 0..<200 {
             let next = NetworkIcon.randomPath(after: previous, using: &generator)
@@ -37,20 +37,14 @@ struct NetworkIconTests {
         #expect(seen.count >= 12)
     }
 
-    @Test func theRestingPathIsInsideTheNetwork() {
-        for (index, node) in NetworkIcon.Path.resting.nodes.enumerated() {
-            #expect(NetworkIcon.layers[index].ys.indices.contains(node))
-        }
-    }
-
     @Test func theImageIsAMenuBarSizedTemplate() {
-        let running = NetworkIcon.image(lit: .resting)
-        let stopped = NetworkIcon.image(lit: nil)
-        #expect(running.isTemplate)
-        #expect(stopped.isTemplate)
-        #expect(running.size == NSSize(width: 18, height: 18))
-        #expect(running.accessibilityDescription == "emone running")
-        #expect(stopped.accessibilityDescription == "emone stopped")
+        let generating = NetworkIcon.image(lit: NetworkIcon.Path([1, 2, 0]))
+        let idle = NetworkIcon.image(lit: nil)
+        #expect(generating.isTemplate)
+        #expect(idle.isTemplate)
+        #expect(generating.size == NSSize(width: 18, height: 18))
+        #expect(generating.accessibilityDescription == "emone generating")
+        #expect(idle.accessibilityDescription == "emone idle")
     }
 }
 

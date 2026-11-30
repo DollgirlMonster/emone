@@ -2,9 +2,9 @@ import AppKit
 import Foundation
 
 /// The menu bar icon: a three-layer network (3, 4 and 2 nodes) in two tones,
-/// full ink and 40% ink. Running lights one path through it in full ink; while
-/// the server generates, a new random path is lit on every step; stopped
-/// leaves the whole network at 40%.
+/// full ink and 40% ink. While the server generates, a new random path is lit
+/// in full ink on every step; when it is not generating, nothing is lit and the
+/// whole network sits at 40%.
 ///
 /// The image is a template image, so macOS tints it for light and dark menu
 /// bars and keeps the two tones as alpha.
@@ -23,9 +23,6 @@ public enum NetworkIcon {
         public init(_ nodes: [Int]) {
             self.nodes = nodes
         }
-
-        /// The path a running, idle server shows.
-        public static let resting = Path([1, 2, 0])
     }
 
     /// A random path that shares no node with `previous`, so each step visibly
@@ -42,7 +39,7 @@ public enum NetworkIcon {
     }
 
     /// The icon at menu bar size. `lit` is the path to light; `nil` draws the
-    /// stopped state, everything at 40%.
+    /// idle state, everything at 40%.
     public static func image(lit: Path?, pointSize: Double = 18) -> NSImage {
         let size = NSSize(width: pointSize, height: pointSize)
         let image = NSImage(size: size, flipped: true) { _ in
@@ -50,7 +47,7 @@ public enum NetworkIcon {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = lit == nil ? "emone stopped" : "emone running"
+        image.accessibilityDescription = lit == nil ? "emone idle" : "emone generating"
         return image
     }
 
