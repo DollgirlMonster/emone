@@ -389,6 +389,16 @@ struct ServerArgumentTests {
         #expect(arguments.thinkingMode == .off)
     }
 
+    @Test func theMenuBarItemIsOnUnlessTurnedOff() throws {
+        let plain = try ServerArguments.parse(["--model", "model.gturbo"], environment: [:])
+        #expect(plain.menuBar)
+        // Valueless: it must not swallow the flag after it.
+        let off = try ServerArguments.parse(
+            ["--model", "model.gturbo", "--no-menu-bar", "--port", "9999"], environment: [:])
+        #expect(!off.menuBar)
+        #expect(off.port == 9999)
+    }
+
     @Test func parsesThePromptCacheMemoryTTL() throws {
         let arguments = try ServerArguments.parse(
             ["--model", "model.gturbo", "--prompt-cache-memory-ttl-seconds", "600"],

@@ -92,12 +92,12 @@ record is [`docs/m1-prefill-spike.md`](docs/m1-prefill-spike.md).
   cached prefix after a system-prompt edit. `--prompt-cache-memory-ttl-seconds`
   releases idle RAM snapshots, and `GET /v1/prefill-progress` reports prefill
   progress.
-- **Menu bar status item.** `swift run -c release emone-menubar` (or
-  `.build/release/emone-menubar --port <n>`; default `EMONE_PORT`, else 8089)
-  puts a network icon in the menu bar: dim when the server is stopped, one lit
-  path when it is up, a new random path each step while it generates. Its menu
-  can show tok/s and memory beside the icon. It reads the server's new
-  `GET /v1/status` and changes nothing.
+- **Menu bar status item.** `EmoneServer` puts a network icon in the menu bar
+  when it runs in a desktop session: one path lit while it is up, a new random
+  path each step while it generates, and nothing once it exits. Its menu can
+  show tok/s and memory beside the icon, and Quit stops the server as Ctrl-C
+  does. `--no-menu-bar` turns it off; over SSH or under launchd it is not
+  shown. `GET /v1/status` reports the same numbers over HTTP.
 - **Measurement tools.** `tools/m1_spike.sh` builds, tests and runs
   interleaved A/B prefill arms, reporting GPU work in gigacycles.
   `EmoneCLI --score` and `tools/prefill_surprisal_ab.sh` run the paired

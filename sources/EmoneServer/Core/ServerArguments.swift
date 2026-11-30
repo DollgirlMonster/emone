@@ -75,6 +75,10 @@ public struct ServerArguments: Equatable, Sendable {
     /// `--live-trace-log`: where the full log goes while the view owns the
     /// terminal. Nil means the default path.
     public let liveTraceLogPath: String?
+    /// The menu bar status item: on unless `--no-menu-bar`. It is only shown
+    /// when the process runs in a logged-in desktop session; over SSH or under
+    /// launchd without one the server runs exactly as before.
+    public let menuBar: Bool
 
     /// The server-wide level, however it was spelled: `--reasoning` wins,
     /// otherwise `--thinking` and `--reasoning-effort` say the same thing.
@@ -248,6 +252,13 @@ public struct ServerArguments: Equatable, Sendable {
                                  server log while the view is up (default
                                  ~/Library/Logs/Emone/server-live-trace.log,
                                  appended, owner-only).
+          --no-menu-bar          Do not show the menu bar status item. By default the
+                                 server shows one when it runs in a desktop session:
+                                 a network icon with one path lit while it is up and
+                                 a new random path each step while it generates. Its
+                                 menu can show tok/s and memory beside the icon, and
+                                 Quit stops the server as Ctrl-C does. Without a
+                                 desktop session (SSH, launchd) nothing is shown.
           --help                 Show this help.
         """
 
@@ -297,6 +308,7 @@ public struct ServerArguments: Equatable, Sendable {
         var reasoningLevel: ReasoningLevel?
         var liveTrace = false
         var liveTraceLogPath: String?
+        var menuBar = true
         // Tracked apart from the values, which the environment can also set:
         // only flags typed next to --reasoning conflict with it.
         var thinkingWasSet = false
@@ -330,6 +342,11 @@ public struct ServerArguments: Equatable, Sendable {
             }
             if flag == "--live-trace" {
                 liveTrace = true
+                index += 1
+                continue
+            }
+            if flag == "--no-menu-bar" {
+                menuBar = false
                 index += 1
                 continue
             }
@@ -597,7 +614,8 @@ public struct ServerArguments: Equatable, Sendable {
             catalogOnly: catalogOnly,
             reasoningLevel: reasoningLevel,
             liveTrace: liveTrace,
-            liveTraceLogPath: liveTraceLogPath)
+            liveTraceLogPath: liveTraceLogPath,
+            menuBar: menuBar)
     }
 }
 
