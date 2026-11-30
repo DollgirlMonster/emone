@@ -1746,6 +1746,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                         case .prefill:
                             break
                         case .token(_, let tokenID, let delta):
+                            DecodeRateMonitor.token(generation: progressGeneration)
                             publish(try state.decoder.consume(tokenID: tokenID, delta: delta), true)
                         case .tail(let text):
                             publish(try state.decoder.consumeTail(text), false)

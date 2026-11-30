@@ -79,6 +79,10 @@ extension ServerHTTPHandler {
             // Coarse progress of the in-flight generation, so a client can
             // draw a bar through a long prompt that produces no tokens yet.
             writeCodable(context, status: .ok, PrefillProgressMonitor.snapshot)
+        case (.GET, "/v1/status"):
+            // Up, generating or idle, decode speed and footprint, for a
+            // status display (the menu bar item) that must not touch the model.
+            writeCodable(context, status: .ok, ServerStatusReport.current(model: modelID))
         case (.HEAD, "/health"), (.HEAD, "/v1/models"):
             // S28: HEAD is answered with headers only.
             writeHeadOnly(context, status: .ok)
@@ -137,7 +141,7 @@ extension ServerHTTPHandler {
             }
             handleSystemOne(body: body, context: context)
         case (_, "/health"), (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/responses"),
-            (_, "/v1/responses/compact"), (_, "/v1/prefill-progress"),
+            (_, "/v1/responses/compact"), (_, "/v1/prefill-progress"), (_, "/v1/status"),
             (_, "/v1/models/unload"), (_, "/v1/messages"), (_, "/v1/messages/count_tokens"),
             (_, "/v1/systemone"):
             writeRequestError(
