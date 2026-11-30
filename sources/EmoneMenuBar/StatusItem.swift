@@ -5,8 +5,8 @@ import Foundation
 /// emone's menu bar status item, hosted inside the server process.
 ///
 /// It reads the server's state through `activity` (in-process, no HTTP),
-/// lights one path through the network icon while the server is up, lights a
-/// new random path on every step while it generates, and can show decode speed
+/// lights a new random path through the network icon on every step while the
+/// server generates, lights nothing while it does not, and can show decode speed
 /// and memory beside the icon. Quit asks the server to shut down the way
 /// Ctrl-C does. It never touches the model.
 @MainActor
@@ -19,7 +19,8 @@ public final class StatusItem: NSObject {
     private let activity: @MainActor () -> ServerActivity
     private let onQuit: @MainActor () -> Void
     private var current: ServerActivity
-    private var path = NetworkIcon.Path.resting
+    /// The lit path; `nil` while the server is not generating.
+    private var path: NetworkIcon.Path?
     private var generator = SystemRandomNumberGenerator()
     private let headerItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let readoutItem = NSMenuItem(
@@ -73,6 +74,11 @@ public final class StatusItem: NSObject {
                 let next = activity()
                 if next != current {
                     current = next
+                    if current.generating, path == nil {
+                        path = NetworkIcon.randomPath(after: nil, using: &generator)
+                    } else if !current.generating {
+                        path = nil
+                    }
                     render()
                 }
             }
@@ -107,8 +113,6 @@ public final class StatusItem: NSObject {
     }
 
     @objc private func quit() {
-        // Dimmed while the server drains, so the click visibly took.
-        item.button?.image = NetworkIcon.image(lit: nil)
         onQuit()
     }
 

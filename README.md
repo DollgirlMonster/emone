@@ -93,8 +93,8 @@ record is [`docs/m1-prefill-spike.md`](docs/m1-prefill-spike.md).
   releases idle RAM snapshots, and `GET /v1/prefill-progress` reports prefill
   progress.
 - **Menu bar status item.** `EmoneServer` puts a network icon in the menu bar
-  when it runs in a desktop session: one path lit while it is up, a new random
-  path each step while it generates, and nothing once it exits. Its menu can
+  when it runs in a desktop session: the network unlit while it is idle, a new
+  random path each step while it generates, and nothing once it exits. Its menu can
   show tok/s and memory beside the icon, and Quit stops the server as Ctrl-C
   does. `--no-menu-bar` turns it off; over SSH or under launchd it is not
   shown. `GET /v1/status` reports the same numbers over HTTP.

@@ -44,7 +44,7 @@ The **one** exception is the menu bar status item (`sources/EmoneMenuBar/`,
 approved by reese 2026-11-30), and it is part of `EmoneServer` itself, not a
 companion app: the server shows it when it runs in a desktop session, and it goes
 away when the server exits. It is a status light, not a front end: a template
-network icon with one path lit while the server is up, a new random path each
+network icon with nothing lit while the server is idle, a new random path each
 step while it generates, optional tok/s and memory beside it, and Quit, which
 stops the server the way Ctrl-C does. It reads the server's own monitors in
 process. Over SSH or under launchd with no desktop session, or with
