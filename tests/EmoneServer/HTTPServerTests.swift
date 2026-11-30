@@ -569,6 +569,27 @@ struct HTTPServerTests {
         try await server.shutdown()
     }
 
+    @Test func statusIsReadableAndGETOnly() async throws {
+        let server = EmoneHTTPServer(
+            modelID: "test-model", queueLimit: 1,
+            backend: ScriptedServerBackend())
+        let channel = try await server.start(port: 0)
+        let port = try #require(channel.localAddress?.port)
+        let (data, response) = try await URLSession.shared.data(
+            from: try localURL(port: port, "/v1/status"))
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        let report = try JSONDecoder().decode(ServerStatusReport.self, from: data)
+        #expect(report.status == "ok")
+        #expect(report.model == "test-model")
+        #expect((report.memoryBytes ?? 0) > 0)
+
+        var post = URLRequest(url: try localURL(port: port, "/v1/status"))
+        post.httpMethod = "POST"
+        let (_, refused) = try await URLSession.shared.data(for: post)
+        #expect((refused as? HTTPURLResponse)?.statusCode == 405)
+        try await server.shutdown()
+    }
+
     @Test func pipelinedStreamingThenHealthResponsesRemainOrdered() async throws {
         let backend = PipelinedRequestBackend()
         let server = EmoneHTTPServer(
