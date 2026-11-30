@@ -45,6 +45,10 @@ let package = Package(
         // drives a group of DeepSeek Harness instances, so it is an operator tool
         // and not part of the engine users install.
         .executable(name: "ttlanmanager", targets: ["EmoneFleet"]),
+        // The menu bar status item: watches the loopback server's `/v1/status`
+        // and nothing else. Optional, like ttlanmanager not in `release.sh`'s
+        // PRODUCTS, and the server never depends on it.
+        .executable(name: "emone-menubar", targets: ["EmoneMenuBar"]),
     ],
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
@@ -227,6 +231,26 @@ let package = Package(
             name: "EmoneFleet",
             dependencies: ["EmoneFleetCore"],
             path: "sources/EmoneFleet/Command",
+            swiftSettings: emoneLanguageStandard
+        ),
+        // The menu bar item: Core holds the icon, the status decoding and the
+        // arguments so they are testable without a menu bar; Command is the
+        // AppKit shell. Links nothing from the engine.
+        .target(
+            name: "EmoneMenuBarCore",
+            path: "sources/EmoneMenuBar/Core",
+            swiftSettings: emoneLanguageStandard
+        ),
+        .executableTarget(
+            name: "EmoneMenuBar",
+            dependencies: ["EmoneMenuBarCore"],
+            path: "sources/EmoneMenuBar/Command",
+            swiftSettings: emoneLanguageStandard
+        ),
+        .testTarget(
+            name: "EmoneMenuBarTests",
+            dependencies: ["EmoneMenuBarCore"],
+            path: "tests/EmoneMenuBar/Core",
             swiftSettings: emoneLanguageStandard
         ),
         .testTarget(

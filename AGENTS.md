@@ -40,21 +40,31 @@ surface to build, keep in step with every engine feature, and support, and it wa
 removed for exactly that reason. Do not add one back, and do not take on work that
 only a GUI needs.
 
+The **one** exception is the menu bar status item, `emone-menubar`
+(`sources/EmoneMenuBar/`, approved by reese 2026-11-30). It is a status light,
+not a front end: a template icon that shows running or stopped (a random path
+through the network icon animates while the server generates) and, optionally,
+tok/s and memory beside it. It only reads the loopback server's `GET /v1/status`
+(falling back to `/health`), never starts, stops or configures the server, and
+the server never depends on it. Keep it that way: no chat, no settings window, no
+model controls in it.
+
 The **one** sanctioned convenience is a client we merely install and configure, not
 build: `tools/dsh_local.sh` sets up a pinned, private DeepSeek Harness under
 `~/.emone` and the launcher's `--web` opens it in the browser, so a user who
 wants a window gets one already pointed at their model. It is upstream's code with
 our plugin, isolated from any DeepSeek Harness the user runs, and it is a client of
 the loopback server like Zed or `curl` — not a front end this repository maintains.
-Keep it that way: no forking the harness, no GUI code in this tree, and nothing
-here may depend on a window existing.
+Keep it that way: no forking the harness, no GUI code in this tree beyond the
+menu bar status item, and nothing here may depend on a window existing.
 
 ## Layout and commands
 
 `sources/` holds one directory per SwiftPM target. `sources/Emone/` is the
 runtime; `sources/EmoneFormat/` plus `sources/EmoneKernelsC/` are its
 format types and C kernels. `sources/EmoneRepack/`, `sources/EmoneCLI/` and
-`sources/EmoneServer/` hold the installer, CLI and loopback server.
+`sources/EmoneServer/` hold the installer, CLI and loopback server. `sources/EmoneMenuBar/` is the
+menu bar status item.
 `sources/EmoneMemory/` and `sources/ContinuityCore/` are persistent
 agent memory, `sources/EmoneMemoryTool/` inspects it, and
 `sources/EmoneBench/` plus `sources/EmoneValidation/` are the benchmark
