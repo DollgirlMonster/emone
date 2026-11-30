@@ -5,6 +5,7 @@ import Foundation
 // relying on EmoneServerCore re-exporting it.
 import Emone
 import EmoneLiveTrace
+import EmoneMenuBar
 import EmoneMemory
 import EmoneServerCore
 
@@ -270,7 +271,24 @@ do {
     }
 
     ServerLiveTrace.current?.open()
-    _ = await signals.wait()
+    // The menu bar status item lives in this process: shown in a desktop
+    // session unless --no-menu-bar, and gone when the server exits. Its Quit
+    // sends this process SIGTERM, so it shuts down exactly as Ctrl-C does.
+    if arguments.menuBar, StatusItem.desktopSessionAvailable {
+        let modelID = facts.modelID
+        let statusItem = StatusItem(
+            activity: {
+                let report = ServerStatusReport.current(model: modelID)
+                return ServerActivity(
+                    model: report.model, generating: report.phase != .idle,
+                    tokensPerSecond: report.tokensPerSecond, memoryBytes: report.memoryBytes)
+            },
+            onQuit: { _ = kill(getpid(), SIGTERM) })
+        StatusItem.runEventLoop(until: { _ = await signals.wait() })
+        withExtendedLifetime(statusItem) {}
+    } else {
+        _ = await signals.wait()
+    }
     // The view first: it hides the cursor and owns stdout and stderr, and
     // shutdown has things to say. Closing is what a Ctrl-C or SIGTERM must do.
     ServerLiveTrace.shutdown()

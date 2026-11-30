@@ -40,14 +40,17 @@ surface to build, keep in step with every engine feature, and support, and it wa
 removed for exactly that reason. Do not add one back, and do not take on work that
 only a GUI needs.
 
-The **one** exception is the menu bar status item, `emone-menubar`
-(`sources/EmoneMenuBar/`, approved by reese 2026-11-30). It is a status light,
-not a front end: a template icon that shows running or stopped (a random path
-through the network icon animates while the server generates) and, optionally,
-tok/s and memory beside it. It only reads the loopback server's `GET /v1/status`
-(falling back to `/health`), never starts, stops or configures the server, and
-the server never depends on it. Keep it that way: no chat, no settings window, no
-model controls in it.
+The **one** exception is the menu bar status item (`sources/EmoneMenuBar/`,
+approved by reese 2026-11-30), and it is part of `EmoneServer` itself, not a
+companion app: the server shows it when it runs in a desktop session, and it goes
+away when the server exits. It is a status light, not a front end: a template
+network icon with one path lit while the server is up, a new random path each
+step while it generates, optional tok/s and memory beside it, and Quit, which
+stops the server the way Ctrl-C does. It reads the server's own monitors in
+process. Over SSH or under launchd with no desktop session, or with
+`--no-menu-bar`, nothing is shown and the server runs headless exactly as
+before. Keep it that way: no chat, no settings window, no model controls in it,
+and never a second executable.
 
 The **one** sanctioned convenience is a client we merely install and configure, not
 build: `tools/dsh_local.sh` sets up a pinned, private DeepSeek Harness under
@@ -63,8 +66,8 @@ menu bar status item, and nothing here may depend on a window existing.
 `sources/` holds one directory per SwiftPM target. `sources/Emone/` is the
 runtime; `sources/EmoneFormat/` plus `sources/EmoneKernelsC/` are its
 format types and C kernels. `sources/EmoneRepack/`, `sources/EmoneCLI/` and
-`sources/EmoneServer/` hold the installer, CLI and loopback server. `sources/EmoneMenuBar/` is the
-menu bar status item.
+`sources/EmoneServer/` hold the installer, CLI and loopback server;
+`sources/EmoneMenuBar/` is the server's menu bar status item.
 `sources/EmoneMemory/` and `sources/ContinuityCore/` are persistent
 agent memory, `sources/EmoneMemoryTool/` inspects it, and
 `sources/EmoneBench/` plus `sources/EmoneValidation/` are the benchmark

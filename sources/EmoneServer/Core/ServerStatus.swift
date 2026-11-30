@@ -2,10 +2,9 @@ import Emone
 import Foundation
 import Synchronization
 
-/// What `GET /v1/status` answers: enough for a status display (the menu bar
-/// item in `sources/EmoneMenuBar`) to show that the server is up, whether it is
-/// generating, and how fast and how large it is, without sending a request
-/// that touches the model.
+/// What `GET /v1/status` answers, and what the in-process menu bar item
+/// (`sources/EmoneMenuBar`) reads: whether the server is generating, and how
+/// fast and how large it is, without touching the model.
 public struct ServerStatusReport: Sendable, Codable, Equatable {
     public var status: String
     public var model: String
@@ -35,7 +34,7 @@ public struct ServerStatusReport: Sendable, Codable, Equatable {
     }
 
     /// The report for this process right now.
-    static func current(model: String) -> ServerStatusReport {
+    public static func current(model: String) -> ServerStatusReport {
         let footprint = ProcessMemory.physFootprintMiB()
         return ServerStatusReport(
             status: "ok", model: model,
