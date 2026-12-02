@@ -67,31 +67,41 @@ public final class StatusItem: NSObject {
         start()
     }
 
+    /// Run-loop timers, not tasks: the server's top-level code is itself a
+    /// main-actor job that blocks inside `NSApplication.run()`, so main-actor
+    /// tasks queued behind it never start. Timers fire from the run loop.
     private func start() {
-        Task {
-            while true {
-                try? await Task.sleep(for: Self.refreshInterval)
-                let next = activity()
-                if next != current {
-                    current = next
-                    if current.generating, path == nil {
-                        path = NetworkIcon.randomPath(after: nil, using: &generator)
-                    } else if !current.generating {
-                        path = nil
-                    }
-                    render()
-                }
-            }
+        let refresh = Timer(timeInterval: Self.seconds(Self.refreshInterval), repeats: true) {
+            [weak self] _ in MainActor.assumeIsolated { self?.refresh() }
         }
-        Task {
-            while true {
-                try? await Task.sleep(for: Self.stepInterval)
-                if current.generating {
-                    path = NetworkIcon.randomPath(after: path, using: &generator)
-                    render()
-                }
-            }
+        let step = Timer(timeInterval: Self.seconds(Self.stepInterval), repeats: true) {
+            [weak self] _ in MainActor.assumeIsolated { self?.step() }
         }
+        // `.common` so they keep firing while the menu is open.
+        RunLoop.main.add(refresh, forMode: .common)
+        RunLoop.main.add(step, forMode: .common)
+    }
+
+    static func seconds(_ duration: Duration) -> TimeInterval {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+    }
+
+    private func refresh() {
+        let next = activity()
+        guard next != current else { return }
+        current = next
+        if current.generating, path == nil {
+            path = NetworkIcon.randomPath(after: nil, using: &generator)
+        } else if !current.generating {
+            path = nil
+        }
+        render()
+    }
+
+    private func step() {
+        guard current.generating else { return }
+        path = NetworkIcon.randomPath(after: path, using: &generator)
+        render()
     }
 
     private func render() {
@@ -117,22 +127,31 @@ public final class StatusItem: NSObject {
     }
 
     /// Runs AppKit's event loop on the main thread, which the status item needs
-    /// for its menu, until `until` returns. Other main-actor work keeps running
-    /// inside the loop, which drains the main queue.
+    /// for its menu, until `until` returns. The wait runs off the main actor,
+    /// because the caller's main-actor job is the one blocked in the loop; the
+    /// stop is handed to the run loop directly for the same reason.
     public static func runEventLoop(until wait: @escaping @Sendable () async -> Void) {
-        let application = NSApplication.shared
-        Task { @MainActor in
+        Task.detached {
             await wait()
-            application.stop(nil)
-            // `stop` takes effect after the next event; post one so the loop
-            // returns now rather than on the next mouse move.
-            if let wake = NSEvent.otherEvent(
-                with: .applicationDefined, location: .zero, modifierFlags: [],
-                timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
-            {
-                application.postEvent(wake, atStart: true)
+            let main = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated { stopEventLoop() }
             }
+            CFRunLoopWakeUp(main)
         }
-        application.run()
+        NSApplication.shared.run()
+    }
+
+    private static func stopEventLoop() {
+        let application = NSApplication.shared
+        application.stop(nil)
+        // `stop` takes effect after the next event; post one so the loop
+        // returns now rather than on the next mouse move.
+        if let wake = NSEvent.otherEvent(
+            with: .applicationDefined, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
+        {
+            application.postEvent(wake, atStart: true)
+        }
     }
 }
