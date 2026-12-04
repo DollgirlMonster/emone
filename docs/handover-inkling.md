@@ -407,3 +407,78 @@ Python suites are not in CI yet; add them to the converter gate in `ci.yml`
 before this merges.
 
     cd benchmark && python3 -m unittest test_inkling2_ref test_inkling2_layer_ref test_inkling2_model test_inkling2_tensors test_prepare_inkling2
+
+reese ran `--plan` on the real checkpoint on the Mac (65e16ec7):
+`checkpoint matches the plan: 792 output tensors in 25 files, 18.89 GB`. That
+settles the header question: every tensor the plan names is there with the
+planned dtype and one of the accepted shapes, nothing else is in the text
+model, and the MXFP8 scales are stored one per 32 along a row (the square
+[32, 32] block the quant config names would have failed the shape check).
+`--plan` also read every packed expert's bytes, so the real NVFP4 scales are
+finite and nonnegative and the MXFP8 weights carry no NaN. It does not say
+which of llama.cpp's alternative shapes the file uses for the convs and the
+clip scales; the converter writes the same snapshot from either.
+
+### 2026-12-04: no `.gturbo` for now, and a numpy forward (cloud session)
+
+**Decision: the snapshot is the install, and there is no `.gturbo` stage
+yet.** Reasons, any of which reese can overrule:
+
+- Inkling reads about 2.8 GB of weights per token, so it has to be resident;
+  streaming experts from SSD, which is what the packed-expert layout is for,
+  would make decode SSD-bound. 18.89 GB fits a 64 GB M1 Max.
+- `GTurboPackedExpertsLayoutV1` has one `expertStride` for every layer. An
+  NVFP4 expert is about 4.5 MB and an MXFP8 one about 8.2 MB, so one stride
+  pads the 20 NVFP4 layers by about 9.5 GB.
+- `GTurboManifestV1` and its validator are Qwen-shaped (RoPE thetas, a
+  `fullAttentionLayerMask`, sub-tensor dtypes `U32`/`BF16` only). Fitting
+  Inkling in means changing format code every Qwen install reads, on a branch
+  meant not to touch them.
+
+What the snapshot lacks, against a `.gturbo`, is the verified-install
+receipt. `inkling2.json` now records each output file's size and sha256 (the
+converter hashes as it writes), so a loader can check them; binding to the
+install path, as the receipt does, is not done. Revisit `.gturbo` if a 32 GB
+Mac or SSD streaming becomes a goal.
+
+**`benchmark/inkling2_forward.py`**: decode over a snapshot, one token at a
+time, with every cache slot's KV and conv state. It executes
+`inkling2_model.schedule` as written (each visit reads the states the
+schedule names) and builds each visit from the tested references; the module
+docstring lists the wiring inside a visit, transcribed from llama.cpp's
+`build_layer`. Big products in float32 from bfloat16 widened once, small ops
+in float64, experts dequantized when chosen and kept in a bounded cache. The
+loop controllers map `attn` to Q, `k`, `v`, `mlp` to the FFN, which was
+checked against llama.cpp's `gguf-py/gguf/tensor_mapping.py` this time, not
+assumed.
+
+    python3 benchmark/inkling2_forward.py --snapshot DIR --tokens 791,6037,328 --generate 8
+    python3 benchmark/inkling2_forward.py --snapshot DIR --prompt "..."   # needs `tokenizers`
+
+Tests (`test_inkling2_forward.py`): one visit of each kind there is (local or
+global, block start or not, first pass or looped; a global layer never starts
+a block, so six kinds) at position 1, and four at position 10 (past the
+8-key window and the 8-row relative extent), each recomputed from the
+checkpoint's own tensors under their checkpoint names with the converter's
+transforms done by hand; the logits likewise; every slot visited once per
+token; and a snapshot whose files disagree with `inkling2.json` refused. The
+synthetic config sets `log_scaling_n_floor` to 1 so `tau` matters from
+position 1 (the real floor is 8192). Thirteen deliberate bugs in the forward
+each fail the suite. That holds this forward to an independent reading of
+the same llama.cpp source by the same author; **only a run on the real
+weights against llama.cpp shows the reading is right**. That run is the next
+check: same token ids into both, compare the greedy tokens and the top
+logits. Measured here at full size: one NVFP4 `w13` dequantizes in 0.07 s and
+the unembedding product takes 0.06 s, so the first tokens cost tens of
+seconds; the bfloat16 weights widen to about 6.4 GB of float32 and 128 cached
+experts take about 4 GB (both sizes counted from shapes, not measured).
+
+Also in this commit: every Inkling Python file is now `ruff format`ted and
+`ruff check` clean, which the repository's python gate requires and none of
+them were. Formatting changed no fixture (regenerated, no diff).
+
+Next: the Swift loader (open a snapshot, check sizes and hashes, map the
+files into Metal buffers by tensor), then the Swift layer forward held to
+`inkling2_forward` on the synthetic snapshot.
+
+    cd benchmark && python3 -m unittest test_inkling2_ref test_inkling2_layer_ref test_inkling2_model test_inkling2_tensors test_prepare_inkling2 test_inkling2_forward

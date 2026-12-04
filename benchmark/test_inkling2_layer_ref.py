@@ -48,8 +48,11 @@ class LogScaleTest(unittest.TestCase):
 
     def test_by_hand(self):
         # (pos + 1) / floor = e  ->  1 + alpha
-        self.assertAlmostEqual(ref.log_scale(int(np.e * 1000) - 1, 1000, 0.25),
-                               1 + 0.25 * np.log(int(np.e * 1000) / 1000), places=12)
+        self.assertAlmostEqual(
+            ref.log_scale(int(np.e * 1000) - 1, 1000, 0.25),
+            1 + 0.25 * np.log(int(np.e * 1000) / 1000),
+            places=12,
+        )
 
 
 class DepthMixTest(unittest.TestCase):
@@ -65,10 +68,10 @@ class DepthMixTest(unittest.TestCase):
         queries = rng.normal(0, 1, (q, n))
         want = np.zeros((q, n))
         for i in range(q):
-            normed = [st / np.sqrt(np.mean(st ** 2) + 1e-6) for st in states]
+            normed = [st / np.sqrt(np.mean(st**2) + 1e-6) for st in states]
             scores = [float(np.dot(queries[i], v)) / np.sqrt(n) for v in normed]
             e = [np.exp(sc - max(scores)) for sc in scores]
-            for w, v in zip(e, normed):
+            for w, v in zip(e, normed, strict=True):
                 want[i] += w / sum(e) * v
         np.testing.assert_allclose(ref.depth_mix(states, queries), want, rtol=1e-12)
 
@@ -76,8 +79,9 @@ class DepthMixTest(unittest.TestCase):
         rng = np.random.default_rng(3)
         states = rng.normal(0, 1, (4, 16))
         queries = rng.normal(0, 1, (1, 16))
-        np.testing.assert_allclose(ref.depth_mix(states, queries),
-                                   ref.depth_mix(states[::-1], queries), rtol=1e-12)
+        np.testing.assert_allclose(
+            ref.depth_mix(states, queries), ref.depth_mix(states[::-1], queries), rtol=1e-12
+        )
 
 
 def llama_conv_sequence(xs, history, weight, taps_seq):
@@ -98,7 +102,7 @@ def llama_conv_sequence(xs, history, weight, taps_seq):
                 window = x[k - 1 - lag + ti]
                 out[ti] += window * np.repeat(taps_seq[ti, :, lag], c // heads)
     scale = np.sqrt((2 if taps_seq is not None else 1) * k + 1)
-    return (xs + out) / scale, x[-(k - 1):].T
+    return (xs + out) / scale, x[-(k - 1) :].T
 
 
 class ShortConvTest(unittest.TestCase):
@@ -112,7 +116,9 @@ class ShortConvTest(unittest.TestCase):
         want, want_hist = llama_conv_sequence(xs, history, weight, taps)
         hist = history
         for ti in range(t):
-            out, hist = ref.short_conv_step(xs[ti], hist, weight, None if taps is None else taps[ti])
+            out, hist = ref.short_conv_step(
+                xs[ti], hist, weight, None if taps is None else taps[ti]
+            )
             np.testing.assert_allclose(out, want[ti], rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(hist, want_hist)
 
@@ -128,8 +134,9 @@ class ShortConvTest(unittest.TestCase):
         self.assertAlmostEqual(out[0], (2 + 0.5 + 0.5) / np.sqrt(3))
         self.assertEqual(hist.tolist(), [[2.0]])
         # with a tap: lag 0 is the newest input, lag 1 the previous one
-        out, _ = ref.short_conv_step(np.array([2.0]), np.array([[1.0]]), np.array([[0.0, 0.0]]),
-                                     np.array([[10.0, 100.0]]))
+        out, _ = ref.short_conv_step(
+            np.array([2.0]), np.array([[1.0]]), np.array([[0.0, 0.0]]), np.array([[10.0, 100.0]])
+        )
         self.assertAlmostEqual(out[0], (2 + 10 * 2 + 100 * 1) / np.sqrt(5))
 
 
@@ -151,7 +158,9 @@ def llama_attention(q, keys, values, first_pos, pos, r, rel_table, sinks, window
     out = np.zeros((heads, d))
     for h in range(heads):
         g = h // (heads // kv_heads)
-        logits = keys[:, g] @ q[h] * (1 / np.sqrt(d)) + np.where(masked, -np.inf, 0.0) + bias[idx, h]
+        logits = (
+            keys[:, g] @ q[h] * (1 / np.sqrt(d)) + np.where(masked, -np.inf, 0.0) + bias[idx, h]
+        )
         logits = np.append(logits, 0.0)
         p = np.exp(logits - logits.max())
         p /= p.sum()
@@ -163,17 +172,31 @@ class AttentionTest(unittest.TestCase):
     def case(self, rng, window, first_pos, t_keys, pos):
         heads, kv_heads, d, d_rel, extent = 6, 2, 8, 4, 5
         return dict(
-            q=rng.normal(0, 1, (heads, d)), keys=rng.normal(0, 1, (t_keys, kv_heads, d)),
-            values=rng.normal(0, 1, (t_keys, kv_heads, d)), first_pos=first_pos, pos=pos,
-            r=rng.normal(0, 1, (heads, d_rel)), rel_table=rng.normal(0, 1, (extent, d_rel)),
-            sinks=rng.normal(0, 1, heads), window=window, extent=extent)
+            q=rng.normal(0, 1, (heads, d)),
+            keys=rng.normal(0, 1, (t_keys, kv_heads, d)),
+            values=rng.normal(0, 1, (t_keys, kv_heads, d)),
+            first_pos=first_pos,
+            pos=pos,
+            r=rng.normal(0, 1, (heads, d_rel)),
+            rel_table=rng.normal(0, 1, (extent, d_rel)),
+            sinks=rng.normal(0, 1, heads),
+            window=window,
+            extent=extent,
+        )
 
     def test_matches_llama_cpp_formulation(self):
         rng = np.random.default_rng(8)
         # distances past the extent, a window, keys past the query (masked), a nonzero first position
-        for window, first_pos, t_keys, pos in ((None, 0, 12, 11), (4, 3, 12, 14), (None, 7, 9, 12), (3, 0, 10, 9)):
+        for window, first_pos, t_keys, pos in (
+            (None, 0, 12, 11),
+            (4, 3, 12, 14),
+            (None, 7, 9, 12),
+            (3, 0, 10, 9),
+        ):
             c = self.case(rng, window, first_pos, t_keys, pos)
-            np.testing.assert_allclose(ref.attention_step(**c), llama_attention(**c), rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(
+                ref.attention_step(**c), llama_attention(**c), rtol=1e-12, atol=1e-14
+            )
 
     def test_one_key_by_hand(self):
         q = np.array([[2.0, 0.0, 0.0, 0.0]])
@@ -195,29 +218,41 @@ class AttentionTest(unittest.TestCase):
         c2["rel_table"][:] = 0
         # only keys at distance < extent move when the table changes
         far = dict(c, keys=c["keys"][:6], values=c["values"][:6])  # distances 11..6, all >= 5
-        np.testing.assert_allclose(ref.attention_step(**far), ref.attention_step(**dict(far, rel_table=c2["rel_table"])))
+        np.testing.assert_allclose(
+            ref.attention_step(**far), ref.attention_step(**dict(far, rel_table=c2["rel_table"]))
+        )
         self.assertFalse(np.allclose(a, ref.attention_step(**c2)))
 
     def test_gate(self):
-        np.testing.assert_allclose(ref.gate(np.array([2.0, 2.0]), np.array([0.0, np.log(3)])), [1.0, 1.5])
+        np.testing.assert_allclose(
+            ref.gate(np.array([2.0, 2.0]), np.array([0.0, np.log(3)])), [1.0, 1.5]
+        )
 
 
 class LoopControlTest(unittest.TestCase):
     def test_zero_controller_passes_cur_through(self):
         rng = np.random.default_rng(6)
         cur, msg = rng.normal(0, 1, 8), rng.normal(0, 1, 8)
-        out = ref.loop_control(cur, msg, rng.normal(0, 1, (2, 16)), np.zeros((8, 2)), np.zeros((8, 2)))
+        out = ref.loop_control(
+            cur, msg, rng.normal(0, 1, (2, 16)), np.zeros((8, 2)), np.zeros((8, 2))
+        )
         np.testing.assert_allclose(out, cur)
 
     def test_combine_is_the_end_of_control(self):
         rng = np.random.default_rng(7)
         n, r = 12, 3
         cur, msg = rng.normal(0, 1, n), rng.normal(0, 1, n)
-        down, gain, forget = rng.normal(0, 1, (r, 2 * n)), rng.normal(0, 1, (n, r)), rng.normal(0, 1, (n, r))
+        down, gain, forget = (
+            rng.normal(0, 1, (r, 2 * n)),
+            rng.normal(0, 1, (n, r)),
+            rng.normal(0, 1, (n, r)),
+        )
         gate = down @ np.concatenate([ref.rms_norm(cur, 1e-6), ref.rms_norm(msg, 1e-6)])
         np.testing.assert_allclose(
             ref.loop_control(cur, msg, down, gain, forget),
-            ref.loop_combine(cur, msg, gain @ gate, forget @ gate), rtol=1e-12)
+            ref.loop_combine(cur, msg, gain @ gate, forget @ gate),
+            rtol=1e-12,
+        )
 
 
 class FixturesTest(unittest.TestCase):

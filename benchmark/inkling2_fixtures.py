@@ -36,7 +36,11 @@ import inkling2_ref as ref
 
 OUT_DIR = (
     Path(__file__).resolve().parent.parent
-    / "tests" / "Emone" / "Kernels" / "Inkling2" / "Inkling2Fixtures"
+    / "tests"
+    / "Emone"
+    / "Kernels"
+    / "Inkling2"
+    / "Inkling2Fixtures"
 )
 
 SITU_BETA = 4.0
@@ -76,10 +80,16 @@ def _nvfp4_case(name: str, packed, scales, amax, denominator, x) -> dict:
     w = ref.dequant_nvfp4(packed, scales, ref.nvfp4_outer_scale(amax, denominator))
     rows, cols = w.shape
     return {
-        "name": name, "rows": rows, "cols": cols,
-        "packed": _hex(packed), "scales": _hex(scales),
-        "amax": float(np.float32(amax)), "denominator": float(np.float32(denominator)),
-        "x": _f32(x), "w": _f32(w), "y": _f32(ref.gemv(w, x)),
+        "name": name,
+        "rows": rows,
+        "cols": cols,
+        "packed": _hex(packed),
+        "scales": _hex(scales),
+        "amax": float(np.float32(amax)),
+        "denominator": float(np.float32(denominator)),
+        "x": _f32(x),
+        "w": _f32(w),
+        "y": _f32(ref.gemv(w, x)),
     }
 
 
@@ -91,8 +101,16 @@ def nvfp4_gemv() -> dict:
     weight = rng.normal(0, 0.05, (rows, cols))
     packed, scales, amax = ref.quantize_nvfp4(weight)
     amax = float(np.float32(amax))  # the checkpoint stores amax as f32
-    cases.append(_nvfp4_case("quantized-normal", packed, scales, amax,
-                             ref.NVFP4_DEFAULT_DENOMINATOR, _half_exact(rng, cols)))
+    cases.append(
+        _nvfp4_case(
+            "quantized-normal",
+            packed,
+            scales,
+            amax,
+            ref.NVFP4_DEFAULT_DENOMINATOR,
+            _half_exact(rng, cols),
+        )
+    )
 
     # Every code in every row, and the scale corners: zero, the smallest
     # subnormal, the largest subnormal, one, and the largest finite.
@@ -105,16 +123,24 @@ def nvfp4_gemv() -> dict:
     for r in range(rows):
         scales[r, : corner.size] = np.roll(corner, r)
     # Exact powers of two for the outer scale, so the corners stay exact.
-    cases.append(_nvfp4_case("all-codes-scale-corners", packed, scales, 2.0, 256.0,
-                             _half_exact(rng, cols)))
+    cases.append(
+        _nvfp4_case("all-codes-scale-corners", packed, scales, 2.0, 256.0, _half_exact(rng, cols))
+    )
 
     # Odd byte offsets catch a nibble-order swap that a symmetric fixture hides.
     codes = np.zeros((rows, cols), dtype=np.uint8)
     codes[:, 0::2] = 0x2  # 1.0 in even columns
     codes[:, 1::2] = 0xF  # -6.0 in odd columns
-    cases.append(_nvfp4_case("nibble-order", ref.pack_e2m1(codes),
-                             np.full((rows, cols // 16), 0x38, dtype=np.uint8),
-                             1.0, 1.0, np.ones(cols)))
+    cases.append(
+        _nvfp4_case(
+            "nibble-order",
+            ref.pack_e2m1(codes),
+            np.full((rows, cols // 16), 0x38, dtype=np.uint8),
+            1.0,
+            1.0,
+            np.ones(cols),
+        )
+    )
     return {"format": "nvfp4", "block": ref.NVFP4_BLOCK, "cases": cases}
 
 
@@ -122,9 +148,14 @@ def _mxfp8_case(name: str, codes, scales, x) -> dict:
     w = ref.dequant_mxfp8(codes, scales)
     rows, cols = w.shape
     return {
-        "name": name, "rows": rows, "cols": cols,
-        "codes": _hex(codes), "scales": _hex(scales),
-        "x": _f32(x), "w": _f32(w), "y": _f32(ref.gemv(w, x)),
+        "name": name,
+        "rows": rows,
+        "cols": cols,
+        "codes": _hex(codes),
+        "scales": _hex(scales),
+        "x": _f32(x),
+        "w": _f32(w),
+        "y": _f32(ref.gemv(w, x)),
     }
 
 
@@ -141,8 +172,7 @@ def mxfp8_gemv() -> dict:
     finite = np.array([c for c in range(256) if (c & 0x7F) != 0x7F], dtype=np.uint8)
     codes = np.resize(finite, rows * cols).reshape(rows, cols)
     scales = rng.integers(117, 132, (rows, cols // 32)).astype(np.uint8)
-    cases.append(_mxfp8_case("all-finite-codes", codes, scales,
-                             _half_exact(rng, cols, scale=0.01)))
+    cases.append(_mxfp8_case("all-finite-codes", codes, scales, _half_exact(rng, cols, scale=0.01)))
     return {"format": "mxfp8", "block": ref.MXFP8_BLOCK, "cases": cases}
 
 
@@ -154,11 +184,15 @@ def situ_cases() -> dict:
     up = np.float32(up).astype(np.float64)
     cases = []
     for beta, lb in ((SITU_BETA, SITU_LINEAR_BETA), (1.5, 3.0), (SITU_BETA, 0.0)):
-        cases.append({
-            "beta": beta, "linear_beta": lb,
-            "gate": _f32(gate), "up": _f32(up),
-            "out": _f32(ref.situ(gate, up, beta, lb)),
-        })
+        cases.append(
+            {
+                "beta": beta,
+                "linear_beta": lb,
+                "gate": _f32(gate),
+                "up": _f32(up),
+                "out": _f32(ref.situ(gate, up, beta, lb)),
+            }
+        )
     return {"cases": cases}
 
 
@@ -196,8 +230,9 @@ def _moe(fmt: str, seed: int) -> dict:
     unbiased_differs = False
     for _ in range(n_tokens):
         x = _half_exact(rng, hidden)
-        r = ref.moe(x, router_w, router_bias, experts, top_k, ROUTE_SCALE,
-                    SITU_BETA, SITU_LINEAR_BETA)
+        r = ref.moe(
+            x, router_w, router_bias, experts, top_k, ROUTE_SCALE, SITU_BETA, SITU_LINEAR_BETA
+        )
         # A near-tie at the top-k boundary would let float noise in another
         # implementation pick a different expert; keep the margin wide.
         probs = 1.0 / (1.0 + np.exp(-r["logits"]))
@@ -206,22 +241,37 @@ def _moe(fmt: str, seed: int) -> dict:
             raise SystemExit(f"moe_{fmt}: top-{top_k} margin too thin; pick another seed")
         plain, _ = ref.route(r["logits"], None, top_k, ROUTE_SCALE)
         unbiased_differs |= set(plain.tolist()) != set(r["ids"].tolist())
-        tokens.append({
-            "x": _f32(x), "logits": _f32(r["logits"]),
-            "ids": [int(i) for i in r["ids"]], "weights": _f32(r["weights"]),
-            "h": _f32(r["h"]), "expert_out": _f32(r["expert_out"]), "y": _f32(r["y"]),
-        })
+        tokens.append(
+            {
+                "x": _f32(x),
+                "logits": _f32(r["logits"]),
+                "ids": [int(i) for i in r["ids"]],
+                "weights": _f32(r["weights"]),
+                "h": _f32(r["h"]),
+                "expert_out": _f32(r["expert_out"]),
+                "y": _f32(r["y"]),
+            }
+        )
     # The bias must change at least one route, or the fixture cannot tell a
     # kernel that ignores it from one that applies it.
     if not unbiased_differs:
         raise SystemExit(f"moe_{fmt}: the selection bias changed no route; pick another seed")
 
     out = {
-        "format": fmt, "hidden": hidden, "n_ff": n_ff, "n_experts": n_experts,
-        "top_k": top_k, "route_scale": ROUTE_SCALE,
-        "situ_beta": SITU_BETA, "situ_linear_beta": SITU_LINEAR_BETA,
-        "router_w": _f32(router_w), "router_bias": _f32(router_bias),
-        "w13": w13_hex, "w13_scales": w13_scales, "w2": w2_hex, "w2_scales": w2_scales,
+        "format": fmt,
+        "hidden": hidden,
+        "n_ff": n_ff,
+        "n_experts": n_experts,
+        "top_k": top_k,
+        "route_scale": ROUTE_SCALE,
+        "situ_beta": SITU_BETA,
+        "situ_linear_beta": SITU_LINEAR_BETA,
+        "router_w": _f32(router_w),
+        "router_bias": _f32(router_bias),
+        "w13": w13_hex,
+        "w13_scales": w13_scales,
+        "w2": w2_hex,
+        "w2_scales": w2_scales,
         "tokens": tokens,
     }
     if fmt == "nvfp4":
@@ -251,19 +301,28 @@ def router() -> dict:
         ranked = np.sort(probs + router_bias)[::-1]
         # Float32 noise is ~1e-7 here; keep every adjacent pair in the top
         # k + 1 apart by far more, so the order itself is checkable.
-        if np.min(ranked[:top_k] - ranked[1:top_k + 1]) < 1e-5:
+        if np.min(ranked[:top_k] - ranked[1 : top_k + 1]) < 1e-5:
             raise SystemExit("router: ranking margin too thin; pick another seed")
         plain, _ = ref.route(logits, None, top_k, ROUTE_SCALE)
         unbiased_differs |= set(plain.tolist()) != set(ids.tolist())
-        tokens.append({
-            "x": _f32(x), "logits": _f32(logits),
-            "ids": [int(i) for i in ids], "weights": _f32(weights),
-        })
+        tokens.append(
+            {
+                "x": _f32(x),
+                "logits": _f32(logits),
+                "ids": [int(i) for i in ids],
+                "weights": _f32(weights),
+            }
+        )
     if not unbiased_differs:
         raise SystemExit("router: the selection bias changed no route; pick another seed")
     return {
-        "hidden": hidden, "n_experts": n_experts, "top_k": top_k, "route_scale": ROUTE_SCALE,
-        "router_w": _f32(router_w), "router_bias": _f32(router_bias), "tokens": tokens,
+        "hidden": hidden,
+        "n_experts": n_experts,
+        "top_k": top_k,
+        "route_scale": ROUTE_SCALE,
+        "router_w": _f32(router_w),
+        "router_bias": _f32(router_bias),
+        "tokens": tokens,
     }
 
 
@@ -285,7 +344,9 @@ def render(doc: dict) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="fail if the committed fixtures are stale")
+    parser.add_argument(
+        "--check", action="store_true", help="fail if the committed fixtures are stale"
+    )
     args = parser.parse_args(argv)
     stale = []
     for name, doc in build().items():

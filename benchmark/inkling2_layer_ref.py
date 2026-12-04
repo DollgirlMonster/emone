@@ -85,8 +85,9 @@ def depth_mix(states: np.ndarray, queries: np.ndarray) -> np.ndarray:
     return p @ normed
 
 
-def short_conv_step(cur: np.ndarray, history: np.ndarray, weight: np.ndarray,
-                    taps: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def short_conv_step(
+    cur: np.ndarray, history: np.ndarray, weight: np.ndarray, taps: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """One token of the short convolution.
 
     `cur [C]`; `history [C, K-1]`, oldest first; `weight [C, K]`, tap 0 the
@@ -98,7 +99,9 @@ def short_conv_step(cur: np.ndarray, history: np.ndarray, weight: np.ndarray,
     weight = np.asarray(weight, dtype=np.float64)
     channels, k = weight.shape
     if cur.shape != (channels,) or history.shape != (channels, k - 1):
-        raise ValueError(f"short conv shapes: cur {cur.shape}, history {history.shape}, weight {weight.shape}")
+        raise ValueError(
+            f"short conv shapes: cur {cur.shape}, history {history.shape}, weight {weight.shape}"
+        )
     window = np.concatenate([history, cur[:, None]], axis=1)  # [C, K], oldest first
     conv = np.sum(window * weight, axis=1)
     if taps is not None:
@@ -112,28 +115,42 @@ def short_conv_step(cur: np.ndarray, history: np.ndarray, weight: np.ndarray,
     return out, window[:, 1:]
 
 
-def loop_control(cur: np.ndarray, message: np.ndarray, down: np.ndarray,
-                 gain: np.ndarray, forget: np.ndarray) -> np.ndarray:
+def loop_control(
+    cur: np.ndarray, message: np.ndarray, down: np.ndarray, gain: np.ndarray, forget: np.ndarray
+) -> np.ndarray:
     """`cur, message [n]`; `down [r, 2n]`; `gain, forget [n, r]`."""
     cur = np.asarray(cur, dtype=np.float64)
     message = np.asarray(message, dtype=np.float64)
     gate = np.asarray(down, dtype=np.float64) @ np.concatenate(
-        [rms_norm(cur, CONTROL_EPS), rms_norm(message, CONTROL_EPS)])
+        [rms_norm(cur, CONTROL_EPS), rms_norm(message, CONTROL_EPS)]
+    )
     g = np.tanh(np.asarray(gain, dtype=np.float64) @ gate)
     f = np.tanh(np.asarray(forget, dtype=np.float64) @ gate)
     return cur - f * cur + g * message
 
 
-def loop_combine(cur: np.ndarray, message: np.ndarray, gain_pre: np.ndarray,
-                 forget_pre: np.ndarray) -> np.ndarray:
+def loop_combine(
+    cur: np.ndarray, message: np.ndarray, gain_pre: np.ndarray, forget_pre: np.ndarray
+) -> np.ndarray:
     """The elementwise end of `loop_control`, given the two projections."""
     cur = np.asarray(cur, dtype=np.float64)
-    return cur - np.tanh(forget_pre) * cur + np.tanh(gain_pre) * np.asarray(message, dtype=np.float64)
+    return (
+        cur - np.tanh(forget_pre) * cur + np.tanh(gain_pre) * np.asarray(message, dtype=np.float64)
+    )
 
 
-def attention_step(q: np.ndarray, keys: np.ndarray, values: np.ndarray, first_pos: int, pos: int,
-                   r: np.ndarray, rel_table: np.ndarray, sinks: np.ndarray,
-                   window: int | None, extent: int) -> np.ndarray:
+def attention_step(
+    q: np.ndarray,
+    keys: np.ndarray,
+    values: np.ndarray,
+    first_pos: int,
+    pos: int,
+    r: np.ndarray,
+    rel_table: np.ndarray,
+    sinks: np.ndarray,
+    window: int | None,
+    extent: int,
+) -> np.ndarray:
     """One query token of Inkling 2 attention, llama.cpp `build_layer` and
     `build_attn` with the relative bias (no RoPE).
 
@@ -160,8 +177,14 @@ def attention_step(q: np.ndarray, keys: np.ndarray, values: np.ndarray, first_po
     t_keys, kv_heads, _ = keys.shape
     if heads % kv_heads or values.shape != keys.shape or keys.shape[2] != d:
         raise ValueError(f"attention shapes: q {q.shape}, keys {keys.shape}, values {values.shape}")
-    if rel_table.shape != (extent, r.shape[1]) or r.shape[0] != heads or np.shape(sinks) != (heads,):
-        raise ValueError(f"attention bias shapes: r {r.shape}, table {rel_table.shape}, sinks {np.shape(sinks)}")
+    if (
+        rel_table.shape != (extent, r.shape[1])
+        or r.shape[0] != heads
+        or np.shape(sinks) != (heads,)
+    ):
+        raise ValueError(
+            f"attention bias shapes: r {r.shape}, table {rel_table.shape}, sinks {np.shape(sinks)}"
+        )
     dist = pos - (first_pos + np.arange(t_keys))
     visible = (dist >= 0) & ((dist < window) if window is not None else True)
     out = np.zeros((heads, d))
@@ -179,4 +202,6 @@ def attention_step(q: np.ndarray, keys: np.ndarray, values: np.ndarray, first_po
 
 def gate(attn: np.ndarray, gate_pre: np.ndarray) -> np.ndarray:
     """The attention output gate: `attn * sigmoid(gate_pre)`."""
-    return np.asarray(attn, dtype=np.float64) / (1 + np.exp(-np.asarray(gate_pre, dtype=np.float64)))
+    return np.asarray(attn, dtype=np.float64) / (
+        1 + np.exp(-np.asarray(gate_pre, dtype=np.float64))
+    )

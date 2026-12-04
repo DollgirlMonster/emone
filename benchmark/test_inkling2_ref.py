@@ -29,11 +29,11 @@ class TablesTest(unittest.TestCase):
     def test_e4m3fn_code_points(self):
         t = ref.E4M3FN_VALUES
         self.assertEqual(t[0x00], 0.0)
-        self.assertEqual(t[0x01], 2.0 ** -9)       # smallest subnormal
-        self.assertEqual(t[0x07], 7 * 2.0 ** -9)   # largest subnormal
-        self.assertEqual(t[0x08], 2.0 ** -6)       # smallest normal
+        self.assertEqual(t[0x01], 2.0**-9)  # smallest subnormal
+        self.assertEqual(t[0x07], 7 * 2.0**-9)  # largest subnormal
+        self.assertEqual(t[0x08], 2.0**-6)  # smallest normal
         self.assertEqual(t[0x38], 1.0)
-        self.assertEqual(t[0x7E], 448.0)           # largest finite
+        self.assertEqual(t[0x7E], 448.0)  # largest finite
         self.assertEqual(t[0xFE], -448.0)
         self.assertTrue(np.isnan(t[0x7F]) and np.isnan(t[0xFF]))
         self.assertEqual(int(np.isnan(t).sum()), 2)
@@ -44,8 +44,8 @@ class TablesTest(unittest.TestCase):
     def test_ue8m0_code_points(self):
         t = ref.UE8M0_VALUES
         self.assertEqual(t[127], 1.0)
-        self.assertEqual(t[0], 2.0 ** -127)
-        self.assertEqual(t[254], 2.0 ** 127)
+        self.assertEqual(t[0], 2.0**-127)
+        self.assertEqual(t[254], 2.0**127)
         self.assertTrue(np.isnan(t[255]))
 
 
@@ -63,8 +63,9 @@ class PackingTest(unittest.TestCase):
         # and the first half of the fused gate_up is the gate.
         w13 = np.arange(12 * 3).reshape(12, 3)
         gate, up = ref.split_w13(w13)
-        np.testing.assert_array_equal(np.concatenate([gate, up]),
-                                      np.concatenate([w13[0::2], w13[1::2]]))
+        np.testing.assert_array_equal(
+            np.concatenate([gate, up]), np.concatenate([w13[0::2], w13[1::2]])
+        )
         self.assertEqual(gate[1].tolist(), w13[2].tolist())
         self.assertEqual(up[1].tolist(), w13[3].tolist())
 
@@ -99,8 +100,9 @@ class DequantTest(unittest.TestCase):
         packed = rng.integers(0, 256, (6, 64)).astype(np.uint8)
         scales = rng.integers(0, 0x7F, (6, 8)).astype(np.uint8)
         outer = 0.0137
-        np.testing.assert_array_equal(ref.dequant_nvfp4(packed, scales, outer),
-                                      _llama_cpp_nvfp4(packed, scales, outer))
+        np.testing.assert_array_equal(
+            ref.dequant_nvfp4(packed, scales, outer), _llama_cpp_nvfp4(packed, scales, outer)
+        )
 
     def test_nvfp4_rejects_bad_scales(self):
         packed = np.zeros((1, 8), dtype=np.uint8)
@@ -118,11 +120,11 @@ class DequantTest(unittest.TestCase):
 
     def test_mxfp8_by_hand(self):
         codes = np.zeros((1, 32), dtype=np.uint8)
-        codes[0, 0] = 0x38   # 1.0
-        codes[0, 1] = 0xC0   # -2.0
-        codes[0, 2] = 0x01   # 2^-9
+        codes[0, 0] = 0x38  # 1.0
+        codes[0, 1] = 0xC0  # -2.0
+        codes[0, 2] = 0x01  # 2^-9
         w = ref.dequant_mxfp8(codes, np.array([[130]], dtype=np.uint8))  # * 2^3
-        self.assertEqual(w[0, :3].tolist(), [8.0, -16.0, 2.0 ** -6])
+        self.assertEqual(w[0, :3].tolist(), [8.0, -16.0, 2.0**-6])
         self.assertTrue(np.all(w[0, 3:] == 0))
 
     def test_mxfp8_rejects_nan(self):
@@ -169,8 +171,11 @@ class SituTest(unittest.TestCase):
 
     def test_linear_beta_zero_leaves_up_alone(self):
         g, u = np.array([0.7]), np.array([123.0])
-        self.assertAlmostEqual(ref.situ(g, u, 4.0, 0.0)[0],
-                               4.0 * np.tanh(0.7 / 4.0) / (1 + np.exp(-0.7)) * 123.0, places=12)
+        self.assertAlmostEqual(
+            ref.situ(g, u, 4.0, 0.0)[0],
+            4.0 * np.tanh(0.7 / 4.0) / (1 + np.exp(-0.7)) * 123.0,
+            places=12,
+        )
 
 
 class RouteTest(unittest.TestCase):
@@ -196,10 +201,16 @@ class MoETest(unittest.TestCase):
     def test_matches_a_dense_formulation(self):
         rng = np.random.default_rng(6)
         hidden, n_ff, n_experts, k = 16, 8, 6, 3
-        experts = [(rng.normal(0, .3, (n_ff, hidden)), rng.normal(0, .3, (n_ff, hidden)),
-                    rng.normal(0, .3, (hidden, n_ff))) for _ in range(n_experts)]
-        router = rng.normal(0, .5, (n_experts, hidden))
-        bias = rng.normal(0, .1, n_experts)
+        experts = [
+            (
+                rng.normal(0, 0.3, (n_ff, hidden)),
+                rng.normal(0, 0.3, (n_ff, hidden)),
+                rng.normal(0, 0.3, (hidden, n_ff)),
+            )
+            for _ in range(n_experts)
+        ]
+        router = rng.normal(0, 0.5, (n_experts, hidden))
+        bias = rng.normal(0, 0.1, n_experts)
         x = rng.normal(0, 1, hidden)
         r = ref.moe(x, router, bias, experts, k, 8.0, 4.0, 8.0)
 
@@ -207,16 +218,21 @@ class MoETest(unittest.TestCase):
         mask = np.zeros(n_experts)
         mask[np.argsort(-(p + bias), kind="stable")[:k]] = 1
         gates = p * mask / (p * mask).sum() * 8.0
-        dense = sum(gates[e] * (experts[e][2] @ ref.situ(experts[e][0] @ x, experts[e][1] @ x, 4.0, 8.0))
-                    for e in range(n_experts))
+        dense = sum(
+            gates[e] * (experts[e][2] @ ref.situ(experts[e][0] @ x, experts[e][1] @ x, 4.0, 8.0))
+            for e in range(n_experts)
+        )
         np.testing.assert_allclose(r["y"], dense, rtol=1e-12, atol=1e-12)
 
 
 class FixturesTest(unittest.TestCase):
     def test_committed_fixtures_are_current(self):
-        stale = [name for name, doc in fixtures.build().items()
-                 if not (fixtures.OUT_DIR / name).is_file()
-                 or (fixtures.OUT_DIR / name).read_text() != fixtures.render(doc)]
+        stale = [
+            name
+            for name, doc in fixtures.build().items()
+            if not (fixtures.OUT_DIR / name).is_file()
+            or (fixtures.OUT_DIR / name).read_text() != fixtures.render(doc)
+        ]
         self.assertEqual(stale, [], "run: cd benchmark && python3 inkling2_fixtures.py")
 
 

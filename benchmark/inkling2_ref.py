@@ -51,8 +51,7 @@ NVFP4_DEFAULT_DENOMINATOR = 448.0 * 6.0
 ROUTE_NORM_EPS = 1e-20
 
 E2M1_VALUES = np.array(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=np.float64,
 )
 
@@ -84,6 +83,7 @@ UE8M0_VALUES = _ue8m0_table()
 # --------------------------------------------------------------------------
 # Decoding
 # --------------------------------------------------------------------------
+
 
 def unpack_e2m1(packed: np.ndarray) -> np.ndarray:
     """`uint8 [..., cols/2]` -> codes `uint8 [..., cols]`, low nibble first."""
@@ -158,6 +158,7 @@ def split_w13(w13: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # Quantizing (fixtures only)
 # --------------------------------------------------------------------------
 
+
 def _nearest_code(values: np.ndarray, table: np.ndarray) -> np.ndarray:
     """Index of the nearest finite entry; ties go to the lower code."""
     finite = np.where(np.isnan(table), np.inf, table)
@@ -207,6 +208,7 @@ def quantize_mxfp8(weight: np.ndarray):
 # GEMV, situ, MoE
 # --------------------------------------------------------------------------
 
+
 def gemv(weight: np.ndarray, x: np.ndarray) -> np.ndarray:
     """y[m] = sum_n W[m, n] x[n], in float64."""
     return np.asarray(weight, dtype=np.float64) @ np.asarray(x, dtype=np.float64)
@@ -216,7 +218,10 @@ def situ(gate: np.ndarray, up: np.ndarray, beta: float, linear_beta: float) -> n
     """beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb); `up` is left alone when lb <= 0."""
     gate = np.asarray(gate, dtype=np.float64)
     up = np.asarray(up, dtype=np.float64)
-    act = beta * np.tanh(gate / beta) * (1.0 / (1.0 + np.exp(-gate)))
+    with np.errstate(
+        over="ignore"
+    ):  # exp(-gate) overflows to inf for a very negative gate: sigmoid 0
+        act = beta * np.tanh(gate / beta) * (1.0 / (1.0 + np.exp(-gate)))
     if linear_beta > 0:
         up = linear_beta * np.tanh(up / linear_beta)
     return act * up
@@ -239,16 +244,29 @@ def route(logits: np.ndarray, bias: np.ndarray | None, top_k: int, route_scale: 
     return ids.astype(np.int64), weights * route_scale
 
 
-def expert_ffn(gate_w: np.ndarray, up_w: np.ndarray, down_w: np.ndarray, x: np.ndarray,
-               beta: float, linear_beta: float) -> tuple[np.ndarray, np.ndarray]:
+def expert_ffn(
+    gate_w: np.ndarray,
+    up_w: np.ndarray,
+    down_w: np.ndarray,
+    x: np.ndarray,
+    beta: float,
+    linear_beta: float,
+) -> tuple[np.ndarray, np.ndarray]:
     """One expert: returns (the situ activation `[n_ff]`, the down output `[hidden]`)."""
     h = situ(gemv(gate_w, x), gemv(up_w, x), beta, linear_beta)
     return h, gemv(down_w, h)
 
 
-def moe(x: np.ndarray, router_w: np.ndarray, router_bias: np.ndarray | None,
-        experts: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
-        top_k: int, route_scale: float, beta: float, linear_beta: float) -> dict:
+def moe(
+    x: np.ndarray,
+    router_w: np.ndarray,
+    router_bias: np.ndarray | None,
+    experts: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    top_k: int,
+    route_scale: float,
+    beta: float,
+    linear_beta: float,
+) -> dict:
     """The routed MoE for one token. `experts[e]` is (gate, up, down), dequantized.
 
     Returns every intermediate, so a failing kernel test can say which stage
@@ -259,13 +277,17 @@ def moe(x: np.ndarray, router_w: np.ndarray, router_bias: np.ndarray | None,
     ids, weights = route(logits, router_bias, top_k, route_scale)
     hs, outs = [], []
     y = np.zeros(experts[0][2].shape[0], dtype=np.float64)
-    for e, w in zip(ids, weights):
+    for e, w in zip(ids, weights, strict=True):
         gate_w, up_w, down_w = experts[e]
         h, out = expert_ffn(gate_w, up_w, down_w, x, beta, linear_beta)
         hs.append(h)
         outs.append(out)
         y += w * out
     return {
-        "logits": logits, "ids": ids, "weights": weights,
-        "h": np.stack(hs), "expert_out": np.stack(outs), "y": y,
+        "logits": logits,
+        "ids": ids,
+        "weights": weights,
+        "h": np.stack(hs),
+        "expert_out": np.stack(outs),
+        "y": y,
     }

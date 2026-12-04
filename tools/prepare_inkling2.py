@@ -26,7 +26,7 @@ What it does, in order, refusing at the first problem:
    computes it. Floating-point tensors keep their dtype (bfloat16 or float32);
    experts keep their bytes, gate and up rows still interleaved in `w13`.
 4. Writes `inkling2.json`: the format, the source files' sizes and header
-   hashes, and every output tensor with its file, dtype, shape, source names
+   hashes, each output file's size and sha256, and every output tensor with its file, dtype, shape, source names
    and transform. Copies the config and tokenizer files beside it.
 
 Each file is written under a `.partial` name and renamed when complete. The
@@ -66,23 +66,46 @@ ALIGN = 64
 NUMPY = {"BF16": np.uint16, "F32": np.float32, "U8": np.uint8, "F8_E4M3": np.uint8}
 ITEMSIZE = {"BF16": 2, "F32": 4, "U8": 1, "F8_E4M3": 1}
 
-SIDECARS = ("config.json", "hf_quant_config.json", "generation_config.json", "tokenizer.json",
-            "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "tiktoken.model")
+SIDECARS = (
+    "config.json",
+    "hf_quant_config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "tiktoken.model",
+)
 
 # checkpoint suffix under model.llm.layers.{i}. -> emone name under layers.{i}.
 LAYER_NAMES = {
-    "attn.wq_du.weight": "attn.wq", "attn.wk_dv.weight": "attn.wk", "attn.wv_dv.weight": "attn.wv",
-    "attn.wo_ud.weight": "attn.wo", "attn.gate_attn.weight": "attn.gate", "attn.wr_du.weight": "attn.wr",
-    "attn.attn_sink_proj.weight": "attn.sink", "attn.q_l2_clip.scale": "attn.q_clip_scale",
-    "attn.rel_l2_clip.scale": "attn.rel_clip_scale", "attn.rel_logits_proj.proj": "attn.rel_table",
-    "attn.k_sconv.weight": "attn.k_conv", "attn.v_sconv.weight": "attn.v_conv",
-    "attn.k_sconv.static_w": "attn.k_conv", "attn.v_sconv.static_w": "attn.v_conv",
-    "attn.k_sconv.weight_proj": "attn.k_conv_proj", "attn.v_sconv.weight_proj": "attn.v_conv_proj",
-    "attn_sconv.weight": "attn_post_conv", "mlp_sconv.weight": "ffn_post_conv",
-    "attn_norm.weight": "attn_norm", "q_input_norm.weight": "q_norm", "k_input_norm.weight": "k_norm",
-    "v_input_norm.weight": "v_norm", "mlp_norm.weight": "ffn_norm",
-    "mlp.gate.weight": "router", "mlp.gate.bias": "router_bias",
-    "mlp.experts.w13_weight": "experts.w13", "mlp.experts.w2_weight": "experts.w2",
+    "attn.wq_du.weight": "attn.wq",
+    "attn.wk_dv.weight": "attn.wk",
+    "attn.wv_dv.weight": "attn.wv",
+    "attn.wo_ud.weight": "attn.wo",
+    "attn.gate_attn.weight": "attn.gate",
+    "attn.wr_du.weight": "attn.wr",
+    "attn.attn_sink_proj.weight": "attn.sink",
+    "attn.q_l2_clip.scale": "attn.q_clip_scale",
+    "attn.rel_l2_clip.scale": "attn.rel_clip_scale",
+    "attn.rel_logits_proj.proj": "attn.rel_table",
+    "attn.k_sconv.weight": "attn.k_conv",
+    "attn.v_sconv.weight": "attn.v_conv",
+    "attn.k_sconv.static_w": "attn.k_conv",
+    "attn.v_sconv.static_w": "attn.v_conv",
+    "attn.k_sconv.weight_proj": "attn.k_conv_proj",
+    "attn.v_sconv.weight_proj": "attn.v_conv_proj",
+    "attn_sconv.weight": "attn_post_conv",
+    "mlp_sconv.weight": "ffn_post_conv",
+    "attn_norm.weight": "attn_norm",
+    "q_input_norm.weight": "q_norm",
+    "k_input_norm.weight": "k_norm",
+    "v_input_norm.weight": "v_norm",
+    "mlp_norm.weight": "ffn_norm",
+    "mlp.gate.weight": "router",
+    "mlp.gate.bias": "router_bias",
+    "mlp.experts.w13_weight": "experts.w13",
+    "mlp.experts.w2_weight": "experts.w2",
 }
 for _c in ("attn", "k", "v", "mlp"):
     for _w in ("down", "gain", "forget"):
@@ -106,6 +129,7 @@ class ConvertError(Exception):
 @dataclass(frozen=True)
 class Source:
     """One tensor in a safetensors file: where its bytes are."""
+
     path: Path
     dtype: str
     shape: tuple[int, ...]
@@ -113,8 +137,9 @@ class Source:
 
     def array(self) -> np.ndarray:
         count = int(np.prod(self.shape)) if self.shape else 1
-        return np.memmap(self.path, dtype=NUMPY[self.dtype], mode="r", offset=self.begin,
-                         shape=(count,)).reshape(self.shape)
+        return np.memmap(
+            self.path, dtype=NUMPY[self.dtype], mode="r", offset=self.begin, shape=(count,)
+        ).reshape(self.shape)
 
 
 @dataclass
@@ -128,10 +153,13 @@ class Output:
 
     @property
     def nbytes(self) -> int:
-        return int(np.prod(self.shape)) * ITEMSIZE[self.dtype] if self.shape else ITEMSIZE[self.dtype]
+        return (
+            int(np.prod(self.shape)) * ITEMSIZE[self.dtype] if self.shape else ITEMSIZE[self.dtype]
+        )
 
 
 # --------------------------------------------------------------------------- reading
+
 
 def read_header(path: Path) -> tuple[dict, int, bytes]:
     with open(path, "rb") as f:
@@ -177,22 +205,32 @@ def read_sources(files: list[Path]) -> tuple[dict[str, Source], list[dict]]:
                 continue
             want = (int(np.prod(shape)) if shape else 1) * ITEMSIZE[dtype]
             if end - begin != want or data_start + end > file_size:
-                raise ConvertError(f"{name}: byte range {begin}..{end} does not fit {dtype} {shape} in {path.name}")
+                raise ConvertError(
+                    f"{name}: byte range {begin}..{end} does not fit {dtype} {shape} in {path.name}"
+                )
             if name in sources:
                 raise ConvertError(f"{name} is in two files")
             sources[name] = Source(path, dtype, shape, data_start + begin)
-        described.append({"file": path.name, "bytes": file_size,
-                          "header_sha256": hashlib.sha256(blob).hexdigest()})
+        described.append(
+            {
+                "file": path.name,
+                "bytes": file_size,
+                "header_sha256": hashlib.sha256(blob).hexdigest(),
+            }
+        )
     return sources, described
 
 
 # --------------------------------------------------------------------------- expert checks
 
+
 def _check_nvfp4(name: str, scale: np.ndarray, amax: np.ndarray, denom: np.ndarray) -> np.ndarray:
     for e in range(scale.shape[0]):
         s = np.asarray(scale[e])
         if np.any(s & 0x80) or np.any(s == 0x7F):
-            raise ConvertError(f"{name}_scale expert {e}: NVFP4 block scales must be finite and nonnegative")
+            raise ConvertError(
+                f"{name}_scale expert {e}: NVFP4 block scales must be finite and nonnegative"
+            )
     a = np.asarray(amax, dtype=np.float32)
     d = np.asarray(denom, dtype=np.float32).reshape(())
     if not np.all(np.isfinite(a)) or np.any(a < 0):
@@ -217,10 +255,11 @@ def _check_mxfp8(name: str, weight: np.ndarray, scale: np.ndarray) -> None:
 
 # --------------------------------------------------------------------------- the conversion plan
 
+
 def _layer_name(t: plan_mod.Tensor) -> str:
     prefix = f"model.llm.layers.{t.layer}."
     if t.name.startswith(prefix):
-        return f"layers.{t.layer}." + LAYER_NAMES[t.name[len(prefix):]]
+        return f"layers.{t.layer}." + LAYER_NAMES[t.name[len(prefix) :]]
     if ".attn_res.attn_queries." in t.name:
         return f"layers.{t.layer}.attn_query"
     if ".attn_res.mlp_queries." in t.name:
@@ -228,13 +267,18 @@ def _layer_name(t: plan_mod.Tensor) -> str:
     raise ConvertError(f"{t.name}: no emone name")
 
 
-GLOBAL_NAMES = {"model.llm.embed.weight": "embed", "model.llm.embed_norm.weight": "embed_norm",
-                "model.llm.norm.weight": "norm", "model.llm.unembed.weight": "unembed",
-                "model.llm.attn_res.output_query": "output_query"}
+GLOBAL_NAMES = {
+    "model.llm.embed.weight": "embed",
+    "model.llm.embed_norm.weight": "embed_norm",
+    "model.llm.norm.weight": "norm",
+    "model.llm.unembed.weight": "unembed",
+    "model.llm.attn_res.output_query": "output_query",
+}
 
 
-def outputs(c: Config, tensors: list[plan_mod.Tensor], src: dict[str, Source],
-            outer: dict[str, np.ndarray]) -> dict[str, list[Output]]:
+def outputs(
+    c: Config, tensors: list[plan_mod.Tensor], src: dict[str, Source], outer: dict[str, np.ndarray]
+) -> dict[str, list[Output]]:
     """Every output tensor, grouped by file ("globals" or "layer-NN")."""
     files: dict[str, list[Output]] = {"globals": []}
     files.update({f"layer-{i:02d}": [] for i in range(c.layers)})
@@ -258,8 +302,17 @@ def outputs(c: Config, tensors: list[plan_mod.Tensor], src: dict[str, Source],
         def stack(i=i):
             a, b = q.array(), kv.array()
             return np.stack([a[2 * i], b[2 * i], b[2 * i + 1], a[2 * i + 1]])
-        files[f"layer-{layer:02d}"].append(Output(
-            f"layers.{layer}.loop.msg_query", q.dtype, (4, c.hidden), [tq.name, tkv.name], "regroup", stack))
+
+        files[f"layer-{layer:02d}"].append(
+            Output(
+                f"layers.{layer}.loop.msg_query",
+                q.dtype,
+                (4, c.hidden),
+                [tq.name, tkv.name],
+                "regroup",
+                stack,
+            )
+        )
     return files
 
 
@@ -283,23 +336,45 @@ def check_experts(tensors: list[plan_mod.Tensor], src: dict[str, Source]) -> dic
     outer = {}
     for t in tensors:
         if t.stored == "nvfp4":
-            outer[t.name] = _check_nvfp4(t.name, src[t.name + "_scale"].array(), src[t.name + "_amax"].array(),
-                                         src[t.name + "_outer_scale_denominator"].array())
+            outer[t.name] = _check_nvfp4(
+                t.name,
+                src[t.name + "_scale"].array(),
+                src[t.name + "_amax"].array(),
+                src[t.name + "_outer_scale_denominator"].array(),
+            )
         elif t.stored == "mxfp8":
             _check_mxfp8(t.name, src[t.name].array(), src[t.name + "_scale"].array())
     return outer
 
 
-def _outputs_for(c: Config, t: plan_mod.Tensor, s: Source, name: str, src: dict[str, Source],
-                 outer: dict[str, np.ndarray]) -> list[Output]:
+def _outputs_for(
+    c: Config,
+    t: plan_mod.Tensor,
+    s: Source,
+    name: str,
+    src: dict[str, Source],
+    outer: dict[str, np.ndarray],
+) -> list[Output]:
     if t.stored in ("nvfp4", "mxfp8"):
         scale = src[t.name + "_scale"]
-        outs = [Output(name, s.dtype, s.shape, [t.name], "copy", s.array),
-                Output(name + "_scale", scale.dtype, scale.shape, [t.name + "_scale"], "copy", scale.array)]
+        outs = [
+            Output(name, s.dtype, s.shape, [t.name], "copy", s.array),
+            Output(
+                name + "_scale", scale.dtype, scale.shape, [t.name + "_scale"], "copy", scale.array
+            ),
+        ]
         if t.stored == "nvfp4":
             values = outer[t.name]
-            outs.append(Output(name + "_outer", "F32", (s.shape[0],),
-                               [t.name + "_amax", t.name + "_outer_scale_denominator"], "outer", lambda: values))
+            outs.append(
+                Output(
+                    name + "_outer",
+                    "F32",
+                    (s.shape[0],),
+                    [t.name + "_amax", t.name + "_outer_scale_denominator"],
+                    "outer",
+                    lambda: values,
+                )
+            )
         return outs
     shape, how = _canonical(c, name, t)
 
@@ -310,15 +385,21 @@ def _outputs_for(c: Config, t: plan_mod.Tensor, s: Source, name: str, src: dict[
         if how == "transpose":
             return np.ascontiguousarray(a.T)
         return a.reshape(shape)
+
     return [Output(name, s.dtype, shape, [t.name], how, make)]
 
 
 # --------------------------------------------------------------------------- writing
 
+
 def _header_bytes(outs: list[Output]) -> tuple[bytes, list[int]]:
     header, offsets, at = {"__metadata__": {"format": FORMAT}}, [], 0
     for o in outs:
-        header[o.name] = {"dtype": o.dtype, "shape": list(o.shape), "data_offsets": [at, at + o.nbytes]}
+        header[o.name] = {
+            "dtype": o.dtype,
+            "shape": list(o.shape),
+            "data_offsets": [at, at + o.nbytes],
+        }
         offsets.append(at)
         at += o.nbytes
     blob = json.dumps(header, separators=(",", ":")).encode()
@@ -326,21 +407,33 @@ def _header_bytes(outs: list[Output]) -> tuple[bytes, list[int]]:
     return blob, offsets
 
 
-def write_file(path: Path, outs: list[Output]) -> None:
+def write_file(path: Path, outs: list[Output]) -> dict:
+    """Writes one file; returns its size and the sha256 of its bytes."""
     blob, _ = _header_bytes(outs)
     partial = path.with_name(path.name + ".partial")
+    digest, size = hashlib.sha256(), 0
+
+    def put(chunk: bytes) -> None:
+        nonlocal size
+        f.write(chunk)
+        digest.update(chunk)
+        size += len(chunk)
+
     with open(partial, "wb") as f:
-        f.write(struct.pack("<Q", len(blob)))
-        f.write(blob)
+        put(struct.pack("<Q", len(blob)))
+        put(blob)
         for o in outs:
             a = np.ascontiguousarray(o.make())
             if a.dtype != NUMPY[o.dtype] or a.shape != o.shape:
-                raise ConvertError(f"{o.name}: made {a.dtype} {a.shape}, planned {o.dtype} {o.shape}")
+                raise ConvertError(
+                    f"{o.name}: made {a.dtype} {a.shape}, planned {o.dtype} {o.shape}"
+                )
             flat = a.reshape(-1)
             step = max(1, (64 << 20) // a.itemsize)
             for start in range(0, flat.size, step):
-                f.write(flat[start:start + step].tobytes())
+                put(flat[start : start + step].tobytes())
     os.replace(partial, path)
+    return {"size": size, "sha256": digest.hexdigest()}
 
 
 def file_size(outs: list[Output]) -> int:
@@ -349,6 +442,7 @@ def file_size(outs: list[Output]) -> int:
 
 
 # --------------------------------------------------------------------------- driver
+
 
 def prepare(src: Path) -> tuple[Config, dict[str, list[Output]], list[dict]]:
     """Reads and checks everything; writes nothing."""
@@ -366,7 +460,9 @@ def prepare(src: Path) -> tuple[Config, dict[str, list[Output]], list[dict]]:
     problems = plan_mod.check(tensors, header)
     if problems:
         shown = "\n  ".join(problems[:20])
-        raise ConvertError(f"the checkpoint does not match the plan ({len(problems)} differences):\n  {shown}")
+        raise ConvertError(
+            f"the checkpoint does not match the plan ({len(problems)} differences):\n  {shown}"
+        )
     outer = check_experts(tensors, sources)
     return c, outputs(c, tensors, sources, outer), described
 
@@ -379,14 +475,26 @@ def convert(src: Path, out: Path) -> dict:
     total = sum(file_size(o) for o in files.values())
     free = shutil.disk_usage(out).free
     if free < total + (256 << 20):
-        raise ConvertError(f"{out}: {free / 1e9:.1f} GB free, the snapshot needs {total / 1e9:.1f} GB")
-    manifest = {"format": FORMAT, "version": VERSION, "sources": described, "tensors": {}}
+        raise ConvertError(
+            f"{out}: {free / 1e9:.1f} GB free, the snapshot needs {total / 1e9:.1f} GB"
+        )
+    manifest = {
+        "format": FORMAT,
+        "version": VERSION,
+        "sources": described,
+        "files": {},
+        "tensors": {},
+    }
     for group, outs in files.items():
-        write_file(out / f"{group}.safetensors", outs)
+        manifest["files"][f"{group}.safetensors"] = write_file(out / f"{group}.safetensors", outs)
         for o in outs:
-            manifest["tensors"][o.name] = {"file": f"{group}.safetensors", "dtype": o.dtype,
-                                           "shape": list(o.shape), "sources": o.sources,
-                                           "transform": TRANSFORMS[o.transform]}
+            manifest["tensors"][o.name] = {
+                "file": f"{group}.safetensors",
+                "dtype": o.dtype,
+                "shape": list(o.shape),
+                "sources": o.sources,
+                "transform": TRANSFORMS[o.transform],
+            }
     for name in SIDECARS:
         if (src / name).exists():
             shutil.copyfile(src / name, out / name)
@@ -399,15 +507,19 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--input", type=Path, required=True, help="directory holding the checkpoint")
     ap.add_argument("--output", type=Path, help="directory to write the snapshot to (new or empty)")
-    ap.add_argument("--plan", action="store_true", help="check the checkpoint and print sizes; write nothing")
+    ap.add_argument(
+        "--plan", action="store_true", help="check the checkpoint and print sizes; write nothing"
+    )
     args = ap.parse_args(argv)
     try:
         if args.plan or args.output is None:
             c, files, _ = prepare(args.input)
             total = sum(file_size(o) for o in files.values())
             count = sum(len(o) for o in files.values())
-            print(f"checkpoint matches the plan: {count} output tensors in {len(files)} files, "
-                  f"{total / 1e9:.2f} GB")
+            print(
+                f"checkpoint matches the plan: {count} output tensors in {len(files)} files, "
+                f"{total / 1e9:.2f} GB"
+            )
             return 0
         manifest = convert(args.input, args.output)
         print(f"wrote {len(manifest['tensors'])} tensors to {args.output}")

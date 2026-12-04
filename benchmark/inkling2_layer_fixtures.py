@@ -44,12 +44,20 @@ def conv_cases(rng: np.random.Generator) -> list[dict]:
         for t in range(steps):
             out, hist = ref.short_conv_step(xs[t], hist, weight, None if taps is None else taps[t])
             outs.append(_f32(out))
-        cases.append({
-            "name": name, "channels": channels, "k": k, "heads": heads,
-            "weight": _f32(weight), "history": _f32(history),
-            "x": [_f32(x) for x in xs], "taps": [] if taps is None else [_f32(t) for t in taps],
-            "out": outs, "history_after": _f32(hist),
-        })
+        cases.append(
+            {
+                "name": name,
+                "channels": channels,
+                "k": k,
+                "heads": heads,
+                "weight": _f32(weight),
+                "history": _f32(history),
+                "x": [_f32(x) for x in xs],
+                "taps": [] if taps is None else [_f32(t) for t in taps],
+                "out": outs,
+                "history_after": _f32(hist),
+            }
+        )
     return cases
 
 
@@ -67,10 +75,18 @@ def clip_cases(rng: np.random.Generator) -> list[dict]:
         norms = np.linalg.norm(x if scale is None else x * scale, axis=1)
         if not ((norms > threshold).any() and (norms < threshold).any()):
             raise SystemExit(f"clip {name}: needs rows on both sides of the threshold")
-        cases.append({
-            "name": name, "heads": heads, "dim": d, "threshold": threshold, "mult": mult,
-            "x": _f32(x), "scale": None if scale is None else _f32(scale), "out": _f32(out),
-        })
+        cases.append(
+            {
+                "name": name,
+                "heads": heads,
+                "dim": d,
+                "threshold": threshold,
+                "mult": mult,
+                "x": _f32(x),
+                "scale": None if scale is None else _f32(scale),
+                "out": _f32(out),
+            }
+        )
     return cases
 
 
@@ -80,10 +96,17 @@ def mix_cases(rng: np.random.Generator) -> list[dict]:
         n = 256
         states = np.concatenate([_half(rng, (1, n), s) for s in np.geomspace(0.5, 6, n_states)])
         queries = np.float32(rng.normal(0, 2, (n_queries, n))).astype(np.float64)
-        cases.append({
-            "name": name, "states": n_states, "queries": n_queries, "dim": n,
-            "state": _f32(states), "query": _f32(queries), "out": _f32(ref.depth_mix(states, queries)),
-        })
+        cases.append(
+            {
+                "name": name,
+                "states": n_states,
+                "queries": n_queries,
+                "dim": n,
+                "state": _f32(states),
+                "query": _f32(queries),
+                "out": _f32(ref.depth_mix(states, queries)),
+            }
+        )
     return cases
 
 
@@ -92,7 +115,11 @@ def combine_case(rng: np.random.Generator) -> dict:
     cur, msg = _half(rng, n, 1.0), _half(rng, n, 1.0)
     g, f = _half(rng, n, 1.5), _half(rng, n, 1.5)
     return {
-        "dim": n, "cur": _f32(cur), "message": _f32(msg), "gain_pre": _f32(g), "forget_pre": _f32(f),
+        "dim": n,
+        "cur": _f32(cur),
+        "message": _f32(msg),
+        "gain_pre": _f32(g),
+        "forget_pre": _f32(f),
         "out": _f32(ref.loop_combine(cur, msg, g, f)),
     }
 
@@ -103,7 +130,7 @@ def attention_cases(rng: np.random.Generator) -> list[dict]:
     heads, kv_heads, d, d_rel, extent = 6, 2, 128, 16, 8
     cases = []
     for name, window, first_pos, t_keys, pos in (
-        ("local", 12, 5, 20, 24),   # the window cuts the oldest keys
+        ("local", 12, 5, 20, 24),  # the window cuts the oldest keys
         ("global", None, 0, 20, 19),  # every key, most past the extent
         ("future-keys", None, 30, 20, 41),  # rows past the query are masked
         ("first-token", 12, 0, 1, 0),
@@ -116,14 +143,29 @@ def attention_cases(rng: np.random.Generator) -> list[dict]:
         sinks = _half(rng, heads, 2.0)
         gate_pre = _half(rng, (heads, d), 2.0)
         out = ref.attention_step(q, keys, values, first_pos, pos, r, table, sinks, window, extent)
-        cases.append({
-            "name": name, "heads": heads, "kv_heads": kv_heads, "dim": d, "d_rel": d_rel,
-            "extent": extent, "window": 0 if window is None else window, "first_pos": first_pos,
-            "keys_count": t_keys, "pos": pos,
-            "q": _f32(q), "keys": _f32(keys), "values": _f32(values), "r": _f32(r),
-            "rel_table": _f32(table), "sinks": _f32(sinks), "gate_pre": _f32(gate_pre),
-            "out": _f32(out), "gated": _f32(ref.gate(out, gate_pre)),
-        })
+        cases.append(
+            {
+                "name": name,
+                "heads": heads,
+                "kv_heads": kv_heads,
+                "dim": d,
+                "d_rel": d_rel,
+                "extent": extent,
+                "window": 0 if window is None else window,
+                "first_pos": first_pos,
+                "keys_count": t_keys,
+                "pos": pos,
+                "q": _f32(q),
+                "keys": _f32(keys),
+                "values": _f32(values),
+                "r": _f32(r),
+                "rel_table": _f32(table),
+                "sinks": _f32(sinks),
+                "gate_pre": _f32(gate_pre),
+                "out": _f32(out),
+                "gated": _f32(ref.gate(out, gate_pre)),
+            }
+        )
     return cases
 
 

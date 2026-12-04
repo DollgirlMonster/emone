@@ -45,8 +45,12 @@ class PlanTest(unittest.TestCase):
         self.by_name = {t.name: t for t in self.plan}
 
     def test_covers_the_quant_config_exactly(self):
-        listed = {n for g in self.quant["model"]["parameter_groups"] for n in g["tensors"]
-                  if n.startswith("model.llm.")}
+        listed = {
+            n
+            for g in self.quant["model"]["parameter_groups"]
+            for n in g["tensors"]
+            if n.startswith("model.llm.")
+        }
         self.assertEqual(set(self.by_name), listed)
         self.assertEqual(len(self.plan), len(listed))
 
@@ -64,13 +68,21 @@ class PlanTest(unittest.TestCase):
         # hidden 2304, expert width 1152, 128 experts; NVFP4 packs two values a byte
         w13 = self.by_name["model.llm.layers.0.mlp.experts.w13_weight"]
         self.assertEqual(w13.shape, (128, 2304, 1152))
-        self.assertEqual(w13.companions["model.llm.layers.0.mlp.experts.w13_weight_scale"], ("F8_E4M3", (128, 2304, 144)))
-        self.assertEqual(w13.companions["model.llm.layers.0.mlp.experts.w13_weight_amax"], ("F32", (128,)))
+        self.assertEqual(
+            w13.companions["model.llm.layers.0.mlp.experts.w13_weight_scale"],
+            ("F8_E4M3", (128, 2304, 144)),
+        )
+        self.assertEqual(
+            w13.companions["model.llm.layers.0.mlp.experts.w13_weight_amax"], ("F32", (128,))
+        )
         w2 = self.by_name["model.llm.layers.19.mlp.experts.w2_weight"]
         self.assertEqual(w2.shape, (128, 2304, 576))
         mx = self.by_name["model.llm.layers.23.mlp.experts.w2_weight"]
         self.assertEqual(mx.shape, (128, 2304, 1152))
-        self.assertEqual(mx.companions, {"model.llm.layers.23.mlp.experts.w2_weight_scale": ("U8", (128, 2304, 36))})
+        self.assertEqual(
+            mx.companions,
+            {"model.llm.layers.23.mlp.experts.w2_weight_scale": ("U8", (128, 2304, 36))},
+        )
 
     def test_layer_specific_tensors(self):
         # attn_queries.4 feeds layer 5, a full-attention layer: three queries
@@ -80,14 +92,20 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("model.llm.attn_res.attn_queries.23", self.by_name)
         ctl = {t.layer for t in self.plan if ".controllers." in t.name}
         self.assertEqual(ctl, set(range(6, 18)))
-        self.assertEqual(self.by_name["model.llm.layers.6.controllers.k.down_weight"].shape, (64, 4608))
-        self.assertEqual(self.by_name["model.llm.layers.11.attn.k_sconv.weight_proj"].shape, (32, 2304))
+        self.assertEqual(
+            self.by_name["model.llm.layers.6.controllers.k.down_weight"].shape, (64, 4608)
+        )
+        self.assertEqual(
+            self.by_name["model.llm.layers.11.attn.k_sconv.weight_proj"].shape, (32, 2304)
+        )
         self.assertEqual(self.by_name["model.llm.layers.11.attn.k_sconv.static_w"].shape, (4, 1024))
         self.assertIn("model.llm.layers.10.attn.k_sconv.weight", self.by_name)
         self.assertNotIn("model.llm.layers.11.attn.k_sconv.weight", self.by_name)
         self.assertNotIn("model.llm.layers.11.attn_norm.weight", self.by_name)
         self.assertEqual(self.by_name["model.llm.layers.0.attn.wr_du.weight"].shape, (384, 2304))
-        self.assertEqual(self.by_name["model.llm.middle_cycle_cross_pass_queries"].shape, (24, 2304))
+        self.assertEqual(
+            self.by_name["model.llm.middle_cycle_cross_pass_queries"].shape, (24, 2304)
+        )
 
     def _refuses(self, mutate, message):
         quant = copy.deepcopy(self.quant)
@@ -99,22 +117,29 @@ class PlanTest(unittest.TestCase):
         self._refuses(lambda g: g[0]["tensors"].append("model.llm.norm.weight"), "two quant groups")
 
     def test_refuses_a_missing_or_extra_tensor(self):
-        self._refuses(lambda g: g[1]["tensors"].remove("model.llm.layers.3.mlp_norm.weight"), "differs")
-        self._refuses(lambda g: g[1]["tensors"].append("model.llm.layers.3.mystery.weight"), "differs")
+        self._refuses(
+            lambda g: g[1]["tensors"].remove("model.llm.layers.3.mlp_norm.weight"), "differs"
+        )
+        self._refuses(
+            lambda g: g[1]["tensors"].append("model.llm.layers.3.mystery.weight"), "differs"
+        )
 
     def test_refuses_a_packed_non_expert(self):
         def move(g):
             g[1]["tensors"].remove("model.llm.layers.3.attn.wq_du.weight")
             g[2]["tensors"].append("model.llm.layers.3.attn.wq_du.weight")
+
         self._refuses(move, "only routed experts")
 
     def test_refuses_an_unknown_format(self):
         def fp4(g):
             g[2]["compute_dtype"] = "fp4"
+
         self._refuses(fp4, "unknown quant group")
 
         def scales(g):
             g[2]["weight_scale_format"] = "plain"
+
         self._refuses(scales, "amax_denominator")
 
 
@@ -144,7 +169,10 @@ class CheckTest(unittest.TestCase):
         self.assertIn("unexpected model.llm.layers.2.mystery", problems)
 
     def test_reads_only_the_header(self):
-        header = {"__metadata__": {"format": "pt"}, "a": {"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, 12]}}
+        header = {
+            "__metadata__": {"format": "pt"},
+            "a": {"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, 12]},
+        }
         raw = json.dumps(header).encode()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "x.safetensors"
