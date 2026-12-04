@@ -112,6 +112,10 @@ public final class MetalContext: @unchecked Sendable {
         "kv_cache_quantize": "Metal/Quant",
         "fused": "Metal/Fusions",
         "gdn": "Metal/GDN",
+        // Not in `shaderModules`: Inkling 2's expert kernels compile as their
+        // own library (`moduleLibrary`), so a defect there cannot stop the
+        // shared runtime library, and every other model, from loading.
+        "inkling2": "Metal/Inkling2",
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",

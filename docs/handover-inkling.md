@@ -130,7 +130,7 @@ Written, test-first:
 - `benchmark/inkling2_ref.py`: the numpy reference (decode tables, NVFP4 and
   MXFP8 dequant, GEMV, `situ`, routing, the routed MoE with every
   intermediate). It is the ground truth.
-- `benchmark/test_inkling2_ref.py`: 21 tests, run green here
+- `benchmark/test_inkling2_ref.py`: 21 tests (25 with `KernelDecodeTest`, below), run green here
   (`cd benchmark && python3 -m unittest test_inkling2_ref`). They check the
   reference against what it did not compute: the published code points,
   llama.cpp's own NVFP4 block decode (a different byte layout and scale
@@ -161,3 +161,54 @@ cd benchmark && python3 -m unittest test_inkling2_ref
 Next: the Metal kernels (NVFP4 and MXFP8 GEMV, then the fused gate-up with
 `situ` and the down projection), each tested against `Inkling2Ref` and benched
 against the int4 kernels.
+
+### 2026-12-04: the expert kernels (cloud session, not yet compiled or run)
+
+Written, test-first against `Inkling2Ref`:
+
+- `sources/Emone/Metal/Inkling2/inkling2.metal`: a GEMV in each format, the
+  per-expert gate-up fused with `situ` (one simdgroup reads gate row `2i` and up
+  row `2i+1`, so the checkpoint's interleave is kept as is), and the down
+  projection fused with the routing-weighted combine. Decoding uses no lookup
+  table: E2M1 and E4M3 become half bit patterns and UE8M0 a float exponent,
+  with the powers of two folded into the per-block scale.
+  `KernelDecodeTest` in `test_inkling2_ref.py` checks those identities over
+  every code. First cut for correctness, one simdgroup per output row; **not
+  tuned or measured**.
+- It compiles as **its own library** (`MetalContext.moduleLibrary`, module
+  `inkling2`, listed in `shaderSubdirectories` but not `shaderModules`), so a
+  compile error there throws from `Inkling2ExpertKernels.init` and cannot stop
+  the shared runtime library, or any other model, from loading.
+- `sources/Emone/Kernels/Inkling2/Inkling2ExpertKernels.swift`: the wrapper.
+  It preconditions the block multiples and the row alignment the vector loads
+  need: 8 bytes for NVFP4 and 16 for MXFP8. The converter has to keep the
+  stacked expert tensors at those alignments.
+- `tests/Emone/Kernels/Inkling2/Inkling2ExpertKernelTests.swift`: the
+  GEMV against the fixtures and against seeded random rows of 1152 and 2304
+  columns at aligned non-zero offsets, plus both routed-expert kernels against
+  the MoE fixtures and against a 10-expert top-8 case (hidden 576, `n_ff` 288,
+  ids out of order). The bars are `Tolerance.fp16Reduction` for single
+  reductions and `fp16ChainedReduction` for the combined output.
+
+**Not compiled and not run**: there is no Swift or Metal in the container.
+What did run is a numpy emulation of the kernels' arithmetic (f32
+accumulation, half `x`, `h` and outputs) on the same inputs. It came in at
+relative errors of 1.5e-4 to 4.7e-4 against bars of 5e-3 and 1e-2, so a
+failure on the Mac points at the Metal or Swift code, not at the tolerances.
+The hidden 576 / `n_ff` 288 shape is a test size, not the model's.
+
+To run on the Mac (no model needed):
+
+```bash
+swift build -c release
+swift test --no-parallel --filter Inkling2
+cd benchmark && python3 -m unittest test_inkling2_ref
+```
+
+`--filter Inkling2` runs `Inkling2RefTests` and `Inkling2ExpertKernelTests`.
+If the library fails to compile, the error comes back from
+`Inkling2ExpertKernels.init` as `libraryCompileFailed` with the Metal
+compiler's message.
+
+Next: the router on GPU (sigmoid top-k with the correction bias), then the
+converter and loader, which decide the on-disk layout and the alignments above.

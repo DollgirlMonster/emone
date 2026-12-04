@@ -220,5 +220,41 @@ class FixturesTest(unittest.TestCase):
         self.assertEqual(stale, [], "run: cd benchmark && python3 inkling2_fixtures.py")
 
 
+class KernelDecodeTest(unittest.TestCase):
+    """The bit tricks `Metal/Inkling2/inkling2.metal` decodes with, checked
+    over every code against the reference tables."""
+
+    @staticmethod
+    def half_bits(bits: int) -> float:
+        return float(np.array([bits], dtype=np.uint16).view(np.float16)[0])
+
+    def test_e2m1_as_half_bits(self):
+        for n in range(16):
+            got = self.half_bits(((n & 8) << 12) | ((n & 7) << 9)) * 2.0**14
+            want = ref.E2M1_VALUES[n]
+            self.assertEqual(got, want, f"E2M1 {n}")
+            self.assertEqual(np.signbit(got), np.signbit(want), f"E2M1 sign {n}")
+
+    def test_e4m3_as_half_bits(self):
+        for c in range(256):
+            want = ref.E4M3FN_VALUES[c]
+            if np.isnan(want):
+                continue  # rejected by the converter, never decoded
+            got = self.half_bits(((c & 0x80) << 8) | ((c & 0x7F) << 7)) * 2.0**8
+            self.assertEqual(got, want, f"E4M3 0x{c:02x}")
+
+    def test_ue8m0_as_float_bits(self):
+        for s in range(247):
+            got = float(np.array([(s + 8) << 23], dtype=np.uint32).view(np.float32)[0])
+            self.assertEqual(got * 2.0**-8, ref.UE8M0_VALUES[s], f"UE8M0 {s}")
+
+    def test_little_endian_word_order(self):
+        # Nibble i of a little-endian uint is element i (NVFP4); byte i is
+        # element i (MXFP8).
+        packed = ref.pack_e2m1(np.arange(8, dtype=np.uint8))
+        word = int(np.frombuffer(packed.tobytes(), dtype="<u4")[0])
+        self.assertEqual([(word >> (4 * i)) & 0xF for i in range(8)], list(range(8)))
+
+
 if __name__ == "__main__":
     unittest.main()
