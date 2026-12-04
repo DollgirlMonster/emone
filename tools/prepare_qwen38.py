@@ -974,10 +974,18 @@ TOKENIZER_FILES = (
 )
 
 
+# Where a checkpoint keeps the conventional Hugging Face tokenizer. Qwen 4's
+# root holds a tiktoken vocabulary and a Python chat encoder that need
+# `trust_remote_code`; the same BPE vocabulary as Qwen 3.5, with a Jinja chat
+# template, ships in `tokenizer-compat/`, and that is what Emone reads.
+TOKENIZER_DIRS = {"Qwen/Qwen4-35B-A3B": "tokenizer-compat/"}
+
+
 def fetch_tokenizer(out: Path) -> None:
     """Copy the tokenizer beside the weights, so the snapshot stands alone."""
+    subdir = TOKENIZER_DIRS.get(REPO, "")
     for name, required in TOKENIZER_FILES:
-        url = f"{BASE}/{name}"
+        url = f"{BASE}/{subdir}{name}"
         result = subprocess.run(["curl", "-sfL", "--max-time", "300", url], capture_output=True)
         if result.returncode != 0 or not result.stdout:
             if required:

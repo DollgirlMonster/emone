@@ -162,8 +162,8 @@ row_staging_dirs() {
       convert_qwen38_mtp)  printf 'drop:%s\n' "$WORK/qwen38-mtp-affine" ;;
       convert_qwen36_mtp)  printf 'drop:%s\n' "$WORK/qwen36-mtp-affine" ;;
       prepare_ornith_mtp)  printf 'drop:%s\n' "$WORK/ornith-mtp-affine" "$WORK/ornith-mtp-src" ;;
-      convert)             printf 'drop:%s\n' "$WORK/qwen38-affine-${_w}bit"
-                           printf 'reuse:%s\n' "$WORK/qwen38-shards" ;;
+      convert)             printf 'drop:%s\n' "$WORK/${preset:-qwen38}-affine-${_w}bit"
+                           printf 'reuse:%s\n' "$WORK/${preset:-qwen38}-shards" ;;
       # Both MoE widths are quantized into the same pair of snapshots by one
       # run, so every one of these is what the *other* width would consume.
       convert_qwen35moe)   printf 'reuse:%s\n' "$WORK/${preset}-affine-4bit" "$WORK/${preset}-affine-8bit" \
@@ -288,6 +288,10 @@ CATALOGUE=(
   "qwen38flash|qwen3.8-flash-next_125B_A6B_4Bit|4|convert"
   "qwen38flash-8bit|qwen3.8-flash-next_125B_A6B_8Bit|8|convert"
   "qwen38flash-mtp|qwen3.8-flash-next_125B_A6B_MTP_4Bit|4|convert_qwen38_mtp"
+  # Qwen4-35B-A3B: the same qwen4_exp converter as qwen38flash, from Qwen's
+  # own bf16 release (114 GB). The 5th field names the checkpoint.
+  "qwen4|qwen4_35B_A3B_4Bit|4|convert|qwen4"
+  "qwen4-8bit|qwen4_35B_A3B_8Bit|8|convert|qwen4"
   "katcoder|kat-coder-v2.5_35B_A3B_4Bit|4|convert_qwen35moe|katcoder|katcoder-8bit"
   "katcoder-8bit|kat-coder-v2.5_35B_A3B_8Bit|8|convert_qwen35moe|katcoder|katcoder"
   "agentworld|qwen-agentworld_35B_A3B_4Bit|4|convert_qwen35moe|agentworld|agentworld-8bit"
@@ -457,7 +461,7 @@ install_one() {
   for row in "${CATALOGUE[@]+"${CATALOGUE[@]}"}"; do
     # Six fields on the MoE rows, four elsewhere; the trailing two are only
     # read by the convert_qwen35moe branch, not here.
-    IFS='|' read -r name dir width source _ _ <<<"$row"
+    IFS='|' read -r name dir width source preset _ <<<"$row"
     [[ "$name" == "$want" ]] || continue
     found=1
     if [[ -d "$MODELS/$dir" ]]; then
@@ -521,28 +525,37 @@ install_one() {
         ;;
       convert)
         # Qwen's own bf16 release, quantized one shard at a time by
-        # tools/prepare_qwen38.py (a 360 GB fetch per width), then repacked.
+        # tools/prepare_qwen38.py, then repacked: Qwen3.8-Flash-Next (a 360 GB
+        # fetch per width) or, with the `qwen4` preset, Qwen4-35B-A3B (114 GB,
+        # whose shards are kept so the other width does not fetch them again).
         [[ -x "$BIN" ]] || { echo "build EmoneRepack first: swift build -c release" >&2; return 1; }
+        local stage="qwen38" repo="Qwen/Qwen3.8-Flash-Next" model_id="qwen3.8-flash-next"
+        local keep_arg=""
+        if [[ "${preset:-}" == qwen4 ]]; then
+          stage="qwen4" repo="Qwen/Qwen4-35B-A3B" model_id="qwen4-35b-a3b"
+          keep_arg="--keep-shards"
+        fi
+        local snapshot="$WORK/${stage}-affine-${width}bit"
         # A mirror: HF_ENDPOINT is the Hub's own variable, and the converter
         # fetches the checkpoint and its small JSON files from it when set.
         local endpoint_arg=""
         if [[ -n "${HF_ENDPOINT:-}" ]]; then endpoint_arg="--endpoint=${HF_ENDPOINT}"; fi
-        if [[ ! -f "$WORK/qwen38-affine-${width}bit/model.safetensors.index.json" ]]; then
-          echo "converting $name -> $WORK/qwen38-affine-${width}bit"
+        if [[ ! -f "$snapshot/model.safetensors.index.json" ]]; then
+          echo "converting $name -> $snapshot"
           # A run killed mid-conversion resumes: finished output shards are kept
           # and the checkpoint shards they came from are not fetched again.
-          "$python" tools/prepare_qwen38.py --bits "$width" \
-              --output "$WORK/qwen38-affine-${width}bit" \
-              --work "$WORK/qwen38-shards" ${endpoint_arg:+"$endpoint_arg"} || return 1
+          "$python" tools/prepare_qwen38.py --repo "$repo" --bits "$width" \
+              --output "$snapshot" ${keep_arg:+"$keep_arg"} \
+              --work "$WORK/${stage}-shards" ${endpoint_arg:+"$endpoint_arg"} || return 1
         fi
-        # `--share-ngram-table` hardlinks the 102 GB table from the staging
+        # `--share-ngram-table` hardlinks the n-gram table from the staging
         # snapshot into the install, which only works on one filesystem. With
         # EMONE_MODELS_DIR on another volume, leave the flag off so the
         # repack copies it and its own disk-space check is the one that applies.
         local share_arg=""
         mkdir -p "$MODELS" || return 1
         local staging_device models_device
-        staging_device="$(stat -f '%d' "$WORK/qwen38-affine-${width}bit" 2>/dev/null || echo)"
+        staging_device="$(stat -f '%d' "$snapshot" 2>/dev/null || echo)"
         models_device="$(stat -f '%d' "$MODELS" 2>/dev/null || echo)"
         if [[ -n "$staging_device" && "$staging_device" == "$models_device" ]]; then
           share_arg="--share-ngram-table"
@@ -551,8 +564,8 @@ install_one() {
           echo "      ngram_table.bin will be copied rather than hardlinked"
         fi
         echo "installing $name -> models/$dir"
-        "$BIN" --input-snapshot "$WORK/qwen38-affine-${width}bit" \
-            --model-id qwen3.8-flash-next ${share_arg:+"$share_arg"} --output "$MODELS/$dir"
+        "$BIN" --input-snapshot "$snapshot" \
+            --model-id "$model_id" ${share_arg:+"$share_arg"} --output "$MODELS/$dir"
         ;;
       convert_qwen38_mtp)
         # The draft head's 31 tensors, range-fetched from Qwen's original by

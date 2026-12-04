@@ -561,8 +561,7 @@ struct ArchInfo: Sendable, Equatable {
             pleVocabDivisor: iOpt("make_ngram_vocab_size_divisible_by", 128),
             routerNormTopK: (tc["norm_topk_prob"] as? Bool) ?? true,
             quantGroupSize: group)
-        try crossCheckQwen38FlashNext(arch, configPath: configPath)
-        try crossCheckQwen4_35B(arch, configPath: configPath)
+        try crossCheckQwen4ExpShapes(arch, configPath: configPath)
         return arch
     }
 
@@ -676,6 +675,16 @@ struct ArchInfo: Sendable, Equatable {
                     + "Qwen3.8-Flash-Next contract: expected "
                     + problems.joined(separator: ", "))
         }
+    }
+
+    /// The `qwen4_exp` family ships at two shapes; a config at either one is
+    /// held to that shape's contract.
+    private static func crossCheckQwen4ExpShapes(
+        _ a: ArchInfo,
+        configPath: String
+    ) throws {
+        try crossCheckQwen38FlashNext(a, configPath: configPath)
+        try crossCheckQwen4_35B(a, configPath: configPath)
     }
 
     /// Qwen4-35B-A3B contract (mirrors the runtime's `ArchConfig.qwen4_35B_A3B`).
