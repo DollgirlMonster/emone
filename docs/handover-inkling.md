@@ -43,7 +43,7 @@ fuller write-up is https://claude.ai/artifact/MB2VvQiNkCeMjnKnP2YYvG
 | residuals | block attention residuals: a softmax over the earlier 6-layer block outputs with learned queries, done before attention and again before the FFN |
 | MoE | 128 experts, top-8, sigmoid routing with bias, `route_scale` 8, no shared expert. Width 1152. Activation `situ`: beta·tanh(g/beta)·sigmoid(g) × lb·tanh(u/lb) |
 | head | vocab 201024 padded (200058 real), final softcap 30, tiktoken tokenizer |
-| weights | one 19.5 GB safetensors, NVFP4 (E2M1 with an E4M3 scale per 16 values) with MXFP8 for the last 4 layers, modelopt. `mtp.safetensors` is 636 MB (3 layers, block 8). The vision tower is not needed for text |
+| weights | one 19.5 GB safetensors. Only the routed experts (`w13_weight`, `w2_weight`) are packed: NVFP4 (`nvfp4_nearest`, E2M1 with an E4M3 scale per 16 values and a per-expert `amax / outer_scale_denominator`) with MXFP8 (`mxfp8_nearest`) for the last 4 layers, per-tensor in `hf_quant_config.json`. Everything else is floating point. `mtp.safetensors` is 636 MB (3 layers, block 8). The vision tower is not needed for text |
 
 ## Why kernels come first
 
@@ -57,10 +57,13 @@ problem.
 
 The M1 has no FP4 or FP8 hardware, so NVFP4 dequantizes through a 16-entry
 lookup, with the same bytes as int4. Converting to emone's int4 affine format
-loses accuracy, because E2M1 values are not evenly spaced. Every GEMV and MoE
-kernel therefore needs an NVFP4 version. Write those from the start with the
-lessons from MLX `qmv_fast`: several rows per simdgroup, and x held in
-registers.
+loses accuracy, because E2M1 values are not evenly spaced. The routed-expert
+kernels (gate-up with `situ`, and down) therefore need NVFP4 and MXFP8
+versions. Attention, the router and the head are floating point in the
+checkpoint, so they can use the existing BF16 GEMV (or emone's own
+quantization, which is a separate decision). Write the expert kernels from the
+start with the lessons from MLX `qmv_fast`: several rows per simdgroup, and x
+held in registers.
 
 Reading list:
 - BaseRT, arXiv 2607.00501: a native Metal runtime with per-format GEMVs.
@@ -92,3 +95,69 @@ Open questions: the precision of the head and embeddings (read
 `hf_quant_config.json`), how the relative bias behaves past 1024 on the global
 layers (llama.cpp pads one zero column), and whether the MTP head is worth
 porting later.
+
+## Progress
+
+### 2026-12-04: the reference for step 2 (cloud session, not yet run on a Mac)
+
+Read from llama.cpp master the same day, because Hugging Face was unreachable
+from the session: `conversion/inkling2.py` (how the checkpoint's experts are
+stored) and `build_moe_ffn` in `src/llama-graph.cpp` (routing and `situ`).
+What that settled, which the brief above did not have:
+
+- **Only the routed experts are packed.** The converter rejects any other
+  one-byte tensor. Each expert tensor is stacked `[E, rows, cols]`, its scheme
+  named per tensor in `hf_quant_config.json`.
+- **NVFP4** is `nvfp4_nearest` with scale format `amax_denominator`: weight
+  `uint8 [E, rows, cols/2]` with the **low nibble the even column**, `_scale`
+  E4M3FN `[E, rows, cols/16]` (finite, nonnegative), `_amax` f32 `[E]`,
+  `_outer_scale_denominator` f32 `[1]`. Value is
+  `E2M1 * E4M3(scale) * amax[e] / denominator`.
+- **MXFP8** is `mxfp8_nearest`: weight E4M3FN `[E, rows, cols]`, `_scale`
+  UE8M0 `[E, rows, cols/32]`; value is `E4M3 * 2^(scale - 127)`.
+- **`w13` interleaves gate and up by row**: row `2i` is gate row `i`, row
+  `2i+1` is up row `i`. The converter's job is to decide whether emone's layout
+  keeps that interleave (one GEMV, gate and up in adjacent rows, which suits a
+  fused `situ`) or splits it.
+- **Routing**: sigmoid of f32 router logits; experts chosen on
+  `sigmoid + e_score_correction_bias`; weights are the *unbiased* sigmoid of
+  the chosen ones, divided by `(sum + 1e-20)`, times `route_scale`.
+- **`situ`**: `beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb)`, and when
+  `situ_linear_beta <= 0` the `up` side is used as is.
+
+Written, test-first:
+
+- `benchmark/inkling2_ref.py`: the numpy reference (decode tables, NVFP4 and
+  MXFP8 dequant, GEMV, `situ`, routing, the routed MoE with every
+  intermediate). It is the ground truth.
+- `benchmark/test_inkling2_ref.py`: 21 tests, run green here
+  (`cd benchmark && python3 -m unittest test_inkling2_ref`). They check the
+  reference against what it did not compute: the published code points,
+  llama.cpp's own NVFP4 block decode (a different byte layout and scale
+  convention), and a dense formulation of the MoE. Mutating the nibble order or
+  weighing with the biased score makes them fail.
+- `benchmark/inkling2_fixtures.py` writes
+  `tests/Emone/Kernels/Inkling2/Inkling2Fixtures/*.json` (about 380 KB):
+  code-point tables, NVFP4 and MXFP8 GEMV cases (including every code, the
+  scale corners and a nibble-order case), `situ` cases, and an 8-expert top-4
+  MoE in each format. `--check` and the test suite fail when they are stale.
+  `situ_beta` 4 and `situ_linear_beta` 8 there are stand-ins until the real
+  config is read.
+- `sources/EmoneValidation/Support/Reference/Quant/Inkling2Ref.swift` and
+  `tests/Emone/Kernels/Inkling2/Inkling2RefTests.swift`: the Swift CPU
+  reference and its tests against those fixtures, the same shape as
+  `DequantInt4GemvRef`. `Package.swift` copies the fixture folder into
+  `EmoneTests`. **Not compiled**: the cloud container has no Swift. The lint
+  gates that run on Linux (force-cast, func-length, sendable, arch-path) pass.
+
+To run on the Mac (no model needed):
+
+```bash
+swift build -c release
+swift test --no-parallel --filter Inkling2RefTests
+cd benchmark && python3 -m unittest test_inkling2_ref
+```
+
+Next: the Metal kernels (NVFP4 and MXFP8 GEMV, then the fused gate-up with
+`situ` and the down projection), each tested against `Inkling2Ref` and benched
+against the int4 kernels.
