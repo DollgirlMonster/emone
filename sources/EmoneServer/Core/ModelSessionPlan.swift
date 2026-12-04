@@ -157,7 +157,13 @@ public struct ModelSessionPlan: Sendable {
     ) -> ModelSessionPlan {
         ModelSessionPlan(
             modelDirectory: modelDirectory,
-            maxContext: arguments.maxContext,
+            // Stated before the load, from the manifest, so request validation
+            // and the banner already see the model's own limit.
+            maxContext: RuntimeConfiguration.servedContext(
+                requested: arguments.maxContext,
+                ropeScalingMode: arguments.ropeScalingMode,
+                nativeContext: ArchConfig.nativeContextTokens(directoryURL: modelDirectory)
+                    ?? arguments.maxContext),
             // MTP overrides the requested width inside `sessionSlots`.
             slots: arguments.sessionSlots,
             promptCacheMode: arguments.promptCacheMode,

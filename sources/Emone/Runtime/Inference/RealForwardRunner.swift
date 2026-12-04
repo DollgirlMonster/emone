@@ -512,7 +512,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             slots > 0 && slots <= KVCacheManager.maximumSlots,
             "slots must be between 1 and \(KVCacheManager.maximumSlots)")
         self.slots = slots
-        try runtimeConfiguration.validate(maxContext: maxContext)
+        try runtimeConfiguration.validate(
+            maxContext: maxContext, nativeContext: model.config.nativeContextTokens)
         let yarnParameters: YaRNRoPEParameters?
         if runtimeConfiguration.ropeScalingMode == .yarn {
             guard model.config.ropeNeoxSubdim else {
@@ -522,7 +523,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 headDim: model.config.fullHeadDim,
                 partialRotaryFactor: model.config.partialRotaryFactor,
                 theta: model.config.fullRopeTheta,
-                targetContextTokens: runtimeConfiguration.yarnContextTokens)
+                targetContextTokens: runtimeConfiguration.yarnContextTokens,
+                originalContextTokens: model.config.nativeContextTokens)
         } else {
             yarnParameters = nil
         }

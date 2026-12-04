@@ -526,7 +526,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     /// tuple straight back into the next -- the same shape as Model.load.
     public static func load(
         modelDirectory: URL,
-        maxContext: Int,
+        maxContext requestedMaxContext: Int,
         slots: Int = 1,
         promptCacheMode: ServerPromptCacheMode = .multiPrefix,
         promptCacheMaximumEntries: Int = 16,
@@ -690,6 +690,9 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             ? try ModelWeightsRegistry.shared.weights(directory: modelDirectory, load: loadModel)
             : nil
         let model = try sharedWeights?.model ?? loadModel()
+        let maxContext = RuntimeConfiguration.servedContext(
+            requested: requestedMaxContext, ropeScalingMode: ropeScalingMode,
+            nativeContext: model.config.nativeContextTokens)
         let runtime = try RuntimeConfiguration(
             expertCacheSlots: loadSlots,
             expertCachePolicy: loadRuntime.expertCachePolicy,
