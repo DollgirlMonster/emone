@@ -210,5 +210,29 @@ If the library fails to compile, the error comes back from
 `Inkling2ExpertKernels.init` as `libraryCompileFailed` with the Metal
 compiler's message.
 
-Next: the router on GPU (sigmoid top-k with the correction bias), then the
-converter and loader, which decide the on-disk layout and the alignments above.
+### 2026-12-04: the router (cloud session, not yet compiled or run)
+
+Two more kernels in the same library: `inkling2_router_logits` (bfloat16
+router `[E, hidden]` times half `x`, float logits) and
+`inkling2_router_select` (one simdgroup: sigmoid, top-k on sigmoid + bias with
+ties to the lower id and NaN last, the unbiased weights normalized and times
+`route_scale`). It writes `ids` (`uint32[topK]`) and `weights` (`float[topK]`)
+best first, and the expert kernels read exactly those two buffers; that pair
+is the whole contract between the router and the experts. Limits, enforced by
+the wrapper: at most 1024 experts and a top-k of at most 32.
+
+The router weight is assumed **bfloat16**, the bias float32. That is a guess
+until the checkpoint's dtypes are read, and the converter is where to change
+it.
+
+Tests: `router.json` (128 experts, top 8, hidden 128 as a test size, bias
+that changes routes, every adjacent pair of the top nine at least 1e-5 apart),
+plus the two MoE fixtures, a tie-break and NaN case at 100 experts (padding
+lanes), and the whole routed MoE on the GPU from `x` alone (router into
+gate-up into down). A numpy emulation of the select kernel, lane by lane,
+matches every fixture's ids, with logits and weights near 1e-7 relative.
+
+To run, as before: `swift test --no-parallel --filter Inkling2`.
+
+Next: the converter and loader, which decide the on-disk layout and the
+alignments above.

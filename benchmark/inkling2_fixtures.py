@@ -230,6 +230,42 @@ def _moe(fmt: str, seed: int) -> dict:
     return out
 
 
+def router() -> dict:
+    """The router alone at the model's expert count: 128 experts, top 8.
+
+    `hidden` is a test size, not the model's. The router weight is bfloat16
+    (exact here), the bias float32, x float16, as the kernel takes them.
+    """
+    rng = np.random.default_rng(0x1A4B_0006)
+    hidden, n_experts, top_k, n_tokens = 128, 128, 8, 4
+    router_w = _bf16_exact(rng.normal(0, 0.09, (n_experts, hidden)))
+    router_bias = np.float32(rng.normal(0, 0.05, n_experts)).astype(np.float64)
+    tokens = []
+    unbiased_differs = False
+    for _ in range(n_tokens):
+        x = _half_exact(rng, hidden)
+        logits = ref.gemv(router_w, x)
+        ids, weights = ref.route(logits, router_bias, top_k, ROUTE_SCALE)
+        probs = 1.0 / (1.0 + np.exp(-logits))
+        ranked = np.sort(probs + router_bias)[::-1]
+        # Float32 noise is ~1e-7 here; keep every adjacent pair in the top
+        # k + 1 apart by far more, so the order itself is checkable.
+        if np.min(ranked[:top_k] - ranked[1:top_k + 1]) < 1e-5:
+            raise SystemExit("router: ranking margin too thin; pick another seed")
+        plain, _ = ref.route(logits, None, top_k, ROUTE_SCALE)
+        unbiased_differs |= set(plain.tolist()) != set(ids.tolist())
+        tokens.append({
+            "x": _f32(x), "logits": _f32(logits),
+            "ids": [int(i) for i in ids], "weights": _f32(weights),
+        })
+    if not unbiased_differs:
+        raise SystemExit("router: the selection bias changed no route; pick another seed")
+    return {
+        "hidden": hidden, "n_experts": n_experts, "top_k": top_k, "route_scale": ROUTE_SCALE,
+        "router_w": _f32(router_w), "router_bias": _f32(router_bias), "tokens": tokens,
+    }
+
+
 def build() -> dict[str, dict]:
     return {
         "tables.json": tables(),
@@ -238,6 +274,7 @@ def build() -> dict[str, dict]:
         "situ.json": situ_cases(),
         "moe_nvfp4.json": _moe("nvfp4", 0x1A4B_0004),
         "moe_mxfp8.json": _moe("mxfp8", 0x1A4B_0005),
+        "router.json": router(),
     }
 
 

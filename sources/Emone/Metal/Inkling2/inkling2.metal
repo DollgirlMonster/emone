@@ -246,3 +246,101 @@ template <typename F, bool kOuter>
 
 INKLING2_INSTANTIATE("inkling2_down_combine_nvfp4", inkling2_down_combine<NVFP4, true>)
 INKLING2_INSTANTIATE("inkling2_down_combine_mxfp8", inkling2_down_combine<MXFP8, false>)
+
+// ---------------------------------------------------------------------------
+// Router, in two steps. Its output, `ids` (uint[topK]) and `weights`
+// (float[topK]) best first, is exactly what `inkling2_gate_up_situ` and
+// `inkling2_down_combine` take: that pair is the one contract between them.
+//
+// Step 1: logits[e] = W[e, :] . x, W bfloat16 [E, hidden], accumulated in
+// float. Grid: ceil(E / 8) threadgroups of 256 threads. The router is a few
+// hundred KB, so this is plain strided loads, no vectorizing.
+// ---------------------------------------------------------------------------
+[[kernel]] void inkling2_router_logits(
+    device const bfloat* W      [[buffer(0)]],
+    device const half*   x      [[buffer(1)]],
+    device float*        logits [[buffer(2)]],
+    constant uint&       E      [[buffer(3)]],
+    constant uint&       hidden [[buffer(4)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint e = tg * kRowsPerTG + sg;
+    if (e >= E) return;
+    device const bfloat* row = W + ulong(e) * hidden;
+    float acc = 0.0f;
+    for (uint i = lane; i < hidden; i += 32) acc = fma(float(row[i]), float(x[i]), acc);
+    const float total = simd_sum(acc);
+    if (lane == 0) logits[e] = total;
+}
+
+// Step 2: sigmoid, choose topK on sigmoid + bias, weigh with the unbiased
+// sigmoid normalized over the chosen ones, times routeScale. One simdgroup:
+// each lane holds E/32 experts in registers, and each of the topK rounds is a
+// simd max over the scores and then a simd min over the ids that reach it,
+// so ties go to the lower id, as in the reference. A NaN score counts as
+// -inf, so it is chosen only once nothing finite is left.
+// Grid: one threadgroup of 32 threads. Needs E <= 1024 and topK <= min(E, 32).
+// `hasBias` 0 means no correction bias (and `bias` is not read).
+// ---------------------------------------------------------------------------
+constant constexpr uint kRouterMaxPerLane = 32;   // E <= 1024
+
+[[kernel]] void inkling2_router_select(
+    device const float* logits     [[buffer(0)]],
+    device const float* bias       [[buffer(1)]],
+    device uint*        ids        [[buffer(2)]],
+    device float*       weights    [[buffer(3)]],
+    constant uint&      E          [[buffer(4)]],
+    constant uint&      topK       [[buffer(5)]],
+    constant float&     routeScale [[buffer(6)]],
+    constant uint&      hasBias    [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint per = (E + 31u) / 32u;
+    float score[kRouterMaxPerLane];
+    float prob[kRouterMaxPerLane];
+    bool taken[kRouterMaxPerLane];
+    for (uint j = 0; j < per; ++j) {
+        const uint e = lane + 32u * j;
+        taken[j] = e >= E;
+        prob[j] = 0.0f;
+        score[j] = -INFINITY;
+        if (e < E) {
+            // precise::, because the library compiles with fast math and a
+            // flipped route changes which experts run, not just a rounding.
+            const float p = 1.0f / (1.0f + precise::exp(-logits[e]));
+            const float s = p + (hasBias != 0u ? bias[e] : 0.0f);
+            prob[j] = p;
+            score[j] = isnan(s) ? -INFINITY : s;
+        }
+    }
+    float sum = 0.0f;
+    for (uint k = 0; k < topK; ++k) {
+        float best = -INFINITY;
+        uint bestE = 0xFFFFFFFFu;
+        float bestP = 0.0f;
+        for (uint j = 0; j < per; ++j) {
+            const uint e = lane + 32u * j;
+            if (taken[j]) continue;
+            if (score[j] > best || (score[j] == best && e < bestE)) {
+                best = score[j];
+                bestE = e;
+                bestP = prob[j];
+            }
+        }
+        const float top = simd_max(best);
+        const uint win = simd_min(best == top ? bestE : 0xFFFFFFFFu);
+        if (bestE == win) taken[(win - lane) / 32u] = true;
+        const float p = simd_sum(bestE == win ? bestP : 0.0f);
+        sum += p;
+        if (lane == 0) {
+            ids[k] = win;
+            weights[k] = p;
+        }
+    }
+    if (lane == 0) {
+        const float scale = routeScale / (sum + 1e-20f);
+        for (uint k = 0; k < topK; ++k) weights[k] *= scale;
+    }
+}

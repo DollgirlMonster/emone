@@ -191,27 +191,34 @@ import EmoneValidationSupport
         return (Fp16Buffer.read(h, count: c.topK * w.nFF), Fp16Buffer.read(y, count: w.hidden))
     }
 
-    @Test(arguments: ["moe_nvfp4", "moe_mxfp8"])
-    func routedExpertsMatchTheFixture(file: String) throws {
-        let doc = try Fixtures.load(file, as: Fixtures.MoEFile.self)
+    /// The MoE fixture's stacked expert tensors, as the kernels take them.
+    static func expertWeights(
+        _ ctx: MetalContext, _ doc: Fixtures.MoEFile
+    ) throws -> Inkling2ExpertKernels.ExpertWeights {
         let format = try #require(Inkling2ExpertFormat(rawValue: doc.format))
-        let ctx = try MetalContext()
-        let kernels = try Inkling2ExpertKernels(context: ctx)
         func outers(_ amax: [Float]?) throws -> [Float] {
             guard format == .nvfp4 else { return [Float](repeating: 1, count: doc.n_experts) }
             let d = try #require(doc.denominator)
             let values = try #require(amax)
             return try values.map { Float(try Inkling2Ref.nvfp4OuterScale(amax: $0, denominator: d)) }
         }
-        let weights = Inkling2ExpertKernels.ExpertWeights(
+        return Inkling2ExpertKernels.ExpertWeights(
             format: format,
-            w13: try Self.buffer(ctx.device, bytes: try doc.w13.flatMap(Fixtures.bytes)),
-            w13Scales: try Self.buffer(ctx.device, bytes: try doc.w13_scales.flatMap(Fixtures.bytes)),
-            w2: try Self.buffer(ctx.device, bytes: try doc.w2.flatMap(Fixtures.bytes)),
-            w2Scales: try Self.buffer(ctx.device, bytes: try doc.w2_scales.flatMap(Fixtures.bytes)),
-            w13Outer: try Self.buffer(ctx.device, values: try outers(doc.w13_amax)),
-            w2Outer: try Self.buffer(ctx.device, values: try outers(doc.w2_amax)),
+            w13: try buffer(ctx.device, bytes: try doc.w13.flatMap(Fixtures.bytes)),
+            w13Scales: try buffer(ctx.device, bytes: try doc.w13_scales.flatMap(Fixtures.bytes)),
+            w2: try buffer(ctx.device, bytes: try doc.w2.flatMap(Fixtures.bytes)),
+            w2Scales: try buffer(ctx.device, bytes: try doc.w2_scales.flatMap(Fixtures.bytes)),
+            w13Outer: try buffer(ctx.device, values: try outers(doc.w13_amax)),
+            w2Outer: try buffer(ctx.device, values: try outers(doc.w2_amax)),
             hidden: doc.hidden, nFF: doc.n_ff)
+    }
+
+    @Test(arguments: ["moe_nvfp4", "moe_mxfp8"])
+    func routedExpertsMatchTheFixture(file: String) throws {
+        let doc = try Fixtures.load(file, as: Fixtures.MoEFile.self)
+        let ctx = try MetalContext()
+        let kernels = try Inkling2ExpertKernels(context: ctx)
+        let weights = try Self.expertWeights(ctx, doc)
         for (t, token) in doc.tokens.enumerated() {
             let c = RoutedCase(
                 weights: weights, ids: token.ids.map { UInt32($0) },
@@ -298,5 +305,173 @@ import EmoneValidationSupport
         #expect(ry < Tolerance.fp16ChainedReduction, "\(format): y rel \(ry)")
         // Not vacuous: situ saw both signs and was not saturated flat.
         #expect(refH.contains { $0 > 0.01 } && refH.contains { $0 < -0.01 }, "\(format): h range")
+    }
+
+    // MARK: - Router
+
+    /// bfloat16 bits of values that are bfloat16-exact (the fixtures' are).
+    static func bf16(_ device: MTLDevice, _ values: [Double]) throws -> MTLBuffer {
+        let bits = values.map { UInt16(truncatingIfNeeded: Float($0).bitPattern >> 16) }
+        #expect(
+            zip(bits, values).allSatisfy { Double(Float(bitPattern: UInt32($0) << 16)) == $1 },
+            "router weights must be bfloat16-exact")
+        return try buffer(device, values: bits)
+    }
+
+    struct RouterOut {
+        var logits: [Float]
+        var ids: [Int]
+        var weights: [Float]
+    }
+
+    /// Router logits, then select, on one token.
+    static func runRouter(
+        _ ctx: MetalContext, _ kernels: Inkling2ExpertKernels, router: MTLBuffer,
+        bias: MTLBuffer?, x: [Double], experts: Int, hidden: Int, topK: Int, routeScale: Float
+    ) throws -> RouterOut {
+        let logits = try #require(ctx.device.makeBuffer(length: experts * 4, options: .storageModeShared))
+        let ids = try #require(ctx.device.makeBuffer(length: topK * 4, options: .storageModeShared))
+        let weights = try #require(ctx.device.makeBuffer(length: topK * 4, options: .storageModeShared))
+        let xBuf = try halves(ctx.device, x)
+        try run(ctx) { cmd in
+            try kernels.encodeRouterLogits(
+                commandBuffer: cmd, router: router, x: xBuf, logits: logits,
+                experts: experts, hidden: hidden)
+            try kernels.encodeRouterSelect(
+                commandBuffer: cmd, logits: logits, bias: bias, ids: ids, weights: weights,
+                experts: experts, topK: topK, routeScale: routeScale)
+        }
+        func read<T>(_ b: MTLBuffer, _ n: Int, as type: T.Type) -> [T] {
+            (0..<n).map { b.contents().load(fromByteOffset: $0 * MemoryLayout<T>.stride, as: T.self) }
+        }
+        return RouterOut(
+            logits: read(logits, experts, as: Float.self),
+            ids: read(ids, topK, as: UInt32.self).map { Int($0) },
+            weights: read(weights, topK, as: Float.self))
+    }
+
+    /// A router and its expected outputs, from either kind of fixture.
+    struct RouterSet {
+        var hidden: Int
+        var experts: Int
+        var topK: Int
+        var routeScale: Double
+        var w: [Double]
+        var bias: [Double]
+        var tokens: [Fixtures.RouterFile.Token]
+    }
+
+    static func routerSet(_ file: String) throws -> RouterSet {
+        if file == "router" {
+            let d = try Fixtures.load(file, as: Fixtures.RouterFile.self)
+            return RouterSet(
+                hidden: d.hidden, experts: d.n_experts, topK: d.top_k, routeScale: d.route_scale,
+                w: d.router_w, bias: d.router_bias, tokens: d.tokens)
+        }
+        let d = try Fixtures.load(file, as: Fixtures.MoEFile.self)
+        return RouterSet(
+            hidden: d.hidden, experts: d.n_experts, topK: d.top_k, routeScale: d.route_scale,
+            w: d.router_w, bias: d.router_bias,
+            tokens: d.tokens.map {
+                Fixtures.RouterFile.Token(x: $0.x, logits: $0.logits, ids: $0.ids, weights: $0.weights)
+            })
+    }
+
+    /// The router's own fixture is at the model's expert count, 128, top 8;
+    /// the MoE fixtures add the smaller case the expert kernels were run on.
+    /// Logits are one float reduction of exact inputs, so the bar is tight.
+    @Test(arguments: ["router", "moe_nvfp4", "moe_mxfp8"])
+    func routerMatchesTheFixture(file: String) throws {
+        let r = try Self.routerSet(file)
+        let ctx = try MetalContext()
+        let kernels = try Inkling2ExpertKernels(context: ctx)
+        let router = try Self.bf16(ctx.device, r.w)
+        let biasBuf = try Self.buffer(ctx.device, values: r.bias.map { Float($0) })
+        for (t, c) in r.tokens.enumerated() {
+            let out = try Self.runRouter(
+                ctx, kernels, router: router, bias: biasBuf, x: c.x,
+                experts: r.experts, hidden: r.hidden, topK: r.topK, routeScale: Float(r.routeScale))
+            let rl = Self.rel(out.logits, c.logits)
+            let rw = Self.rel(out.weights, c.weights)
+            #expect(rl < 1e-5, "\(file) token \(t): logits rel \(rl)")
+            #expect(out.ids == c.ids, "\(file) token \(t): ids \(out.ids), want \(c.ids)")
+            #expect(rw < 1e-5, "\(file) token \(t): weights rel \(rw)")
+        }
+    }
+
+    /// Ties go to the lower id, at the top and at the top-k boundary; a NaN
+    /// logit is never chosen while a finite one is left; the expert count is
+    /// not a multiple of 32, so some lanes hold padding. No bias.
+    @Test func routerSelectBreaksTiesLowAndSkipsNaN() throws {
+        let experts = 100
+        var logits = [Float](repeating: -3, count: experts)
+        logits[70] = 2
+        logits[5] = 2
+        logits[99] = 1.5
+        logits[64] = 1
+        logits[33] = 1
+        logits[3] = .nan
+        logits[97] = .nan
+        let topK = 4
+        let ctx = try MetalContext()
+        let kernels = try Inkling2ExpertKernels(context: ctx)
+        let logitsBuf = try Self.buffer(ctx.device, values: logits)
+        let ids = try #require(ctx.device.makeBuffer(length: topK * 4, options: .storageModeShared))
+        let weights = try #require(ctx.device.makeBuffer(length: topK * 4, options: .storageModeShared))
+        try Self.run(ctx) { cmd in
+            try kernels.encodeRouterSelect(
+                commandBuffer: cmd, logits: logitsBuf, bias: nil, ids: ids, weights: weights,
+                experts: experts, topK: topK, routeScale: 8)
+        }
+        let gotIds = (0..<topK).map {
+            Int(ids.contents().load(fromByteOffset: $0 * 4, as: UInt32.self))
+        }
+        let gotWeights = (0..<topK).map {
+            weights.contents().load(fromByteOffset: $0 * 4, as: Float.self)
+        }
+        #expect(gotIds == [5, 70, 99, 33])
+        let finite = logits.map { $0.isNaN ? -Double.infinity : Double($0) }
+        let want = Inkling2Ref.route(logits: finite, bias: nil, topK: topK, routeScale: 8)
+        #expect(want.ids == [5, 70, 99, 33], "reference tie-break")
+        #expect(Self.rel(gotWeights, want.weights) < 1e-5, "weights \(gotWeights)")
+    }
+
+    /// The whole routed MoE on the GPU from `x` alone: the router's `ids` and
+    /// `weights` feed the expert kernels directly, as they will in the layer.
+    @Test(arguments: ["moe_nvfp4", "moe_mxfp8"])
+    func routerFeedsTheExperts(file: String) throws {
+        let doc = try Fixtures.load(file, as: Fixtures.MoEFile.self)
+        let ctx = try MetalContext()
+        let kernels = try Inkling2ExpertKernels(context: ctx)
+        let experts = try Self.expertWeights(ctx, doc)
+        let router = try Self.bf16(ctx.device, doc.router_w)
+        let bias = try Self.buffer(ctx.device, values: doc.router_bias.map { Float($0) })
+        let (e, k) = (doc.n_experts, doc.top_k)
+        let logits = try #require(ctx.device.makeBuffer(length: e * 4, options: .storageModeShared))
+        let ids = try #require(ctx.device.makeBuffer(length: k * 4, options: .storageModeShared))
+        let weights = try #require(ctx.device.makeBuffer(length: k * 4, options: .storageModeShared))
+        let h = try #require(Fp16Buffer.make(ctx.device, count: k * doc.n_ff))
+        for (t, token) in doc.tokens.enumerated() {
+            let x = try Self.halves(ctx.device, token.x)
+            let y = try #require(Fp16Buffer.make(ctx.device, count: doc.hidden))
+            try Self.run(ctx) { cmd in
+                try kernels.encodeRouterLogits(
+                    commandBuffer: cmd, router: router, x: x, logits: logits,
+                    experts: e, hidden: doc.hidden)
+                try kernels.encodeRouterSelect(
+                    commandBuffer: cmd, logits: logits, bias: bias, ids: ids, weights: weights,
+                    experts: e, topK: k, routeScale: Float(doc.route_scale))
+                try kernels.encodeGateUpSitu(
+                    commandBuffer: cmd, experts: experts, ids: ids, topK: k, x: x, h: h,
+                    situBeta: Float(doc.situ_beta), situLinearBeta: Float(doc.situ_linear_beta))
+                try kernels.encodeDownCombine(
+                    commandBuffer: cmd, experts: experts, ids: ids, weights: weights,
+                    topK: k, h: h, y: y)
+            }
+            let got = (0..<k).map { Int(ids.contents().load(fromByteOffset: $0 * 4, as: UInt32.self)) }
+            #expect(got == token.ids, "\(file) token \(t): ids")
+            let ry = Self.rel(Fp16Buffer.read(y, count: doc.hidden), token.y)
+            #expect(ry < Tolerance.fp16ChainedReduction, "\(file) token \(t): y rel \(ry)")
+        }
     }
 }

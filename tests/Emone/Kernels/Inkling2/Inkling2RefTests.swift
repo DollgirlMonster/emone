@@ -114,6 +114,22 @@ import EmoneValidationSupport
         var tokens: [Token]
     }
 
+    struct RouterFile: Decodable {
+        struct Token: Decodable {
+            var x: [Double]
+            var logits: [Double]
+            var ids: [Int]
+            var weights: [Double]
+        }
+        var hidden: Int
+        var n_experts: Int
+        var top_k: Int
+        var route_scale: Double
+        var router_w: [Double]
+        var router_bias: [Double]
+        var tokens: [Token]
+    }
+
     // MARK: - Code points
 
     @Test func codePointsMatchTheTables() throws {
@@ -257,6 +273,18 @@ import EmoneValidationSupport
                 Self.relError(r.expertOut.flatMap { $0 }, token.expert_out) < 1e-6,
                 "\(file) token \(t): expert outputs")
             #expect(Self.relError(r.y, token.y) < 1e-6, "\(file) token \(t): y")
+        }
+    }
+
+    @Test func routerMatchesTheFixture() throws {
+        let doc = try Self.load("router", as: RouterFile.self)
+        for (t, token) in doc.tokens.enumerated() {
+            let logits = Inkling2Ref.gemv(doc.router_w, rows: doc.n_experts, cols: doc.hidden, x: token.x)
+            let r = Inkling2Ref.route(
+                logits: logits, bias: doc.router_bias, topK: doc.top_k, routeScale: doc.route_scale)
+            #expect(Self.relError(logits, token.logits) < 1e-6, "router token \(t): logits")
+            #expect(r.ids == token.ids, "router token \(t): ids")
+            #expect(Self.relError(r.weights, token.weights) < 1e-6, "router token \(t): weights")
         }
     }
 }
