@@ -54,8 +54,27 @@ public struct RawCompletionScratch: @unchecked Sendable {
     let probs: MTLBuffer
     let outToken: MTLBuffer
     let sampler: Sampler
+    /// Rows the head writes into `logits`: the padded lm_head width. The
+    /// sampler may see fewer (`sampler.vocab`); see `samplingVocabulary`.
+    let headVocab: Int
 
-    public init(context: MetalContext, vocab: Int, logitSoftcap: Float = 0.0) throws {
+    /// The width the sampler may pick from: the narrower of the head's padded
+    /// vocabulary and the ids the tokenizer can decode. An id past the
+    /// tokenizer's count has no token, so the detokenizer refuses it and the
+    /// request fails; sampling below it makes those ids unreachable, and costs
+    /// nothing for any id a checkpoint actually produces. A tokenizer that
+    /// reports no vocabulary leaves the head's width alone.
+    public static func samplingVocabulary(head: Int, tokenizer: Int) -> Int {
+        guard tokenizer > 0 else { return head }
+        return min(head, tokenizer)
+    }
+
+    /// `vocab` sizes the buffers to the head's rows; `samplingVocab`, when
+    /// given, narrows what the sampler reads (see `samplingVocabulary`).
+    public init(
+        context: MetalContext, vocab: Int, samplingVocab: Int? = nil,
+        logitSoftcap: Float = 0.0
+    ) throws {
         guard
             let logits = context.device.makeBuffer(
                 length: vocab * MemoryLayout<Float16>.size,
@@ -72,8 +91,10 @@ public struct RawCompletionScratch: @unchecked Sendable {
         self.logits = logits
         self.probs = probs
         self.outToken = outToken
+        self.headVocab = vocab
         self.sampler = try Sampler(
-            context: context, vocab: vocab,
+            context: context,
+            vocab: Self.samplingVocabulary(head: vocab, tokenizer: samplingVocab ?? vocab),
             logitSoftcap: logitSoftcap)
     }
 }
@@ -600,7 +621,7 @@ private func sampleOnce(
         // greedy one, which is what the servers build; a fused-head CLI run
         // would print a stale row, so the callers that need this pass
         // `forceLogitsHead`. Costs one linear scan of the vocabulary.
-        let vocab = scratch.sampler.vocab
+        let vocab = scratch.headVocab
         let row = scratch.logits.contents().bindMemory(to: Float16.self, capacity: vocab)
         var first = -Float.greatestFiniteMagnitude
         var second = first

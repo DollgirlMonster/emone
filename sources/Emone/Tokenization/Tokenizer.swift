@@ -100,6 +100,11 @@ public struct GFTokenizer: @unchecked Sendable {
     public let thinkEndID: Int32?
     public let stopTokenIDs: Set<Int32>
     public let vocabSize: Int
+    /// How many ids the tokenizer can actually turn back into text: its own
+    /// vocabulary, which for Qwen (248,077) is smaller than the padded
+    /// lm_head (`vocabSize`, 248,320). An id in that gap has no token, so the
+    /// detokenizer refuses it; the sampler is kept below this count.
+    public let decodableVocabSize: Int
 
     /// Tokens that stand for a control marker rather than for text: the ChatML
     /// turn and tool barriers, the channel markers, and every stop token.
@@ -274,6 +279,7 @@ public struct GFTokenizer: @unchecked Sendable {
         self.thinkEndID = resolved.thinkEndID
         self.stopTokenIDs = resolved.stopTokenIDs
         self.vocabSize = resolved.vocabSize
+        self.decodableVocabSize = resolved.decodableVocabSize
         self.thinkingMode = thinkingMode
         // Every supported template ignores effort while thinking is off, so
         // an off-mode tokenizer stores none rather than an inert value.
@@ -325,6 +331,7 @@ public struct GFTokenizer: @unchecked Sendable {
         let thinkEndID: Int32?
         let stopTokenIDs: Set<Int32>
         let vocabSize: Int
+        let decodableVocabSize: Int
     }
 
     private static func validateStreamingDecoder(
@@ -387,6 +394,21 @@ public struct GFTokenizer: @unchecked Sendable {
         return nil
     }
 
+    /// The sampler's ceiling: the derived vocabulary when it is trustworthy,
+    /// else the padded width. "Trustworthy" means every special token the
+    /// runtime relies on sits below it -- a vocabulary with a hole below the
+    /// specials would otherwise put `<|im_end|>` out of reach and the
+    /// generation could never stop, which is far worse than the rare
+    /// undecodable id this ceiling exists to prevent.
+    static func samplingCeiling(
+        derived: Int?, padded: Int, specialIDs: [Int32]
+    ) -> Int {
+        guard let derived, derived > 0, derived <= padded,
+            specialIDs.allSatisfy({ Int($0) < derived })
+        else { return padded }
+        return derived
+    }
+
     private static func resolveChatMLTokens(
         _ tokenizer: any Tokenizer
     ) throws -> ResolvedSpecialTokens {
@@ -407,6 +429,12 @@ public struct GFTokenizer: @unchecked Sendable {
         let toolResponseEnd = try id("</tool_response>")
         let thinkStart = try id("<think>")
         let thinkEnd = try id("</think>")
+        let derived = Self.derivedVocabSize(tokenizer)
+        let padded = max(derived ?? 0, Self.paddedLogitsVocabSize)
+        let specials = [
+            endOfText, imEnd, toolCallStart, toolCallEnd, toolResponse,
+            toolResponseEnd, thinkStart, thinkEnd,
+        ]
         return ResolvedSpecialTokens(
             bosID: endOfText,
             eosID: endOfText,
@@ -424,9 +452,9 @@ public struct GFTokenizer: @unchecked Sendable {
             // At least the model's padded embedding/lm_head rows; larger when
             // the tokenizer's own vocab (derived from `convertIdToToken`)
             // exceeds them.
-            vocabSize: max(
-                Self.derivedVocabSize(tokenizer) ?? 0,
-                Self.paddedLogitsVocabSize))
+            vocabSize: padded,
+            decodableVocabSize: Self.samplingCeiling(
+                derived: derived, padded: padded, specialIDs: specials))
     }
 
     /// Encode UTF-8 text to token IDs.

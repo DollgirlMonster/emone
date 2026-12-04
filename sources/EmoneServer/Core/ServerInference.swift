@@ -788,6 +788,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         let scratches = try (0..<effectiveSlots).map { _ in
             try RawCompletionScratch(
                 context: context, vocab: model.config.vocabSize,
+                samplingVocab: tokenizer.decodableVocabSize,
                 logitSoftcap: Float(model.config.finalLogitSoftcap))
         }
         let templateDigest = SHA256.hash(data: try Data(contentsOf: templateURL))
