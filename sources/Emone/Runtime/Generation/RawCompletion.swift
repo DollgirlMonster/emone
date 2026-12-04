@@ -203,6 +203,9 @@ public func runRawCompletion(
                 maxContext: context.maxContext)
         }
     }
+    let budgetHint = producer as? any DecodeBudgetHinting
+    budgetHint?.setDecodeBudget(config.maxNewTokens)
+    defer { budgetHint?.setDecodeBudget(nil) }
     switch start {
     case .reset:
         await producer.resetSequence(slot: slot)
