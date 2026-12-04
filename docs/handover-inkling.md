@@ -482,3 +482,45 @@ files into Metal buffers by tensor), then the Swift layer forward held to
 `inkling2_forward` on the synthetic snapshot.
 
     cd benchmark && python3 -m unittest test_inkling2_ref test_inkling2_layer_ref test_inkling2_model test_inkling2_tensors test_prepare_inkling2 test_inkling2_forward
+
+### 2026-12-04: the Swift loader and a Swift CPU forward (cloud session, not yet compiled or run)
+
+`Inkling2Snapshot` (`sources/Emone/Runtime/Family/Inkling2/`) opens a
+snapshot: `inkling2.json`'s format and version, the config, every file's size
+(and SHA-256 with `.hashes`, a full read, so not the default), each file's
+tensors held to the manifest in both directions, byte counts against shapes,
+and every tensor 16-byte aligned for Metal. `Inkling2SnapshotBuffers` maps each
+file's payload once into a shared `MTLBuffer` (`ResidentBuffer`, so pinned
+like the Qwen resident range), making a tensor a (buffer, offset) pair with no
+copy. `SafeTensorsFile` gained `payloadOffset`.
+
+The Swift tests load a real snapshot: `Inkling2Fixtures/snapshot/` is the
+converter's 1.8 MB output for the synthetic checkpoint (committed, with a
+`.gitignore` exception for its `.safetensors`), and `forward.json` is
+`inkling2_forward` run on it, every named state and the logits for five
+tokens. `benchmark/inkling2_snapshot_fixtures.py` writes both; `--check`
+compares the snapshot byte for byte and `forward.json` within 1e-5, and
+`test_inkling2_forward` runs that check. The synthetic weights are rescaled
+first to trained-model sizes (`tame`): with the converter tests' raw random
+weights the stream passed 1e9 within a few layers, where float32 and float64
+part ways and no second implementation could match the numbers.
+
+`Inkling2CPUForward` (in the test target, `tests/Emone/Kernels/Inkling2/`) is
+`inkling2_forward` ported line for line onto the Swift references, rounding to
+float32 where numpy does. `Inkling2CPUForwardTests` holds every `mid` and
+output state of every visit of every token, and the logits, to
+`forward.json`: 2e-3 and 5e-4 relative. Measured in numpy, float32 against
+float64 accumulation alone moves this snapshot's states by 3.3e-4 at worst and
+its logits by 5.5e-5. It is the oracle for the GPU forward: every slot's KV and
+conv state is open, so a GPU visit can be checked on the CPU forward's inputs
+at any position.
+
+Next, the GPU forward, which needs: the BF16 GEMV (`bf16_gemv_simd` exists in
+`Metal/Quant`) wrapped for these shapes; an RMS norm with weight and a per-head
+one without; offsets on the Inkling 2 kernel wrappers, which bind every buffer
+at 0 while snapshot tensors sit at offsets in one buffer per file; float copies
+of the BF16 tensors the kernels take as float (queries, rel tables); and a
+synthetic config with `head_dim` 128, which the attention kernel fixes.
+
+    swift test --no-parallel --filter 'Inkling2Snapshot|Inkling2CPUForward'
+    cd benchmark && python3 -m unittest test_inkling2_ref test_inkling2_layer_ref test_inkling2_model test_inkling2_tensors test_prepare_inkling2 test_inkling2_forward
