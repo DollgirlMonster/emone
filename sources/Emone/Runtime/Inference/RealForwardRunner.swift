@@ -146,7 +146,7 @@ internal enum PrefillProjectionDispatchPolicy {
 /// so two concurrent callers would corrupt them -- the ownership is the whole
 /// safety argument, not an implementation detail.
 public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporting,
-    ContinuableLogitProducer, @unchecked Sendable
+    ContinuableLogitProducer, DecodeBudgetHinting, @unchecked Sendable
 {
     struct LayerSharedExpertProjections {
         let gate: SharedExpertInt8Proj
@@ -1598,6 +1598,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     var residentWarmOperations: [(lease: RoutedExpertLease, operation: RoutedExpertLoadOperation)] =
         []
     public internal(set) var totalResidentWarmedExperts: UInt64 = 0
+    /// Decode tokens the current request may still produce, or nil when no
+    /// caller said (see `DecodeBudgetHinting`). Counts down per decode token.
+    var decodeTokensLeft: Int?
     let kernelGPUTimingsEnabled =
         ProcessInfo.processInfo.environment["EMONE_KERNEL_STATS"] != nil
     let runnerStatsEnabled =

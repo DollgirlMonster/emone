@@ -47,6 +47,15 @@ protocol ContextWindowReporting: Sendable {
     var maxContext: Int { get }
 }
 
+/// A producer told how many tokens the request may still decode, so it can
+/// skip work that only pays off over a longer reply (the background expert
+/// warm). `runRawCompletion` sets it before the first token and clears it
+/// with nil when the request ends; a producer that is never told behaves as
+/// before.
+protocol DecodeBudgetHinting: Sendable {
+    func setDecodeBudget(_ tokens: Int?)
+}
+
 public enum PrefillOutputMode: Sendable, Equatable {
     case logits
     case greedyIfAvailable

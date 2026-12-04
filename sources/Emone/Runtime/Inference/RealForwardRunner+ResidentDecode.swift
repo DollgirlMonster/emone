@@ -175,6 +175,10 @@ extension RealForwardRunner {
             }
             return
         }
+        guard
+            Self.backgroundWarmAllowed(
+                tokensLeft: decodeTokensLeft, minimum: Self.backgroundWarmMinTokens)
+        else { return }
         while residentWarmOperations.count < Self.residentWarmWindow,
             layer < cfg.numLayers
         {
@@ -186,6 +190,35 @@ extension RealForwardRunner {
             }
         }
     }
+
+    /// The background warm of a cold cache only pays off over a long reply:
+    /// its reads share the drive with the reads each token needs, and the
+    /// cache is not complete until ~14 GB later. Measured 2026-11-23 (M1 Max,
+    /// Qwen 3.6 35B-A3B 4-bit, fresh CLI, 13-token prompt, 96 tokens, median
+    /// of 3 rotated rounds): decode 11.87 tok/s with it, 15.95 without
+    /// (`EMONE_DECODE_RESIDENT=0`). So a request with fewer than this many
+    /// tokens left decodes without starting it; a server fills the cache
+    /// while idle instead (`warmResidentExpertsWhileIdle`).
+    /// `EMONE_BACKGROUND_WARM_MIN_TOKENS=N` overrides it (0: always warm, as
+    /// before the gate existed).
+    static let defaultBackgroundWarmMinTokens = 256
+    static let backgroundWarmMinTokens = parseBackgroundWarmMinTokens(
+        ProcessInfo.processInfo.environment["EMONE_BACKGROUND_WARM_MIN_TOKENS"])
+
+    /// Unset or unparseable: the default. Negative is taken as 0.
+    static func parseBackgroundWarmMinTokens(_ raw: String?) -> Int {
+        guard let raw, let n = Int(raw.trimmingCharacters(in: .whitespaces))
+        else { return defaultBackgroundWarmMinTokens }
+        return max(0, n)
+    }
+
+    /// No budget known (a caller that never said): warm, as before.
+    static func backgroundWarmAllowed(tokensLeft: Int?, minimum: Int) -> Bool {
+        guard let tokensLeft else { return true }
+        return tokensLeft >= minimum
+    }
+
+    func setDecodeBudget(_ tokens: Int?) { decodeTokensLeft = tokens }
 
     /// Unpins the slots of warm reads that have finished, and surfaces their
     /// errors. `blocking` waits for the ones still in flight as well, which
