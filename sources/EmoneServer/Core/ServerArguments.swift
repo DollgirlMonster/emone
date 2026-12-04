@@ -141,7 +141,9 @@ public struct ServerArguments: Equatable, Sendable {
           --port <1...65535>     Loopback port (default 8080).
           --model-id <id>        API model identifier (default derived from the
                                  installed model manifest).
-          --max-context <tokens> Native: 4096...262144 (default 262144).
+          --max-context <tokens> Native: 4096...262144 (default 262144), or
+                                 524288 / 1048576 for a model trained that long
+                                 (Qwen 4; others are held to 262144).
                                  With YaRN: 524288 or 1048576 (default 1048576).
           --rope-scaling <mode>  Context scaling: none or yarn (default none).
           --queue-limit <count>  Maximum queued requests (default 4).
@@ -571,7 +573,10 @@ public struct ServerArguments: Equatable, Sendable {
                     "YaRN --max-context must be 524288 or 1048576")
             }
         } else {
-            guard RuntimeConfiguration.supportedContextTokens.contains(maxContext) else {
+            guard
+                RuntimeConfiguration.supportedContextTokens.contains(maxContext)
+                    || RuntimeConfiguration.extendedNativeContextTokens.contains(maxContext)
+            else {
                 throw ServerArgumentError.invalid("--max-context is not supported")
             }
         }

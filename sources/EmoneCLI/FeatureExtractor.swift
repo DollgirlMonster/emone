@@ -51,7 +51,8 @@ final class FeatureExtractor: @unchecked Sendable {
             integrityPolicy: .resolved(directoryURL: url))
         let runtime = try RuntimeConfiguration(
             expertCacheSlots: slots, prefillChunkTokens: chunk, forceLogitsHead: true)
-        try runtime.validate(maxContext: o.maxContext)
+        try runtime.validate(
+            maxContext: o.maxContext, nativeContext: model.config.nativeContextTokens)
         let runner = try RealForwardRunner(
             model: model, context: context, maxContext: o.maxContext, runtimeConfiguration: runtime)
         if let refusal = runner.decisionReadoutRefusal {

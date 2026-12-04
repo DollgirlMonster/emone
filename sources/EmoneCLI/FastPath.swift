@@ -229,7 +229,8 @@ public enum FastPathCommand {
             integrityPolicy: .resolved(directoryURL: url))
         let runtime = try RuntimeConfiguration(
             expertCacheSlots: slots, prefillChunkTokens: chunk, forceLogitsHead: true)
-        try runtime.validate(maxContext: maxContext)
+        try runtime.validate(
+            maxContext: maxContext, nativeContext: model.config.nativeContextTokens)
         let runner = try RealForwardRunner(
             model: model, context: context, maxContext: maxContext, runtimeConfiguration: runtime)
         if let refusal = runner.decisionReadoutRefusal {

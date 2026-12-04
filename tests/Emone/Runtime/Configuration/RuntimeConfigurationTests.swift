@@ -51,6 +51,34 @@ import Testing
         }
     }
 
+    /// A model trained to 1M (Qwen 4) runs there with no scaling, a model
+    /// trained to 262K is still held to it, and YaRN is refused where the
+    /// model already reaches the target natively.
+    @Test func aModelsOwnNativeContextIsTheLimit() throws {
+        let native = try RuntimeConfiguration()
+        let qwen4 = ArchConfig.qwen4_35B_A3B.nativeContextTokens
+        try native.validate(maxContext: 1_048_576, nativeContext: qwen4)
+        try native.validate(maxContext: 524_288, nativeContext: qwen4)
+        #expect(
+            throws: RuntimeConfigurationError.contextRequiresYaRN(524_288, native: 262_144)
+        ) {
+            try native.validate(
+                maxContext: 524_288,
+                nativeContext: ArchConfig.qwen36_35B_A3B.nativeContextTokens)
+        }
+        let yarn = try RuntimeConfiguration(
+            ropeScalingMode: .yarn, yarnContextTokens: 1_048_576)
+        try yarn.validate(
+            maxContext: 1_048_576,
+            nativeContext: ArchConfig.qwen36_35B_A3B.nativeContextTokens)
+        #expect(
+            throws: RuntimeConfigurationError.yaRNWithinNativeContext(
+                target: 1_048_576, native: 1_048_576)
+        ) {
+            try yarn.validate(maxContext: 1_048_576, nativeContext: qwen4)
+        }
+    }
+
     @Test func retainedControlsReachTypedRuntime() throws {
         let runtime = try RuntimeConfiguration(
             expertCacheSlots: 32,

@@ -101,7 +101,8 @@ public final class DecisionModel: @unchecked Sendable {
             names: head.delimiterNames,
             tokenizer: directory.appendingPathComponent("tokenizer/tokenizer.json"))
         let runtime = try RuntimeConfiguration(prefillChunkTokens: prefillChunkTokens)
-        try runtime.validate(maxContext: maxContext)
+        try runtime.validate(
+            maxContext: maxContext, nativeContext: model.config.nativeContextTokens)
         let runner = try RealForwardRunner(
             model: model, context: context, maxContext: maxContext, runtimeConfiguration: runtime)
         if let refusal = runner.decisionReadoutRefusal {
@@ -136,7 +137,8 @@ public final class DecisionModel: @unchecked Sendable {
         }
         let model = weights.model
         let runtime = try RuntimeConfiguration(prefillChunkTokens: prefillChunkTokens)
-        try runtime.validate(maxContext: maxContext)
+        try runtime.validate(
+            maxContext: maxContext, nativeContext: model.config.nativeContextTokens)
         let adapter = try LoRAAdapter(
             directory: adapterDirectory, baseModelID: model.modelID, device: context.device,
             maxTokens: runtime.prefillConfig.chunkTokens)

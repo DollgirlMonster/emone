@@ -40,6 +40,18 @@ import Testing
         #expect(arch.ple.seed == 1234)
     }
 
+    /// Qwen 4 is trained to 1M at its own RoPE frequencies; every earlier
+    /// model, the 125B included, stops at 262K and needs YaRN past it.
+    @Test func onlyQwen4IsNativeToOneMillion() {
+        #expect(ArchConfig.qwen4_35B_A3B.nativeContextTokens == 1_048_576)
+        #expect(ArchConfig.qwen38FlashNext.nativeContextTokens == 262_144)
+        #expect(ArchConfig.qwen36_35B_A3B.nativeContextTokens == 262_144)
+        #expect(
+            ArchConfig.knownArchitectures.values.allSatisfy {
+                $0.nativeContextTokens == RuntimeConfiguration.nativeMaximumContextTokens
+            })
+    }
+
     @Test func theFamilysTwoGeometriesAreDistinguishable() {
         let keys = ArchConfig.qwen4ExpVariants.map { "\($0.hiddenSize)x\($0.numLayers)" }
         #expect(keys == ["2560x48", "2048x40"])

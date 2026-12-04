@@ -229,6 +229,13 @@ public struct ArchConfig: Sendable, Equatable {
     /// Qwen3.8-Flash-Next community quantizations. The manifest records the
     /// per-slot value; this is the architecture-level default for planning.
     public let quantGroupSize: Int
+    /// The longest context the model was trained for at its own RoPE
+    /// frequencies, so it runs there with no scaling. Past it, YaRN is the only
+    /// way on. 262,144 for every Qwen 3.5/3.6-era model and the 125B
+    /// Qwen3.8-Flash-Next; Qwen4-35B-A3B is trained to 1,048,576 natively, and
+    /// stretching its RoPE with YaRN to reach a length it already covers would
+    /// move every position away from what it learned.
+    public let nativeContextTokens: Int
 
     public init(
         hiddenSize: Int,
@@ -265,7 +272,8 @@ public struct ArchConfig: Sendable, Equatable {
         sparseIndexer: SparseIndexerConfig = .none,
         ple: PLEConfig = .none,
         routerNormTopK: Bool = false,
-        quantGroupSize: Int = 64
+        quantGroupSize: Int = 64,
+        nativeContextTokens: Int = 262_144
     ) {
         self.hiddenSize = hiddenSize
         self.intermediateSize = intermediateSize
@@ -302,6 +310,7 @@ public struct ArchConfig: Sendable, Equatable {
         self.ple = ple
         self.routerNormTopK = routerNormTopK
         self.quantGroupSize = quantGroupSize
+        self.nativeContextTokens = nativeContextTokens
     }
 
     /// Canonical Qwen3.6-35B-A3B baseline: a 40-layer hybrid of 30
@@ -507,7 +516,10 @@ public struct ArchConfig: Sendable, Equatable {
             vocabDivisor: 512,
             seed: 1234),
         routerNormTopK: true,
-        quantGroupSize: 64)
+        quantGroupSize: 64,
+        // max_position_embeddings 1,048,576 at the default RoPE type:
+        // trained to 1M natively, so no YaRN.
+        nativeContextTokens: 1_048_576)
 
     /// Every geometry the `.qwen38flash` family ships at. The family is one
     /// architecture at two sizes, so the preset is chosen by the manifest's

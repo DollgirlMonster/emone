@@ -447,9 +447,16 @@ struct ServerArgumentTests {
             "--max-context", "524288",
         ])
         #expect(halfMillion.maxContext == 524_288)
+        // Without YaRN, 524288 and 1048576 ask for a model's own long native
+        // context (Qwen 4); a value between the two still has no meaning.
+        let nativeMillion = try ServerArguments.parse([
+            "--model", "model.gturbo", "--max-context", "1048576",
+        ])
+        #expect(nativeMillion.maxContext == 1_048_576)
+        #expect(nativeMillion.ropeScalingMode == .none)
         #expect(throws: ServerArgumentError.self) {
             try ServerArguments.parse([
-                "--model", "model.gturbo", "--max-context", "524288",
+                "--model", "model.gturbo", "--max-context", "600000",
             ])
         }
         #expect(throws: ServerArgumentError.self) {
@@ -458,6 +465,28 @@ struct ServerArgumentTests {
                 "--rope-scaling", "yarn",
             ])
         }
+    }
+
+    /// One server switches between models, so a native 1M request serves
+    /// Qwen 4 at 1M and holds a 262K-trained model to 262K instead of failing
+    /// its load; YaRN is passed through for the runner to judge.
+    @Test func servedContextIsHeldToTheModelsNativeLimit() {
+        #expect(
+            ServerModelSession.servedContext(
+                requested: 1_048_576, ropeScalingMode: .none, nativeContext: 1_048_576)
+                == 1_048_576)
+        #expect(
+            ServerModelSession.servedContext(
+                requested: 1_048_576, ropeScalingMode: .none, nativeContext: 262_144)
+                == 262_144)
+        #expect(
+            ServerModelSession.servedContext(
+                requested: 65_536, ropeScalingMode: .none, nativeContext: 1_048_576)
+                == 65_536)
+        #expect(
+            ServerModelSession.servedContext(
+                requested: 1_048_576, ropeScalingMode: .yarn, nativeContext: 262_144)
+                == 1_048_576)
     }
 
     @Test func acceptsPublicPrefillChunksAndRejectsUnsupportedValues() throws {
