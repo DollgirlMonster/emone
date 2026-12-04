@@ -1,0 +1,10 @@
+
+model   /Volumes/Chai/TinyTitan/models/qwen3.6_35B_A3B_4Bit
+commit  cdc26c7b
+A env   EMONE_ATTN_DECODE_LONG=0, chunk 8192
+B env   EMONE_ATTN_DECODE_LONG=1, chunk 8192
+tokens  512
+A       mean nll 2.39701  perplexity 10.9903
+B       mean nll 2.39249  perplexity 10.9407
+B - A   mean dNLL -0.00453  (se 0.00265, t -1.71)  perplexity -0.452%
+verdict no measurable change (|t| < 2)
