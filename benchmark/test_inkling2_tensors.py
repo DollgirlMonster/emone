@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import struct
 import tempfile
@@ -155,11 +157,18 @@ class CheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "m.safetensors"
             path.write_bytes(struct.pack("<Q", len(raw)) + raw)
-            self.assertEqual(tensors.main(["--check", str(path)]), 0)
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.assertEqual(tensors.main(["--check", str(path)]), 0)
+            self.assertIn("0 differences", printed.getvalue())
+            # a planted mismatch: the check prints it and fails
             del h["model.llm.norm.weight"]
             raw = json.dumps(h).encode()
             path.write_bytes(struct.pack("<Q", len(raw)) + raw)
-            self.assertEqual(tensors.main(["--check", str(path)]), 1)
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.assertEqual(tensors.main(["--check", str(path)]), 1)
+            self.assertIn("missing model.llm.norm.weight", printed.getvalue())
 
 
 if __name__ == "__main__":

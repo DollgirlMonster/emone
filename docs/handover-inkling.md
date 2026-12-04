@@ -361,3 +361,49 @@ To run on the Mac:
 Next: the converter itself (once the header check passes), then a layer
 forward in Swift that chains these kernels by the schedule, held to a numpy
 forward of one layer on random weights.
+
+reese ran 79705d11 on the Mac: release build clean, 34 Swift tests in 6
+suites and 64 Python tests pass. (The `missing model.llm.norm.weight` line it
+printed came from a test that plants that mismatch on purpose; the test now
+captures its output.)
+
+### 2026-12-04: the first converter stage (cloud session)
+
+`tools/prepare_inkling2.py --input <checkpoint dir> --output <dir>` reads a
+checkpoint already on disk (it fetches nothing) and writes the snapshot the
+kernels read: `globals.safetensors`, one `layer-NN.safetensors` per layer,
+and `inkling2.json`, which lists every output tensor with its file, dtype,
+shape, source tensors and transform, plus the source files' sizes and header
+hashes. `--plan` does every check and writes nothing. Before writing
+anything it holds every header to the tensor plan and checks the packed
+experts' bytes (NVFP4 scales finite and nonnegative, `amax` and the
+denominator sane; MXFP8 weights not NaN, scales not 255, and a stored scale
+shape of one per 32 along a row, whatever the quant config says). Output
+names are emone's (`layers.5.attn.k_conv`, `layers.7.loop.msg_query`,
+`layers.2.experts.w13_outer`, ...); every transform is a relayout, and the
+only arithmetic is the NVFP4 outer scale, `amax / denominator` in float32,
+`float[E]` per tensor, which is what the expert kernels take. Floating-point
+tensors keep their dtype; the relative table is still bfloat16 there, so the
+loader upcasts it for the attention kernel. Each file's data starts 64-byte
+aligned. It needs only numpy.
+
+Tests: `benchmark/test_prepare_inkling2.py` builds a synthetic checkpoint from
+the real config with every size shrunk and the real quant config (so every
+name, format and layer kind is the model's), converts it, and holds each
+output to the source with the transform recomputed in the test: copies, both
+conv layouts, the relative table, the depth-mix queries' shift, the loop's
+message queries, the outer scales; a sharded input and llama.cpp's alternative
+shapes give the same snapshot; and each refusal (a missing tensor, a wrong
+dtype, bad NVFP4 or MXFP8 bytes, a square MXFP8 scale block, an unsupported
+config, a non-empty output) leaves nothing written. Seven deliberate bugs in
+the converter each fail it. `safetensors` reads the output when installed.
+**Not run on the real checkpoint**: run `--plan` on it first, and measure the
+conversion's time and peak memory then.
+
+Not done: the second stage, which packs this snapshot into a `.gturbo`
+install (resident tensors plus packed experts, with NVFP4 and MXFP8 as new
+expert formats in `EmoneFormat` and `EmoneRepack`), and the loader. The
+Python suites are not in CI yet; add them to the converter gate in `ci.yml`
+before this merges.
+
+    cd benchmark && python3 -m unittest test_inkling2_ref test_inkling2_layer_ref test_inkling2_model test_inkling2_tensors test_prepare_inkling2
