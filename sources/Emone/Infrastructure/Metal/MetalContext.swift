@@ -118,6 +118,8 @@ public final class MetalContext: @unchecked Sendable {
         "inkling2": "Metal/Inkling2",
         // Likewise Inkling 2's layer operations, apart from the expert kernels.
         "inkling2_layer": "Metal/Inkling2",
+        // And Inkling 2's attention, apart from both.
+        "inkling2_attention": "Metal/Inkling2",
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",

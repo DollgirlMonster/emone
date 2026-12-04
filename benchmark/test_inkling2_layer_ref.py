@@ -133,6 +133,75 @@ class ShortConvTest(unittest.TestCase):
         self.assertAlmostEqual(out[0], (2 + 10 * 2 + 100 * 1) / np.sqrt(5))
 
 
+def llama_attention(q, keys, values, first_pos, pos, r, rel_table, sinks, window, extent):
+    """The same attention the way llama.cpp's graph builds it: the bias table
+    padded with one zero row and multiplied by R, the sink subtracted from
+    every bias, the bias gathered per key by `set_input_relative_pos`
+    (distance, or `extent` when out of range), added to the scaled scores
+    with the causal and window mask, and a softmax with one more zero logit
+    (`ggml_soft_max_add_sinks` with the zero sinks)."""
+    heads, d = q.shape
+    kv_heads = keys.shape[1]
+    table = np.concatenate([rel_table, np.zeros((1, rel_table.shape[1]))])  # [extent + 1, d_rel]
+    bias = table @ r.T - sinks[None, :]  # [extent + 1, H]
+    key_pos = first_pos + np.arange(keys.shape[0])
+    dist = pos - key_pos
+    idx = np.where((dist >= 0) & (dist < extent), dist, extent)
+    masked = (key_pos > pos) | ((pos - key_pos >= window) if window is not None else False)
+    out = np.zeros((heads, d))
+    for h in range(heads):
+        g = h // (heads // kv_heads)
+        logits = keys[:, g] @ q[h] * (1 / np.sqrt(d)) + np.where(masked, -np.inf, 0.0) + bias[idx, h]
+        logits = np.append(logits, 0.0)
+        p = np.exp(logits - logits.max())
+        p /= p.sum()
+        out[h] = p[:-1] @ values[:, g]
+    return out
+
+
+class AttentionTest(unittest.TestCase):
+    def case(self, rng, window, first_pos, t_keys, pos):
+        heads, kv_heads, d, d_rel, extent = 6, 2, 8, 4, 5
+        return dict(
+            q=rng.normal(0, 1, (heads, d)), keys=rng.normal(0, 1, (t_keys, kv_heads, d)),
+            values=rng.normal(0, 1, (t_keys, kv_heads, d)), first_pos=first_pos, pos=pos,
+            r=rng.normal(0, 1, (heads, d_rel)), rel_table=rng.normal(0, 1, (extent, d_rel)),
+            sinks=rng.normal(0, 1, heads), window=window, extent=extent)
+
+    def test_matches_llama_cpp_formulation(self):
+        rng = np.random.default_rng(8)
+        # distances past the extent, a window, keys past the query (masked), a nonzero first position
+        for window, first_pos, t_keys, pos in ((None, 0, 12, 11), (4, 3, 12, 14), (None, 7, 9, 12), (3, 0, 10, 9)):
+            c = self.case(rng, window, first_pos, t_keys, pos)
+            np.testing.assert_allclose(ref.attention_step(**c), llama_attention(**c), rtol=1e-12, atol=1e-14)
+
+    def test_one_key_by_hand(self):
+        q = np.array([[2.0, 0.0, 0.0, 0.0]])
+        k = np.array([[[1.0, 0.0, 0.0, 0.0]]])
+        v = np.array([[[3.0, -1.0, 0.0, 1.0]]])
+        r = np.array([[1.0, 2.0]])
+        table = np.array([[0.5, 0.25]])  # distance 0: bias 0.5 + 0.5 = 1
+        s = 2.0 / 2 + 1.0  # q.k / sqrt(4) + bias
+        for sink in (-3.0, 0.0, 4.0):
+            want = v[0, 0] * np.exp(s) / (np.exp(sink) + np.exp(s))
+            got = ref.attention_step(q, k, v, 0, 0, r, table, np.array([sink]), None, 1)
+            np.testing.assert_allclose(got[0], want, rtol=1e-13)
+
+    def test_past_the_extent_has_no_bias(self):
+        rng = np.random.default_rng(9)
+        c = self.case(rng, None, 0, 12, 11)
+        a = ref.attention_step(**c)
+        c2 = dict(c, rel_table=c["rel_table"].copy())
+        c2["rel_table"][:] = 0
+        # only keys at distance < extent move when the table changes
+        far = dict(c, keys=c["keys"][:6], values=c["values"][:6])  # distances 11..6, all >= 5
+        np.testing.assert_allclose(ref.attention_step(**far), ref.attention_step(**dict(far, rel_table=c2["rel_table"])))
+        self.assertFalse(np.allclose(a, ref.attention_step(**c2)))
+
+    def test_gate(self):
+        np.testing.assert_allclose(ref.gate(np.array([2.0, 2.0]), np.array([0.0, np.log(3)])), [1.0, 1.5])
+
+
 class LoopControlTest(unittest.TestCase):
     def test_zero_controller_passes_cur_through(self):
         rng = np.random.default_rng(6)

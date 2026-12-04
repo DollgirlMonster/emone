@@ -60,6 +60,36 @@ import EmoneValidationSupport
         var combine: Combine
     }
 
+    struct Attention: Decodable {
+        struct Case: Decodable {
+            var name: String
+            var heads: Int
+            var kv_heads: Int
+            var dim: Int
+            var d_rel: Int
+            var extent: Int
+            /// 0 for none.
+            var window: Int
+            var first_pos: Int
+            var keys_count: Int
+            var pos: Int
+            var q: [Double]
+            var keys: [Double]
+            var values: [Double]
+            var r: [Double]
+            var rel_table: [Double]
+            var sinks: [Double]
+            var gate_pre: [Double]
+            var out: [Double]
+            var gated: [Double]
+        }
+        var cases: [Case]
+    }
+
+    static func loadAttention() throws -> [Attention.Case] {
+        try Fixtures.load("attention", as: Attention.self).cases
+    }
+
     static func load() throws -> LayerOps {
         try Fixtures.load("layer_ops", as: LayerOps.self)
     }
@@ -111,6 +141,29 @@ import EmoneValidationSupport
             cur: c.cur, message: c.message, gainPre: c.gain_pre, forgetPre: c.forget_pre)
         let r = Fixtures.relError(out, c.out)
         #expect(r < Self.bar, "combine: rel \(r)")
+    }
+
+    @Test func attentionMatchesTheFixture() throws {
+        let cases = try Self.loadAttention()
+        #expect(cases.map(\.name) == ["local", "global", "future-keys", "first-token"])
+        for c in cases {
+            let out = Inkling2LayerRef.attentionStep(
+                q: c.q, keys: c.keys, values: c.values, firstPos: c.first_pos, pos: c.pos, r: c.r,
+                relTable: c.rel_table, sinks: c.sinks, window: c.window == 0 ? nil : c.window,
+                extent: c.extent, kvHeads: c.kv_heads)
+            let r = Fixtures.relError(out, c.out)
+            #expect(r < Self.bar, "attention \(c.name): rel \(r)")
+            let g = Fixtures.relError(Inkling2LayerRef.gate(out, gatePre: c.gate_pre), c.gated)
+            #expect(g < Self.bar, "gate \(c.name): rel \(g)")
+        }
+    }
+
+    /// With every key masked, only the sink is left and the output is zero.
+    @Test func attentionWithNoVisibleKeyIsZero() {
+        let out = Inkling2LayerRef.attentionStep(
+            q: [1, 2], keys: [1, 1], values: [5, 5], firstPos: 3, pos: 2, r: [0], relTable: [0],
+            sinks: [0.5], window: nil, extent: 1, kvHeads: 1)
+        #expect(out == [0, 0])
     }
 
     @Test func logScaleIsFlatBeforeTheFloor() {

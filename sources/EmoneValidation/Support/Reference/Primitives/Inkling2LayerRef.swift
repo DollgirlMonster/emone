@@ -3,7 +3,8 @@ import Foundation
 /// CPU reference for the Inkling 2 layer operations emone does not have yet,
 /// one token at a time: the L2 clip on Q, K and the relative query, the
 /// log-scaled positions, the depth mix ("block attention residuals"), the
-/// short convolution with its state, and the loop controller.
+/// short convolution with its state, the loop controller, and one query
+/// token of attention with its relative bias, sink and output gate.
 ///
 /// Mirrors `benchmark/inkling2_layer_ref.py`, which is the ground truth and
 /// says where each definition comes from (llama.cpp's graph for the model).
@@ -99,5 +100,60 @@ public enum Inkling2LayerRef {
         cur: [Double], message: [Double], gainPre: [Double], forgetPre: [Double]
     ) -> [Double] {
         (0..<cur.count).map { cur[$0] - tanh(forgetPre[$0]) * cur[$0] + tanh(gainPre[$0]) * message[$0] }
+    }
+
+    /// One query token of attention. `q` is `heads x d` and `r` is `heads x
+    /// dRel`, both already clipped (and times tau on the full-attention
+    /// layers); `keys` and `values` are `t x kvHeads x d`, rows at positions
+    /// `firstPos ..< firstPos + t`, K clipped and V normalized; `relTable` is
+    /// `extent x dRel`, a row per distance; `sinks` is one logit per head.
+    /// Query head `h` reads KV head `h / (heads / kvHeads)`. A key at distance
+    /// `pos - keyPos` is masked when that is negative, or at least `window`
+    /// when there is one; its score is `q . k / sqrt(d)` plus `r . relTable[t]`
+    /// when `t < extent`. The softmax has one more logit, the sink, whose value
+    /// is zero. Returns `heads x d`.
+    public static func attentionStep(
+        q: [Double], keys: [Double], values: [Double], firstPos: Int, pos: Int, r: [Double],
+        relTable: [Double], sinks: [Double], window: Int?, extent: Int, kvHeads: Int
+    ) -> [Double] {
+        let heads = sinks.count
+        let d = q.count / heads
+        let dRel = r.count / heads
+        let t = keys.count / (kvHeads * d)
+        precondition(
+            heads > 0 && heads % kvHeads == 0 && q.count == heads * d && keys.count == t * kvHeads * d
+                && values.count == keys.count && r.count == heads * dRel && relTable.count == extent * dRel,
+            "attentionStep shapes")
+        let group = heads / kvHeads
+        var out = [Double](repeating: 0, count: heads * d)
+        for h in 0..<heads {
+            let g = h / group
+            var scores: [(j: Int, s: Double)] = []
+            for j in 0..<t {
+                let dist = pos - (firstPos + j)
+                if dist < 0 || (window.map { dist >= $0 } ?? false) { continue }
+                var s = 0.0
+                for i in 0..<d { s += keys[(j * kvHeads + g) * d + i] * q[h * d + i] }
+                s /= Double(d).squareRoot()
+                if dist < extent {
+                    for i in 0..<dRel { s += relTable[dist * dRel + i] * r[h * dRel + i] }
+                }
+                scores.append((j, s))
+            }
+            let top = max(scores.map { $0.s }.max() ?? -.infinity, sinks[h])
+            var sum = exp(sinks[h] - top)
+            for (j, s) in scores {
+                let e = exp(s - top)
+                sum += e
+                for i in 0..<d { out[h * d + i] += e * values[(j * kvHeads + g) * d + i] }
+            }
+            for i in 0..<d { out[h * d + i] /= sum }
+        }
+        return out
+    }
+
+    /// The output gate: `attn * sigmoid(gatePre)`.
+    public static func gate(_ attn: [Double], gatePre: [Double]) -> [Double] {
+        zip(attn, gatePre).map { $0 / (1 + exp(-$1)) }
     }
 }

@@ -148,7 +148,7 @@ import EmoneValidationSupport
         // left alone, the last several are clipped.
         let x = (0..<rows).flatMap { r in Self.half(&rng, dim, 0.2 + Float(r) * 0.2) }
         let scale = Self.bfloat(&rng, rows * dim, 0.5, 1.5)
-        let threshold = 22.63
+        let threshold = 22.627416997969522  // qk_l2_clip_threshold
         let mult = 1.25
         let want = Inkling2LayerRef.l2Clip(x, scale: scale, dim: dim, threshold: threshold).map { $0 * mult }
         let ctx = try MetalContext()

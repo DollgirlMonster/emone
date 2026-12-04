@@ -274,3 +274,90 @@ float32, the Q and R clip scales bfloat16.
 Not started, and needing the config or the checkpoint: attention itself
 (relative bias, sinks, sliding windows, the output gate), the converter and
 loader, and the loop schedule (layers 6 to 17 three times).
+
+### 2026-12-04: the real config, attention, the schedule and the tensor plan (cloud session, not yet compiled or run)
+
+reese ran the earlier batch on the Mac: `swift build -c release` is clean and
+all 27 `Inkling2` Swift tests pass (a stale `EmoneTests.xctest` bundle caused
+the first fixture misses; delete it under `.build` if that recurs). reese then
+pasted the checkpoint's `config.json` and `hf_quant_config.json`. Both are
+kept verbatim in `tests/Emone/Kernels/Inkling2/Inkling2Fixtures/`.
+
+**Stand-ins replaced.** `situ_beta` is the config's `mlp_gate_softcap` (4.0)
+and `situ_linear_beta` its `mlp_up_softcap` (25.0), as llama.cpp maps them.
+The QK clip is 22.627416997969522 and the relative clip 8.0. The fixtures were
+regenerated and the tests' constants changed to match.
+
+**Dtypes, now from `hf_quant_config.json`, not guessed.** float32: the depth-mix
+queries, the router's `gate.bias` and the loop's cross-pass queries.
+bfloat16: everything else in the text model, the router weight, the conv
+weights, the clip scales and the relative table included. The head is
+bfloat16 with a float32 output. Only the routed experts are packed: NVFP4 on
+layers 0 to 19, MXFP8 on 20 to 23. The quant config says the MXFP8 block is
+`[32, 32]`; llama.cpp's converter accepts only a stored `(1, 32)` block and
+logs a warning on the conflict, so emone's converter must check the stored
+scale shape rather than trust the config. The config also names a required
+activation quantization (NVFP4 per token, `fouroversix_mae`; MXFP8 per 32).
+llama.cpp does not do it, and neither does emone yet: an open question for
+the golden comparison.
+
+**Config and schedule.** `benchmark/inkling2_model.py` (`Config`, `schedule`)
+and `Inkling2Config` / `Inkling2Schedule` in
+`sources/Emone/Runtime/Family/Inkling2/` read `config.json`, refuse what is
+not implemented (biases, shared experts, a variable loop, per-layer head
+shapes, and so on, as llama.cpp refuses them) and write out every layer visit
+of one token: 48 visits, the cache slot of each (slot = layer for the first
+pass; later passes take 24 + (pass - 1) × 12 + (layer - 6)), what each depth
+mix sees, and where the loop's messages come from. `schedule.json` is the
+fixture both are held to. Conv-state channels per slot: K at 0, V at 1024,
+attention output at 2048, FFN output at 4352, 6656 in all.
+
+**Attention, one query token.** `attention_step` and `gate` in
+`benchmark/inkling2_layer_ref.py`, checked in its tests against llama.cpp's
+own formulation (the table padded with a zero row, the sink as an extra zero
+logit). Swift: `Inkling2LayerRef.attentionStep` and `gate`, and
+`Inkling2AttentionKernels` over `Metal/Inkling2/inkling2_attention.metal`,
+its own library again. One threadgroup per query head, eight simdgroups each
+with a running softmax over every 8th key, combined with the sink at the end;
+head_dim fixed at 128, `d_rel` at most 32. The KV it reads is a plain half
+`[rows, kv_heads, 128]` array whose row 0 sits at `first_pos`; the runtime's
+cache does not exist yet, so that is the layout to fit, not one in use. The
+relative table is float (upcast at load, 64 KB a layer). llama.cpp sizes the
+table as the sliding window on the local layers and `rel_extent` on the
+global ones; both are 1024 here. Tests: `attention.json` (head_dim 128,
+`d_rel` 16, 6 query and 2 KV heads, extent 8 so keys fall past it: windowed,
+global, keys past the query, first token), and seeded cases at 24/8 heads,
+extent and window 1024 and 1100 keys, plus a three-key case where most
+simdgroups are idle. A numpy transcription of the kernel, simdgroup by
+simdgroup in float32, matches the reference at about 2e-4 relative (bar 5e-3)
+on every case; five deliberate bugs (window off by one, bias table off by
+one, wrong KV head, no sink, keys past the query unmasked) each fail it.
+
+**Tensor plan for the converter.** `benchmark/inkling2_tensors.py` lists all
+694 text-model tensors with their layer, role, stored format, the transform
+the converter applies and the expected torch shape. The names and formats
+come from `hf_quant_config.json`, which lists every tensor, and the plan is
+held to it both ways. The shapes are derived from `config.json` and
+llama.cpp's loader and converter, because the safetensors header could not be
+read from here (Hugging Face refuses this container). `python3
+inkling2_tensors.py --check <file.safetensors>` reads only a file's header
+and lists every difference; run it on the real file before writing the
+converter, and fix the plan where it is wrong. Transforms, from llama.cpp's
+converter: `static_w` is flipped and transposed to `[C, K]` (tap 0 the
+oldest); conv weights are squeezed to `[C, K]`; `rel_logits_proj.proj` is
+transposed to a row per distance; `attn_queries.{i}` feeds layer `i + 1`;
+`gate.bias` is the score correction; the cross-pass queries regroup so core
+layer `6 + i` takes `[q[2i], kv[2i], kv[2i+1], q[2i+1]]` for its Q, K, V and
+FFN messages; `w13` keeps its gate/up row interleave. The token embedding
+goes through `embed_norm` (an RMS norm with weight) before layer 0, for text
+tokens only. The vision tower and the MTP head are left out.
+
+To run on the Mac:
+
+    swift build -c release
+    swift test --no-parallel --filter Inkling2
+    cd benchmark && python3 -m unittest test_inkling2_ref test_inkling2_layer_ref test_inkling2_model test_inkling2_tensors
+
+Next: the converter itself (once the header check passes), then a layer
+forward in Swift that chains these kernels by the schedule, held to a numpy
+forward of one layer on random weights.

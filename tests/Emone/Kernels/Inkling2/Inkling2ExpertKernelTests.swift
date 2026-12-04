@@ -270,7 +270,8 @@ import EmoneValidationSupport
         let xScale: Float = format == .nvfp4 ? 1 : 0.05
         let x = (0..<hidden).map { _ in Double(Float16(rng.uniform(-xScale, xScale))) }
         let routeWeights = ids.map { _ in Double(Float(rng.uniform(0.2, 1.8))) }
-        let (beta, lb) = (4.0, 8.0)
+        // mlp_gate_softcap and mlp_up_softcap from the config.
+        let (beta, lb) = (4.0, 25.0)
 
         var refH: [Double] = []
         var refY = [Double](repeating: 0, count: hidden)

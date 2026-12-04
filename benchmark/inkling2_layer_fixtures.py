@@ -9,9 +9,9 @@ float32-exact, inputs the kernels take as half are half-exact, weights they
 take as bfloat16 are bfloat16-exact, expected outputs are the float64
 reference rounded once to float32.
 
-The clip thresholds and sizes are stand-ins where the real config was not
-readable: 22.63 is the QK clip from the config as summarized in the
-handover; the relative clip 4.0 and the test widths are made up.
+The clip thresholds are the config's `qk_l2_clip_threshold` (16 * sqrt(2))
+and `rel_l2_clip_threshold`; the widths are the model's head_dim (128) and
+d_rel (16), with fewer heads than the model's 24 to keep the fixture small.
 """
 
 from __future__ import annotations
@@ -23,8 +23,8 @@ import numpy as np
 import inkling2_layer_ref as ref
 from inkling2_fixtures import OUT_DIR, _bf16_exact, _f32, render
 
-QK_CLIP = 22.63
-REL_CLIP = 4.0
+QK_CLIP = 22.627416997969522
+REL_CLIP = 8.0
 
 
 def _half(rng: np.random.Generator, shape, scale: float) -> np.ndarray:
@@ -97,6 +97,36 @@ def combine_case(rng: np.random.Generator) -> dict:
     }
 
 
+def attention_cases(rng: np.random.Generator) -> list[dict]:
+    """The model's head_dim and d_rel, fewer heads, and a short extent (8) so
+    some keys fall past it; window 12 on the local case."""
+    heads, kv_heads, d, d_rel, extent = 6, 2, 128, 16, 8
+    cases = []
+    for name, window, first_pos, t_keys, pos in (
+        ("local", 12, 5, 20, 24),   # the window cuts the oldest keys
+        ("global", None, 0, 20, 19),  # every key, most past the extent
+        ("future-keys", None, 30, 20, 41),  # rows past the query are masked
+        ("first-token", 12, 0, 1, 0),
+    ):
+        q = _half(rng, (heads, d), 1.5)
+        keys = _half(rng, (t_keys, kv_heads, d), 1.5)
+        values = _half(rng, (t_keys, kv_heads, d), 1.0)
+        r = _half(rng, (heads, d_rel), 1.0)
+        table = np.float32(rng.normal(0, 1, (extent, d_rel))).astype(np.float64)
+        sinks = _half(rng, heads, 2.0)
+        gate_pre = _half(rng, (heads, d), 2.0)
+        out = ref.attention_step(q, keys, values, first_pos, pos, r, table, sinks, window, extent)
+        cases.append({
+            "name": name, "heads": heads, "kv_heads": kv_heads, "dim": d, "d_rel": d_rel,
+            "extent": extent, "window": 0 if window is None else window, "first_pos": first_pos,
+            "keys_count": t_keys, "pos": pos,
+            "q": _f32(q), "keys": _f32(keys), "values": _f32(values), "r": _f32(r),
+            "rel_table": _f32(table), "sinks": _f32(sinks), "gate_pre": _f32(gate_pre),
+            "out": _f32(out), "gated": _f32(ref.gate(out, gate_pre)),
+        })
+    return cases
+
+
 def build() -> dict[str, dict]:
     rng = np.random.default_rng(0x1A4B_0101)
     return {
@@ -106,6 +136,8 @@ def build() -> dict[str, dict]:
             "mix": mix_cases(rng),
             "combine": combine_case(rng),
         },
+        # its own generator, so adding it left the earlier fixtures as they were
+        "attention.json": {"cases": attention_cases(np.random.default_rng(0x1A4B_0102))},
     }
 
 

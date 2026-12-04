@@ -27,6 +27,10 @@ from the session that wrote this:
   (`taps [H, K]`, lag 0 the *newest* input), then the residual and a scale:
   `(cur + conv) / sqrt((taps ? 2 : 1) * K + 1)`. The state is the last
   `K - 1` inputs per channel.
+- `attention_step`, llama.cpp `build_layer` and `build_attn`: no RoPE; a
+  learned relative bias `r . table[distance]` (zero at or past `extent`), a
+  per-query sink logit with a zero value, and a sliding window on the local
+  layers. See its docstring.
 - `loop_control`, llama.cpp `control`: on the looped passes, each of the Q, K,
   V and FFN inputs takes the previous pass's message through a rank-r
   controller: `gate = down @ [rms(cur); rms(msg)]` (eps 1e-6, no weight),
@@ -125,3 +129,54 @@ def loop_combine(cur: np.ndarray, message: np.ndarray, gain_pre: np.ndarray,
     """The elementwise end of `loop_control`, given the two projections."""
     cur = np.asarray(cur, dtype=np.float64)
     return cur - np.tanh(forget_pre) * cur + np.tanh(gain_pre) * np.asarray(message, dtype=np.float64)
+
+
+def attention_step(q: np.ndarray, keys: np.ndarray, values: np.ndarray, first_pos: int, pos: int,
+                   r: np.ndarray, rel_table: np.ndarray, sinks: np.ndarray,
+                   window: int | None, extent: int) -> np.ndarray:
+    """One query token of Inkling 2 attention, llama.cpp `build_layer` and
+    `build_attn` with the relative bias (no RoPE).
+
+    `q [H, d]` and `r [H, d_rel]` are already clipped (and times tau on the
+    full-attention layers); `keys`, `values [T, H_kv, d]` hold positions
+    `first_pos .. first_pos + T - 1`, K already clipped and V already
+    RMS-normalized; `rel_table [extent, d_rel]` is the learned bias table, a
+    row per distance (llama.cpp's `attn_rel_bias`, `{n_rel, n_extent}`);
+    `sinks [H]` is this token's sink logit per head. Query head `h` reads KV
+    head `h // (H / H_kv)`.
+
+    For a key at distance `t = pos - key_pos` (masked if negative, or at
+    least `window` on the sliding-window layers):
+      score = q . k / sqrt(d) + (r . rel_table[t] if t < extent else 0)
+    and the softmax has one more logit, the sink, with a zero value:
+      out = sum_j exp(score_j) v_j / (exp(sink) + sum_j exp(score_j)).
+    """
+    q = np.asarray(q, dtype=np.float64)
+    keys = np.asarray(keys, dtype=np.float64)
+    values = np.asarray(values, dtype=np.float64)
+    r = np.asarray(r, dtype=np.float64)
+    rel_table = np.asarray(rel_table, dtype=np.float64)
+    heads, d = q.shape
+    t_keys, kv_heads, _ = keys.shape
+    if heads % kv_heads or values.shape != keys.shape or keys.shape[2] != d:
+        raise ValueError(f"attention shapes: q {q.shape}, keys {keys.shape}, values {values.shape}")
+    if rel_table.shape != (extent, r.shape[1]) or r.shape[0] != heads or np.shape(sinks) != (heads,):
+        raise ValueError(f"attention bias shapes: r {r.shape}, table {rel_table.shape}, sinks {np.shape(sinks)}")
+    dist = pos - (first_pos + np.arange(t_keys))
+    visible = (dist >= 0) & ((dist < window) if window is not None else True)
+    out = np.zeros((heads, d))
+    group = heads // kv_heads
+    for h in range(heads):
+        g = h // group
+        bias = np.where(dist < extent, rel_table[np.clip(dist, 0, extent - 1)] @ r[h], 0.0)
+        scores = keys[:, g] @ q[h] / np.sqrt(d) + bias
+        scores = scores[visible]
+        top = max(scores.max(initial=-np.inf), float(sinks[h]))
+        e = np.exp(scores - top)
+        out[h] = e @ values[visible, g] / (np.exp(float(sinks[h]) - top) + e.sum())
+    return out
+
+
+def gate(attn: np.ndarray, gate_pre: np.ndarray) -> np.ndarray:
+    """The attention output gate: `attn * sigmoid(gate_pre)`."""
+    return np.asarray(attn, dtype=np.float64) / (1 + np.exp(-np.asarray(gate_pre, dtype=np.float64)))

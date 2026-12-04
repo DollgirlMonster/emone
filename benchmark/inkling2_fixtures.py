@@ -18,8 +18,9 @@ Conventions in every file:
 - expected outputs are the float64 reference rounded once to float32;
 - NaN is written as null.
 
-`situ_beta` and `situ_linear_beta` here are stand-ins: the real values come
-from the checkpoint's config, which was not readable when this was written.
+`situ_beta` and `situ_linear_beta` are the checkpoint's `mlp_gate_softcap`
+(4.0) and `mlp_up_softcap` (25.0), which is how llama.cpp's converter maps them
+(`add_activation_situ_beta` / `add_activation_situ_linear_beta`).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ OUT_DIR = (
 )
 
 SITU_BETA = 4.0
-SITU_LINEAR_BETA = 8.0
+SITU_LINEAR_BETA = 25.0
 ROUTE_SCALE = 8.0
 
 
