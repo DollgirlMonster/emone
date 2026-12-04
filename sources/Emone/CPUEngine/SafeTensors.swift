@@ -179,6 +179,11 @@ public struct SafeTensorsFile: Sendable {
     /// Written only by `makeResident`, and never read for meaning.
     nonisolated(unsafe) private static var residencyChecksum: UInt64 = 0
 
+    /// Where the payload starts in the file: `Entry.start` and `Entry.end`
+    /// count from here. A caller that maps the file itself (into a Metal
+    /// buffer, say) needs it to find a tensor.
+    public var payloadOffset: Int { payload }
+
     public func entry(_ name: String) throws -> Entry {
         guard let entry = entries[name] else { throw Failure.missing(name) }
         return entry

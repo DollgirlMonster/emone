@@ -305,5 +305,16 @@ class ForwardTest(unittest.TestCase):
             self.assertEqual(fw.main(["--snapshot", str(self.snap / "nope"), "--tokens", "5"]), 1)
 
 
+class SnapshotFixtureTest(unittest.TestCase):
+    def test_the_swift_fixtures_are_current(self):
+        import inkling2_snapshot_fixtures as fixtures
+
+        self.assertEqual(
+            fixtures.main(["--check"]),
+            0,
+            "run: cd benchmark && python3 inkling2_snapshot_fixtures.py",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

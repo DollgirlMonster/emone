@@ -21,6 +21,8 @@ xcuserdata/
 
 # Model weights / large blobs
 *.safetensors
+# ...except the 1.8 MB synthetic Inkling 2 snapshot the Swift tests load
+!tests/Emone/Kernels/Inkling2/Inkling2Fixtures/snapshot/*.safetensors
 *.gguf
 *.bin
 *.npz
