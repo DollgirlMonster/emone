@@ -76,7 +76,17 @@ final class QSAIndexer {
     /// budget coincide. Compacted, the loop is the budget regardless of depth.
     private var keepIndexBuf: MTLBuffer?
     private var keepCountBuf: MTLBuffer?
+    /// The context ceiling: the longest sequence this indexer may ever hold.
     private(set) var capacity: Int
+    /// Positions the per-layer key stores hold now. They start at
+    /// `min(capacity, initialStoredTokens)` and double as the context grows
+    /// past it (`reserve(tokens:)`), so a 1M ceiling costs what a 262K one
+    /// did until a conversation actually goes past 262K.
+    private(set) var storedCapacity: Int
+    private let initialStoredCapacity: Int
+    /// 262,144: every model's native limit before Qwen 4, and what the stores
+    /// were sized to before they could grow.
+    static let initialStoredTokens = 262_144
     /// Chunk-sized scratch, grown on demand: a prefill chunk needs a query
     /// row and a selection row per token, which decode does not.
     private var queryRowsBuf: MTLBuffer?
@@ -90,10 +100,14 @@ final class QSAIndexer {
     init(
         context: MetalContext, config: SparseIndexerConfig,
         budget: Int? = nil,
-        ropeTheta: Float, capacity: Int, weightBits: Int = 4
+        ropeTheta: Float, capacity: Int, weightBits: Int = 4,
+        initialStoredTokens: Int = QSAIndexer.initialStoredTokens
     ) throws {
         precondition(config.enabled, "QSAIndexer requires a configured indexer")
         precondition(capacity > 0)
+        precondition(initialStoredTokens > 0)
+        self.initialStoredCapacity = min(capacity, initialStoredTokens)
+        self.storedCapacity = min(capacity, initialStoredTokens)
         self.ctx = context
         self.heads = config.numHeads
         self.headDim = config.headDim
@@ -169,6 +183,41 @@ final class QSAIndexer {
     func reset() {
         rawKeys.removeAll()
         pooled.removeAll()
+        storedCapacity = initialStoredCapacity
+    }
+
+    /// Grows every layer's key stores so they can hold `tokens` positions,
+    /// copying what they hold. Doubles, so reaching a 1M ceiling from 262K
+    /// pays two copies. Called where the K/V cache reserves, before anything
+    /// is encoded for the new positions; buffers are fetched at use time
+    /// (`layerBuffers`), so swapping them here is safe on the same terms as
+    /// `KVCacheManager.reserve`.
+    func reserve(tokens: Int) throws {
+        let needed = min(max(tokens, 1), capacity)
+        guard needed > storedCapacity else { return }
+        var target = storedCapacity
+        while target < needed { target *= 2 }
+        target = min(target, capacity)
+        let f16 = MemoryLayout<Float16>.stride
+        for layer in rawKeys.keys.sorted() {
+            guard let oldRaw = rawKeys[layer], let oldPool = pooled[layer] else { continue }
+            guard
+                let raw = ctx.device.makeBuffer(
+                    length: target * headDim * f16, options: .storageModeShared),
+                let pool = ctx.device.makeBuffer(
+                    length: (target / compressRatio + 1) * headDim * f16,
+                    options: .storageModeShared)
+            else {
+                throw MetalError.bufferAllocationFailed("QSA indexer layer \(layer)")
+            }
+            memcpy(raw.contents(), oldRaw.contents(), oldRaw.length)
+            memcpy(pool.contents(), oldPool.contents(), oldPool.length)
+            raw.label = oldRaw.label
+            pool.label = oldPool.label
+            rawKeys[layer] = raw
+            pooled[layer] = pool
+        }
+        storedCapacity = target
     }
 
     // MARK: - Snapshot
@@ -217,6 +266,7 @@ final class QSAIndexer {
             throw InferenceStateSnapshotError.invalidLayout
         }
         reset()
+        try reserve(tokens: position)
         for (i, layer) in layers.enumerated() {
             let buffers = try layerBuffers(layer)
             for (segment, destination) in [(2 * i, buffers.raw), (2 * i + 1, buffers.pooled)] {
@@ -234,17 +284,17 @@ final class QSAIndexer {
         if let raw = rawKeys[layer], let pool = pooled[layer] {
             return (raw, pool)
         }
-        // Sized to the full context on a layer's first use, unlike the KV
-        // cache which grows on demand. At the production geometry that is
-        // 1.25 MB a layer for a 4,096-token context and about 84 MB at the
-        // model's full 262,144 -- so growing on demand is worth doing if long
-        // contexts become routine, and is not worth the bookkeeping yet.
+        // Sized to the stored capacity on a layer's first use: the whole
+        // context up to 262,144 (about 84 MB a layer at the production
+        // geometry, as before), then doubled by `reserve(tokens:)` past it.
+        // At a 1M ceiling the full size would be 320 MB a layer, 3.2 GB across
+        // Qwen 4's ten full-attention layers, for any prompt at all.
         let f16 = MemoryLayout<Float16>.stride
         guard
             let raw = ctx.device.makeBuffer(
-                length: capacity * headDim * f16, options: .storageModeShared),
+                length: storedCapacity * headDim * f16, options: .storageModeShared),
             let pool = ctx.device.makeBuffer(
-                length: (capacity / compressRatio + 1) * headDim * f16,
+                length: (storedCapacity / compressRatio + 1) * headDim * f16,
                 options: .storageModeShared)
         else {
             throw MetalError.bufferAllocationFailed("QSA indexer layer \(layer)")
@@ -265,8 +315,8 @@ final class QSAIndexer {
         eps: Float
     ) throws {
         precondition(
-            position < capacity,
-            "QSA indexer capacity \(capacity) exceeded at \(position)")
+            position < storedCapacity,
+            "QSA indexer stores \(storedCapacity) exceeded at \(position); reserve first")
         let buffers = try layerBuffers(layer)
         let key = weights.keyProjection
         try gemv.encode(
@@ -351,9 +401,9 @@ final class QSAIndexer {
         eps: Float
     ) throws {
         precondition(
-            startPosition + tokens <= capacity,
-            "QSA indexer capacity \(capacity) exceeded at "
-                + "\(startPosition + tokens)")
+            startPosition + tokens <= storedCapacity,
+            "QSA indexer stores \(storedCapacity) exceeded at "
+                + "\(startPosition + tokens); reserve first")
         let buffers = try layerBuffers(layer)
         let f16 = MemoryLayout<Float16>.stride
         let endPosition = startPosition + tokens

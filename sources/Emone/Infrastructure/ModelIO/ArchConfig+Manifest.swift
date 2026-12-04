@@ -39,6 +39,17 @@ public enum ArchResolutionError: Error, CustomStringConvertible {
 
 extension ArchConfig {
 
+    /// A model's native context from its manifest alone, without loading any
+    /// weights, so a server can state each catalog model's limit before it
+    /// loads. Nil when the manifest cannot be read; the load reports that
+    /// better than a guess here could.
+    public static func nativeContextTokens(directoryURL: URL) -> Int? {
+        guard let family = try? ManifestReader.peekFamily(directoryURL: directoryURL),
+            let arch = try? resolved(forFamily: family, directoryURL: directoryURL)
+        else { return nil }
+        return arch.nativeContextTokens
+    }
+
     /// The architecture to load a model at: its family's preset when there is
     /// one, otherwise the manifest's own declaration.
     public static func resolved(

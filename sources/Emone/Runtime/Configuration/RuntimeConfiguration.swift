@@ -151,6 +151,19 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     /// Accepted by the argument parsers for any model; the runner refuses one
     /// the loaded model's `nativeContextTokens` does not reach.
     public static let extendedNativeContextTokens = [524_288, 1_048_576]
+
+    /// The context a model is served at. Without YaRN, `--max-context` is a
+    /// ceiling and each model gets the smaller of it and its own native limit:
+    /// one server switches between Qwen 4 (1M) and models trained to 262K, so
+    /// a shorter one is held to its own limit rather than refused. YaRN is
+    /// left as asked; the runner refuses it where the model already reaches
+    /// the target natively. Memory is not reserved for the ceiling: the K/V
+    /// cache and the QSA key stores grow by doubling as a conversation does.
+    public static func servedContext(
+        requested: Int, ropeScalingMode: RuntimeRoPEScalingMode, nativeContext: Int
+    ) -> Int {
+        ropeScalingMode == .none ? min(requested, nativeContext) : requested
+    }
     public static let supportedYaRNContextTokens = [524_288, 1_048_576]
     public static let defaultYaRNContextTokens = 1_048_576
     public static let maximumContextTokens = 1_048_576

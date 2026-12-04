@@ -212,6 +212,7 @@ public actor ModelRouter: ServerInferenceBackend, ResidencyManaging, PromptToken
         initialModelID: String,
         reasoning: ReasoningLevel,
         maximumContext: Int,
+        ropeScalingMode: RuntimeRoPEScalingMode = .none,
         loader: @escaping Loader,
         counter: @escaping Counter = ModelRouter.standardCounter,
         idleTimeout: Duration? = nil,
@@ -230,7 +231,9 @@ public actor ModelRouter: ServerInferenceBackend, ResidencyManaging, PromptToken
                 ServedModel(
                     id: entry.id,
                     displayName: entry.name,
-                    maximumContext: Self.context(for: entry, configured: maximumContext),
+                    maximumContext: Self.context(
+                        for: entry, configured: maximumContext,
+                        ropeScalingMode: ropeScalingMode),
                     sampling: entry.sampling,
                     reasoningProfile: Self.profile(for: entry, choice: choice)))
         }
@@ -300,11 +303,20 @@ public actor ModelRouter: ServerInferenceBackend, ResidencyManaging, PromptToken
         return made
     }
 
-    /// Mirrors `CPUModelBackend`'s own clamp, so validation bounds max_tokens
-    /// by the context the CPU engine will actually give the request.
-    static func context(for entry: ModelCatalog.Entry, configured: Int) -> Int {
+    /// Mirrors the clamp each engine applies at load, so validation bounds
+    /// max_tokens by the context the request will actually get: the GPU
+    /// engine's per-model native limit (read from the manifest), the CPU
+    /// engine's ceiling.
+    static func context(
+        for entry: ModelCatalog.Entry, configured: Int,
+        ropeScalingMode: RuntimeRoPEScalingMode = .none
+    ) -> Int {
         switch entry.backend {
-        case .gpu: configured
+        case .gpu:
+            RuntimeConfiguration.servedContext(
+                requested: configured, ropeScalingMode: ropeScalingMode,
+                nativeContext: ArchConfig.nativeContextTokens(directoryURL: entry.path)
+                    ?? configured)
         case .cpu:
             min(
                 configured, entry.contextLimit ?? CPUModelBackend.contextCeiling,

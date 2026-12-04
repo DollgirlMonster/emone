@@ -520,17 +520,6 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             slots: maxConcurrentSequences)
     }
 
-    /// The context a load serves. `--max-context` above 262,144 without YaRN
-    /// asks for a model's own long native context (Qwen 4's 1M); one server can
-    /// switch between models, so a model trained shorter is held to its own
-    /// native limit rather than refused. YaRN is left as asked: the runner
-    /// refuses it where the model already reaches the target natively.
-    static func servedContext(
-        requested: Int, ropeScalingMode: RuntimeRoPEScalingMode, nativeContext: Int
-    ) -> Int {
-        ropeScalingMode == .none ? min(requested, nativeContext) : requested
-    }
-
     /// lint:allow-long a sequential construction pipeline: tokenizer, Metal
     /// context, runtime config, model, optional MTP sidecar, runner, scratch.
     /// Each step consumes the last, so extracting any of them would return a
@@ -701,15 +690,9 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             ? try ModelWeightsRegistry.shared.weights(directory: modelDirectory, load: loadModel)
             : nil
         let model = try sharedWeights?.model ?? loadModel()
-        let maxContext = Self.servedContext(
+        let maxContext = RuntimeConfiguration.servedContext(
             requested: requestedMaxContext, ropeScalingMode: ropeScalingMode,
             nativeContext: model.config.nativeContextTokens)
-        if maxContext != requestedMaxContext {
-            FileHandle.standardError.write(
-                Data(
-                    ("emone: \(model.modelID) is trained to \(maxContext) tokens; serving "
-                        + "\(maxContext) rather than the requested \(requestedMaxContext)\n").utf8))
-        }
         let runtime = try RuntimeConfiguration(
             expertCacheSlots: loadSlots,
             expertCachePolicy: loadRuntime.expertCachePolicy,

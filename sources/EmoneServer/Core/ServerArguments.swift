@@ -141,9 +141,11 @@ public struct ServerArguments: Equatable, Sendable {
           --port <1...65535>     Loopback port (default 8080).
           --model-id <id>        API model identifier (default derived from the
                                  installed model manifest).
-          --max-context <tokens> Native: 4096...262144 (default 262144), or
-                                 524288 / 1048576 for a model trained that long
-                                 (Qwen 4; others are held to 262144).
+          --max-context <tokens> Ceiling: 4096...262144, 524288 or 1048576;
+                                 each model is served at the smaller of this
+                                 and its own native limit (default: the
+                                 model's own, 1048576 for Qwen 4, 262144 for
+                                 the rest). Memory grows as a conversation does.
                                  With YaRN: 524288 or 1048576 (default 1048576).
           --rope-scaling <mode>  Context scaling: none or yarn (default none).
           --queue-limit <count>  Maximum queued requests (default 4).
@@ -276,7 +278,10 @@ public struct ServerArguments: Equatable, Sendable {
         var mtpMemoryMiB = StreamingMTPMemoryPlan.defaultBudgetMiB
         var port = 8080
         var modelIDOverride: String?
-        var maxContext = 262_144
+        // A ceiling, not a reservation: each model is served at the smaller of
+        // this and its own native limit, so the default gives Qwen 4 its 1M
+        // and every 262K-trained model its 262K.
+        var maxContext = RuntimeConfiguration.maximumContextTokens
         var maxContextWasSet = false
         var queueLimit = 4
         // One generation at a time unless the operator asks for more: the

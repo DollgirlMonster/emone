@@ -375,7 +375,8 @@ struct ServerArgumentTests {
         #expect(arguments.mtpModel == nil)
         #expect(arguments.mtpMemoryMiB == 384)
         #expect(arguments.port == 8080)
-        #expect(arguments.maxContext == 262_144)
+        // A ceiling: each model is served at its own native limit under it.
+        #expect(arguments.maxContext == 1_048_576)
         #expect(arguments.queueLimit == 4)
         #expect(arguments.promptCacheMode == .multiPrefix)
         #expect(arguments.promptCacheMaximumEntries == 16)
@@ -467,24 +468,24 @@ struct ServerArgumentTests {
         }
     }
 
-    /// One server switches between models, so a native 1M request serves
-    /// Qwen 4 at 1M and holds a 262K-trained model to 262K instead of failing
-    /// its load; YaRN is passed through for the runner to judge.
+    /// One server switches between models, so the 1M ceiling serves Qwen 4 at
+    /// 1M and holds a 262K-trained model to 262K instead of failing its load;
+    /// YaRN is passed through for the runner to judge.
     @Test func servedContextIsHeldToTheModelsNativeLimit() {
         #expect(
-            ServerModelSession.servedContext(
+            RuntimeConfiguration.servedContext(
                 requested: 1_048_576, ropeScalingMode: .none, nativeContext: 1_048_576)
                 == 1_048_576)
         #expect(
-            ServerModelSession.servedContext(
+            RuntimeConfiguration.servedContext(
                 requested: 1_048_576, ropeScalingMode: .none, nativeContext: 262_144)
                 == 262_144)
         #expect(
-            ServerModelSession.servedContext(
+            RuntimeConfiguration.servedContext(
                 requested: 65_536, ropeScalingMode: .none, nativeContext: 1_048_576)
                 == 65_536)
         #expect(
-            ServerModelSession.servedContext(
+            RuntimeConfiguration.servedContext(
                 requested: 1_048_576, ropeScalingMode: .yarn, nativeContext: 262_144)
                 == 1_048_576)
     }
