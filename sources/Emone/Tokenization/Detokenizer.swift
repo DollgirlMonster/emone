@@ -44,6 +44,20 @@ struct GFByteLevelDecoderConfiguration: Sendable {
 
     let addedTokens: [Int32: AddedToken]
 
+    /// The ChatML markers emone streams as text: the structured decoder finds
+    /// `<think>` and `<tool_call>` by their literal text on the delta, so these
+    /// must be barriers that decode to themselves, never filtered away.
+    /// Qwen 3.5/3.6 ship them `special: false`; Qwen 4's tokenizer marks the
+    /// same ids `special: true` (with `<tool_call>` still 248058, `<think>`
+    /// 248068), which is about Hugging Face's `skip_special_tokens` default,
+    /// not about what the ids mean. A file load therefore records them as
+    /// literal whatever the flag says; the contract in `GFTokenizer` still
+    /// rejects a configuration built any other way that filters one.
+    static let literalChatMLMarkers: Set<String> = [
+        "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+        "<think>", "</think>",
+    ]
+
     static func load(
         from tokenizerJSON: URL,
         tokenizer: any Tokenizer
@@ -65,7 +79,9 @@ struct GFByteLevelDecoderConfiguration: Sendable {
                 throw GFTokenizerError.unsupportedForDialect(
                     "tokenizer.json contains inconsistent added-token metadata")
             }
-            result[id] = AddedToken(content: entry.content, special: entry.special)
+            result[id] = AddedToken(
+                content: entry.content,
+                special: entry.special && !literalChatMLMarkers.contains(entry.content))
         }
         return Self(addedTokens: result)
     }
