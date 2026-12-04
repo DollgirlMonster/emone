@@ -68,15 +68,20 @@ extension LogitMask {
     /// Floor every disallowed entry of an FP16 logits buffer in place, on the
     /// host, before the softmax front-end is encoded. Safe because the buffer
     /// belongs to the completed forward pass of the previous token.
+    ///
+    /// The whole row is floored, including entries at or above `vocab`: a row
+    /// wider than the mask (the head's padded rows) must not keep its model
+    /// values there, because an id at or above `vocab` is never allowed.
     public func apply(toLogits logits: UnsafeMutablePointer<Float16>, count: Int) {
-        for index in 0..<min(count, vocab) where !contains(Int32(index)) {
+        for index in 0..<count where !contains(Int32(truncatingIfNeeded: index)) {
             logits[index] = LogitMaskFloor.half
         }
     }
 
-    /// Floor every disallowed entry of a CPU logits row in place.
+    /// Floor every disallowed entry of a CPU logits row in place, including
+    /// any tail past `vocab`.
     public func apply(toLogits logits: inout [Float]) {
-        for index in 0..<min(logits.count, vocab) where !contains(Int32(index)) {
+        for index in logits.indices where !contains(Int32(truncatingIfNeeded: index)) {
             logits[index] = LogitMaskFloor.single
         }
     }

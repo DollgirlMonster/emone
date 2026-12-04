@@ -294,6 +294,7 @@ public func run(
         let scratch = try RawCompletionScratch(
             context: context,
             vocab: model.config.vocabSize,
+            samplingVocab: tokenizer.decodableVocabSize,
             logitSoftcap: Float(model.config.finalLogitSoftcap))
         if let scored = args.scoreTokens {
             return try await runScore(
