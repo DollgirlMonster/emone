@@ -84,7 +84,8 @@ public func scoreContinuation(
         throw ContinuationScoreError.emptyText(
             context: context.count, continuation: continuation.count)
     }
-    let vocab = scratch.sampler.vocab
+    // Scored over the head's full row, as before the sampler was narrowed.
+    let vocab = scratch.headVocab
     if let bad = continuation.first(where: { $0 < 0 || Int($0) >= vocab }) {
         throw ContinuationScoreError.tokenOutOfVocabulary(bad)
     }

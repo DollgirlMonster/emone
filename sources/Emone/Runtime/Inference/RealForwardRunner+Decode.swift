@@ -219,6 +219,7 @@ extension RealForwardRunner {
         // Every expert resident and no diagnostic that needs the picks
         // mid-token: the layers are encoded with no router readback.
         let residentToken = try prepareResidentDecode()
+        if let left = decodeTokensLeft { decodeTokensLeft = max(0, left - 1) }
         // A resident token encodes N whole layers into one command buffer
         // instead of two buffers per layer (EMONE_DECODE_CB_LAYERS, default 4;
         // see `groupedDecodeLayersPerCommandBuffer`). nil: per-layer buffers.
