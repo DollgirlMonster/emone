@@ -185,13 +185,15 @@ struct ArchInfo: Sendable, Equatable {
         if (root["model_type"] as? String) == "qwen3_5_dense" {
             return try loadQwen35Dense(configPath: configPath, tc: tc)
         }
-        if (root["model_type"] as? String) == "qwen4_exp" {
+        // Qwen4-35B-A3B declares `qwen4_moe`, a transformers subclass of
+        // `qwen4_exp` that changes nothing: same tensors, same config keys.
+        if let type = root["model_type"] as? String, type == "qwen4_exp" || type == "qwen4_moe" {
             return try loadQwen4Exp(configPath: configPath, tc: tc, root: root)
         }
         throw RepackError.configJsonInvalid(
             path: configPath,
             detail: "unsupported model_type (expected qwen3_5_moe, "
-                + "qwen3_5_mtp, qwen3_5_dense or qwen4_exp)")
+                + "qwen3_5_mtp, qwen3_5_dense, qwen4_exp or qwen4_moe)")
     }
 
     // MARK: - Qwen3.5-MoE text (`model_type == "qwen3_5_moe"`)
@@ -560,6 +562,7 @@ struct ArchInfo: Sendable, Equatable {
             routerNormTopK: (tc["norm_topk_prob"] as? Bool) ?? true,
             quantGroupSize: group)
         try crossCheckQwen38FlashNext(arch, configPath: configPath)
+        try crossCheckQwen4_35B(arch, configPath: configPath)
         return arch
     }
 
@@ -671,6 +674,50 @@ struct ArchInfo: Sendable, Equatable {
                 path: configPath,
                 detail: "qwen4_exp config does not match the supported "
                     + "Qwen3.8-Flash-Next contract: expected "
+                    + problems.joined(separator: ", "))
+        }
+    }
+
+    /// Qwen4-35B-A3B contract (mirrors the runtime's `ArchConfig.qwen4_35B_A3B`).
+    /// Same rule as the 125B's: a config at this family's 35B shape (hidden
+    /// 2048, 40 layers) must agree on the geometry the runtime preset fixes,
+    /// or it is a different model under the same `model_type`.
+    private static func crossCheckQwen4_35B(
+        _ a: ArchInfo,
+        configPath: String
+    ) throws {
+        guard a.hiddenSize == 2048, a.numLayers == 40 else { return }
+        var problems: [String] = []
+        func want(_ ok: Bool, _ what: String) { if !ok { problems.append(what) } }
+        want(a.numExperts == 256, "num_experts 256")
+        want(a.topKExperts == 8, "num_experts_per_tok 8")
+        want(a.moeIntermediateSize == 512, "moe_intermediate_size 512")
+        want(a.intermediateSize == 512, "shared_expert_intermediate_size 512")
+        want(a.vocabSize == 248_320, "vocab_size 248320")
+        want(a.numHeads == 16 && a.numKVHeads == 2, "16 Q / 2 KV heads")
+        want(a.headDim == 256, "head_dim 256")
+        want(
+            a.linearNumKHeads == 16 && a.linearNumVHeads == 32,
+            "GDN 16 K / 32 V heads")
+        want(
+            a.hcCount == 4 && a.hcLowRank == 256,
+            "hyper-connections 4 x 256")
+        want(
+            a.indexerNumHeads == 4 && a.indexerHeadDim == 128
+                && a.indexerBudget == 2048 && a.indexerCompressRatio == 4,
+            "indexer 4 x 128, budget 2048 / compress 4")
+        want(
+            a.fullAttentionLayerMask.filter { $0 == 1 }.count == 10,
+            "10 full-attention layers")
+        want(a.pleLayerIndices == [1], "ple_layer_ids [2] (1-based)")
+        want(
+            a.pleVocabSizeBase == 10_000_000 && a.pleVocabDivisor == 512,
+            "ngram_vocab_size_base 10000000, divisor 512")
+        guard problems.isEmpty else {
+            throw RepackError.configJsonInvalid(
+                path: configPath,
+                detail: "qwen4 config does not match the supported "
+                    + "Qwen4-35B-A3B contract: expected "
                     + problems.joined(separator: ", "))
         }
     }

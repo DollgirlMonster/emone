@@ -451,6 +451,69 @@ public struct ArchConfig: Sendable, Equatable {
         // The design record had assumed 32 from the Vontra checkpoints.
         quantGroupSize: 64)
 
+    /// Qwen4-35B-A3B (`qwen4_moe`, text-only). The same `qwen4_exp`
+    /// architecture as Qwen3.8-Flash-Next -- `qwen4_moe` is a transformers
+    /// subclass that changes nothing -- at Qwen 3.6's MoE shape: hidden 2048,
+    /// 40 layers, 256 experts with top-8. Every value below is the official
+    /// checkpoint's config.json (2026-12-03 release). It shares
+    /// `.qwen38flash` because every kernel and tensor name is the family's;
+    /// `resolved(forFamily:directoryURL:)` picks it by the manifest's geometry.
+    public static let qwen4_35B_A3B = ArchConfig(
+        hiddenSize: 2048,
+        intermediateSize: 512,
+        moeIntermediateSize: 512,
+        numHeads: 16,
+        numKVHeads: 2,
+        numFullKVHeads: 2,
+        headDim: 256,
+        fullHeadDim: 256,
+        vocabSize: 248_320,
+        slidingWindow: 0,
+        finalLogitSoftcap: 0.0,
+        ropeTheta: 10_000_000.0,
+        fullRopeTheta: 10_000_000.0,
+        partialRotaryFactor: 0.25,
+        numLayers: 40,
+        numExperts: 256,
+        topKExperts: 8,
+        tieWordEmbeddings: false,
+        attentionKEqV: false,
+        fullAttentionLayerMask: Self.qwen36LayerMask(),
+        hiddenActivation: "silu",
+        family: .qwen38flash,
+        attnOutputGate: true,
+        attentionScale: 0.0625,  // 256^-0.5
+        embeddingScaledBySqrtHidden: false,
+        routerScaled: false,
+        ffnSandwichNorms: false,
+        sharedExpertGated: true,
+        ropeNeoxSubdim: true,
+        linearAttention: LinearAttentionConfig(
+            numKHeads: 16, numVHeads: 32,
+            keyHeadDim: 128, valueHeadDim: 128,
+            convKernelSize: 4,
+            outputGate: .sigmoid),
+        hyperConnections: HyperConnectionConfig(count: 4, lowRank: 256),
+        sparseIndexer: SparseIndexerConfig(
+            numHeads: 4, numKVHeads: 1, headDim: 128,
+            budget: 2048, compressRatio: 4),
+        ple: PLEConfig(
+            layerIndices: [1],  // config ple_layer_ids [2] is 1-based
+            embedDim: 2048,
+            convKernelSize: 4,
+            ngramSize: 3,
+            vocabSizeBase: 10_000_000,
+            headsPerNgram: 8,
+            vocabDivisor: 512,
+            seed: 1234),
+        routerNormTopK: true,
+        quantGroupSize: 64)
+
+    /// Every geometry the `.qwen38flash` family ships at. The family is one
+    /// architecture at two sizes, so the preset is chosen by the manifest's
+    /// hidden size and depth rather than by the family alone.
+    public static let qwen4ExpVariants: [ArchConfig] = [.qwen38FlashNext, .qwen4_35B_A3B]
+
     /// The Qwen3.8-Flash-Next MTP draft. One full-attention layer, no
     /// DeltaNet, no n-gram block; everything else is the target's geometry
     /// because the draft has to speak the same residual.
