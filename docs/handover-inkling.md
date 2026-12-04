@@ -1,0 +1,94 @@
+# Handover: Inkling 2 Mini support and the kernels it needs
+
+**Paste this into the next session:**
+
+> Work on branch `claude/project-thread-77xzw4` of `DollgirlMonster/emone`.
+> Read `AGENTS.md`, then this file, then `docs/adding-a-model.md`. The goal is to
+> find out what it takes to run **Inkling 2 Mini** (Thinking Machines, a looped
+> MoE) in emone, and to write the kernels it needs, because emone's own kernels,
+> not memory bandwidth, are what limit decode on the M1 Max. Work in this order:
+> (1) take a baseline, but only once reese approves the ~20 GB download;
+> (2) build NVFP4/MXFP8 GEMV and MoE kernels, with unit tests against a CPU
+> reference; (3) port the layer; (4) add the loop; (5) run golden and speed.
+> Keep every step test-first, and report measurements, not estimates. Nothing in
+> this brief has been run on the model yet.
+
+Written 2026-12-04 from the model's `config.json` (read on Hugging Face), its
+card, and llama.cpp's implementation at 72a780e (`src/models/inkling2.cpp`,
+`src/models/inkling2-loop.cpp`, about 600 lines). Those two files are the
+reference to port against: read them before designing anything. The project's
+fuller write-up is https://claude.ai/artifact/MB2VvQiNkCeMjnKnP2YYvG
+
+## Before you start
+
+- **Scope.** emone is "Qwen-family" by `AGENTS.md`, and commit 19aafd8
+  removed the last non-Qwen family on purpose. reese asked for this
+  investigation on 2026-12-04. Supporting a non-Qwen family is reese's call, so
+  update `AGENTS.md` only once reese says so.
+- **The Mac checkout** (`/Volumes/Chai/TinyTitan`) is in use by the Qwen 4 port
+  (branch `claude/project-thread-st6rah`, conversion running on Chai). Do not
+  switch it, and do not time anything while that work is loading the machine.
+- **No model downloads** without reese saying yes: `AGENTS.md` makes installing
+  a model an operator-requested job.
+
+## The model
+
+| | |
+|---|---|
+| hidden / layers | 2304 / 24 physical, 48 layer passes per token |
+| loop | layers 6–17 (0-based) run 3 times. Each pass restarts from layer 5's output and mixes in the previous pass through a rank-64 gain/forget controller on its Q, K, V and FFN inputs. `loop_config` is in `text_config` |
+| cache | separate KV **and** conv state per pass: 24 + 2×12 = 48 slots, 8 of them global attention |
+| attention | 24 Q / 8 KV heads × 128. Sliding window 1024 on 20 layers, global on 5, 11, 17 and 23. **No RoPE**: a learned relative bias (`d_rel` 16, extent 1024), a per-query sink logit, a QK L2 clip at 22.63, log-scaled positions on the global layers, and a sigmoid output gate |
+| short convs | kernel 4, on K, V, the attention output and the FFN output. The global layers add input-dependent taps |
+| residuals | block attention residuals: a softmax over the earlier 6-layer block outputs with learned queries, done before attention and again before the FFN |
+| MoE | 128 experts, top-8, sigmoid routing with bias, `route_scale` 8, no shared expert. Width 1152. Activation `situ`: beta·tanh(g/beta)·sigmoid(g) × lb·tanh(u/lb) |
+| head | vocab 201024 padded (200058 real), final softcap 30, tiktoken tokenizer |
+| weights | one 19.5 GB safetensors, NVFP4 (E2M1 with an E4M3 scale per 16 values) with MXFP8 for the last 4 layers, modelopt. `mtp.safetensors` is 636 MB (3 layers, block 8). The vision tower is not needed for text |
+
+## Why kernels come first
+
+Qwen 3.6 decode reads about 1.66 GB/token at about 120 GB/s, a third of the
+~350 GB/s this Mac can actually read (`m1-speed/decode-split` in the project
+files, measured 2026-11-24, and PR #6). Idle time plus small glue kernels take
+over a third of each token. Inkling reads about 2.8 GB/token, which is about
+120 tok/s at the floor. That estimate counts tensor shapes and has not been
+measured. Its 48 passes, each with many small operations, multiply the glue
+problem.
+
+The M1 has no FP4 or FP8 hardware, so NVFP4 dequantizes through a 16-entry
+lookup, with the same bytes as int4. Converting to emone's int4 affine format
+loses accuracy, because E2M1 values are not evenly spaced. Every GEMV and MoE
+kernel therefore needs an NVFP4 version. Write those from the start with the
+lessons from MLX `qmv_fast`: several rows per simdgroup, and x held in
+registers.
+
+Reading list:
+- BaseRT, arXiv 2607.00501: a native Metal runtime with per-format GEMVs.
+- MPK, arXiv 2512.22219: persistent megakernels. It is CUDA-only, and Metal has
+  no grid sync.
+- Split-K flash-decoding, for long-context attention. emone's attention kernel
+  runs about 7× off its floor at 32k.
+- KV quantization on Apple: arXiv 2605.05699 and 2610.33076. The second is a
+  warning: its compressed KV was slower than bf16.
+
+## Order of work
+
+1. **Baseline.** Once reese says yes, take a llama.cpp (`ggml-org/Inkling-2-Mini-GGUF`)
+   or Ollama (MLX NVFP4) decode and prefill run on the M1 Max at short, 8k and
+   32k context. That gives the number to beat.
+2. **NVFP4/MXFP8 kernels.** GEMV, MoE gate-up with `situ`, and MoE down. Unit
+   tests go under `tests/` with no model loaded. Bench them against the int4
+   kernels with the EmoneBench p1 harness.
+3. **Converter and loader**, following `docs/adding-a-model.md`: read the
+   modelopt safetensors and write a gturbo layout.
+4. **The layer:** attention with relative bias and sinks, the convs and their
+   state, and block residuals. Check each op against llama.cpp outputs on the
+   same input.
+5. **The loop** and its 48-slot cache.
+6. **Golden capture and speed** under the `AGENTS.md` model-run rules. Only then
+   call it supported.
+
+Open questions: the precision of the head and embeddings (read
+`hf_quant_config.json`), how the relative bias behaves past 1024 on the global
+layers (llama.cpp pads one zero column), and whether the MTP head is worth
+porting later.
