@@ -236,3 +236,41 @@ To run, as before: `swift test --no-parallel --filter Inkling2`.
 
 Next: the converter and loader, which decide the on-disk layout and the
 alignments above.
+
+### 2026-12-04: the layer operations (cloud session, not yet compiled or run)
+
+The parts of an Inkling 2 layer that emone has no kernel for and that need no
+config to write, transcribed from llama.cpp's graph (`src/models/inkling2.cpp`
+and `inkling2-loop.cpp`) into `benchmark/inkling2_layer_ref.py`, which says
+where each comes from:
+
+- **Short convolution** with its state (`convolve`): `[C, K]` weights, tap 0
+  the oldest input; on the full-attention layers' K and V, input-dependent
+  taps per head, lag 0 the newest; the residual, then `1/sqrt((taps ? 2 : 1)
+  * K + 1)`. Its numpy test checks it against llama.cpp's own indexing.
+- **L2 clip** (`clip`) on Q (with its per-channel scale), K and the relative
+  query R, then the log-scaled position `tau` on the full-attention layers.
+- **Depth mix** (`mix`, "block attention residuals"): RMS-normalize the states,
+  score against a learned query `/sqrt(n_embd)`, softmax over the states, mix
+  the normalized states.
+- **Loop combine**, the elementwise end of `control`; its two rank-64
+  projections are plain BF16 GEMVs.
+
+Swift: `Inkling2LayerRef` (EmoneValidation) and `Inkling2LayerKernels` over
+`Metal/Inkling2/inkling2_layer.metal`, a **separate library** from the expert
+kernels, so a compile error in either stops only that one. Nothing here reads
+the router's or the experts' buffers. Tests: `layer_ops.json` (fixtures,
+`inkling2_layer_fixtures.py`), `Inkling2LayerRefTests`, and
+`Inkling2LayerKernelTests` (fixtures, then seeded cases at 3072 channels,
+2304 wide, 16 states, partial threadgroups, in place). A numpy transcription
+of each kernel matches the fixtures to about 3e-4 relative (bar 5e-3), and
+the conv state exactly.
+
+Stand-ins, to replace from the real config: the relative clip 4.0 and every
+test size. Assumed dtypes, for the converter to settle: conv weights
+bfloat16, conv state float32, conv taps and activations half, mix queries
+float32, the Q and R clip scales bfloat16.
+
+Not started, and needing the config or the checkpoint: attention itself
+(relative bias, sinks, sliding windows, the output gate), the converter and
+loader, and the loop schedule (layers 6 to 17 three times).

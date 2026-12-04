@@ -116,6 +116,8 @@ public final class MetalContext: @unchecked Sendable {
         // own library (`moduleLibrary`), so a defect there cannot stop the
         // shared runtime library, and every other model, from loading.
         "inkling2": "Metal/Inkling2",
+        // Likewise Inkling 2's layer operations, apart from the expert kernels.
+        "inkling2_layer": "Metal/Inkling2",
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",
