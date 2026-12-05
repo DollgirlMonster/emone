@@ -32,11 +32,12 @@ public struct MoEExpertOffsets {
 
 final class MoE {
     /// `EMONE_MOE_P1_VARIANT` (read once), a comma list. `base` selects the
-    /// pre-r16 decode phase-1 kernel (r16 is the default). EXPERIMENT:
-    /// `rows_dev` (resident-prefill rows phase 1) and `subset_dev`
-    /// (partial-residency decode phase 1) swap in kernels that read x from
-    /// device memory instead of every simdgroup staging all of it in
-    /// threadgroup memory; same buffers and dispatch.
+    /// pre-r16 decode phase-1 kernel (r16 is the default). The resident-prefill
+    /// rows phase 1 reads x from device memory (`moe_phase1_p1_rows_dev`) by
+    /// default, like r16; `rows_base` selects the previous kernel, where every
+    /// simdgroup staged all of x in threadgroup memory. Same buffers, dispatch
+    /// and per-row arithmetic. EXPERIMENT: `subset_dev` (partial-residency
+    /// decode phase 1) swaps in the same change there.
     static let phase1Variants: Set<String> = Set(
         (ProcessInfo.processInfo.environment["EMONE_MOE_P1_VARIANT"] ?? "")
             .split(separator: ",").map { String($0) })
@@ -243,8 +244,8 @@ final class MoE {
         if routedWeightBits == 4, topKExperts == 8, !eventGatedIO {
             let generic = activationConstants + weightConstants + ioConstants
             let rowsName =
-                Self.phase1Variants.contains("rows_dev")
-                ? "moe_phase1_p1_rows_dev" : "moe_phase1_gate_up_act_u16load_rows"
+                Self.phase1Variants.contains("rows_base")
+                ? "moe_phase1_gate_up_act_u16load_rows" : "moe_phase1_p1_rows_dev"
             self.rowsPhase1PSO = try context.pipeline(rowsName, constants: generic)
             self.rowsPhase2PSO = try context.pipeline(
                 "moe_phase2_down_reduce_k8_rows", constants: generic)

@@ -3005,3 +3005,281 @@ kernel void attention_prefill_full_tensorops_2d_validity_v2(
 }
 
 #endif
+
+// ---------------------------------------------------------------------------
+// Per-row routed stage with each expert's weights read once per call
+// (EMONE_MOE_ROWS_SHARED=1, resident short prefill / verify blocks).
+//
+// `moe_phase1_gate_up_act_u16load_rows` and `moe_phase2_down_reduce_k8_rows`
+// run one (row, expert) pair per simdgroup, so an expert picked by several
+// rows of a 16-row verify block is loaded and unpacked once per row. These
+// kernels take the pairs grouped by expert (`short_branch_group_pairs` with
+// edge kMoERowsSharedEdge): a simdgroup loads one weight row of one expert
+// once and applies it to every row of its work item.
+//
+// Per row the arithmetic is the decode kernels', operation for operation: the
+// same per-lane fma chains (`moe_int4_gate_up_rows_simd_dev_vec_u16load`,
+// `moe_int4_gemv_row_simd_dev_vec`), the same simd_sum, the same activation,
+// the same routing-weight product, and the reduce adds the residual and then
+// the rank 0..7 partials in order, as `moe_phase2_down_reduce_k8_rows` does.
+// Only which simdgroup does the work changes, so a row's output is the one the
+// per-row kernels produce for it.
+// ---------------------------------------------------------------------------
+
+constant constexpr uint kMoERowsSharedEdge = 4;
+
+kernel void moe_phase1_rows_shared(
+    device const ShortBranchExpertAddress* experts [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* x [[buffer(2)]],
+    device half* acts [[buffer(3)]],
+    device const PrefillTokenExpertPairMSL* sorted_pairs [[buffer(4)]],
+    device const PrefillRoutedQMMWork* work [[buffer(5)]],
+    constant uint& D [[buffer(6)]],
+    constant uint& F [[buffer(7)]],
+    constant uint& top_k [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint R = kMoERowsSharedEdge;
+    const PrefillRoutedQMMWork item = work[tg.y];
+    const uint n = min(item.rows, R);
+    if (n == 0u) return;
+    const uint DD = moe_fc_d(D);
+    const uint FF = moe_fc_f(F);
+    const uint K = moe_fc_top_k(top_k);
+    const uint f = tg.x * 16u + sg_idx;
+    if (f >= FF) return;
+
+    device const uint8_t* base = experts[item.slot].blob;
+    const ExpertOffsets re = routed_offsets;
+    const uint n_groups = DD / kMoEGroupSize;
+    const uint row_bytes = DD / 2;
+    device const uint8_t* gW_row = base + re.gate_W_off + f * row_bytes;
+    device const uint8_t* uW_row = base + re.up_W_off + f * row_bytes;
+    device const bfloat* gS_row = (device const bfloat*)(base + re.gate_s_off) + f * n_groups;
+    device const bfloat* gB_row = (device const bfloat*)(base + re.gate_b_off) + f * n_groups;
+    device const bfloat* uS_row = (device const bfloat*)(base + re.up_s_off) + f * n_groups;
+    device const bfloat* uB_row = (device const bfloat*)(base + re.up_b_off) + f * n_groups;
+
+    device const half* xr[R];
+    uint dst[R];
+    float g_acc[R];
+    float u_acc[R];
+    for (uint r = 0; r < R; ++r) {
+        const PrefillTokenExpertPairMSL p = sorted_pairs[item.row + min(r, n - 1u)];
+        xr[r] = x + p.token * DD;
+        dst[r] = (p.token * K + p.rank) * FF + f;
+        g_acc[r] = 0.0f;
+        u_acc[r] = 0.0f;
+    }
+
+    const uint full_blocks = n_groups / 4;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        device const ushort* gp = (device const ushort*)(gW_row + byte_base);
+        device const ushort* up = (device const ushort*)(uW_row + byte_base);
+        const uint gw4 = uint(gp[0]) | (uint(gp[1]) << 16);
+        const uint uw4 = uint(up[0]) | (uint(up[1]) << 16);
+        const uint g = blk * 4u + (lane >> 3);
+        const float gs = float(gS_row[g]);
+        const float gb = float(gB_row[g]);
+        const float us = float(uS_row[g]);
+        const float ub = float(uB_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint gb0 = gw4 & 0xFFu;
+        const uint gb1 = (gw4 >> 8) & 0xFFu;
+        const uint gb2 = (gw4 >> 16) & 0xFFu;
+        const uint gb3 = (gw4 >> 24) & 0xFFu;
+        const float gq0 = float(gb0 & 0x0Fu), gq1 = float(gb0 >> 4);
+        const float gq2 = float(gb1 & 0x0Fu), gq3 = float(gb1 >> 4);
+        const float gq4 = float(gb2 & 0x0Fu), gq5 = float(gb2 >> 4);
+        const float gq6 = float(gb3 & 0x0Fu), gq7 = float(gb3 >> 4);
+        const uint ub0 = uw4 & 0xFFu;
+        const uint ub1 = (uw4 >> 8) & 0xFFu;
+        const uint ub2 = (uw4 >> 16) & 0xFFu;
+        const uint ub3 = (uw4 >> 24) & 0xFFu;
+        const float uq0 = float(ub0 & 0x0Fu), uq1 = float(ub0 >> 4);
+        const float uq2 = float(ub1 & 0x0Fu), uq3 = float(ub1 >> 4);
+        const float uq4 = float(ub2 & 0x0Fu), uq5 = float(ub2 >> 4);
+        const float uq6 = float(ub3 & 0x0Fu), uq7 = float(ub3 >> 4);
+        for (uint r = 0; r < R; ++r) {
+            if (r >= n) break;
+            const half4 xa = *((device const half4*)(xr[r] + elem));
+            const half4 xb = *((device const half4*)(xr[r] + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y);
+            const float e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y);
+            const float e6 = float(xb.z), e7 = float(xb.w);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            float g_dot = 0.0f;
+            g_dot = fma(gq0, e0, g_dot); g_dot = fma(gq1, e1, g_dot);
+            g_dot = fma(gq2, e2, g_dot); g_dot = fma(gq3, e3, g_dot);
+            g_dot = fma(gq4, e4, g_dot); g_dot = fma(gq5, e5, g_dot);
+            g_dot = fma(gq6, e6, g_dot); g_dot = fma(gq7, e7, g_dot);
+            float u_dot = 0.0f;
+            u_dot = fma(uq0, e0, u_dot); u_dot = fma(uq1, e1, u_dot);
+            u_dot = fma(uq2, e2, u_dot); u_dot = fma(uq3, e3, u_dot);
+            u_dot = fma(uq4, e4, u_dot); u_dot = fma(uq5, e5, u_dot);
+            u_dot = fma(uq6, e6, u_dot); u_dot = fma(uq7, e7, u_dot);
+            g_acc[r] = fma(gs, g_dot, g_acc[r]);
+            g_acc[r] = fma(gb, sum, g_acc[r]);
+            u_acc[r] = fma(us, u_dot, u_acc[r]);
+            u_acc[r] = fma(ub, sum, u_acc[r]);
+        }
+    }
+    for (uint g = full_blocks * 4u; g < n_groups; ++g) {
+        const float gs = float(gS_row[g]);
+        const float gb = float(gB_row[g]);
+        const float us = float(uS_row[g]);
+        const float ub = float(uB_row[g]);
+        const uint8_t gbv = gW_row[g * (kMoEGroupSize / 2) + lane];
+        const uint8_t ubv = uW_row[g * (kMoEGroupSize / 2) + lane];
+        for (uint r = 0; r < R; ++r) {
+            if (r >= n) break;
+            const float x0 = float(xr[r][g * kMoEGroupSize + lane * 2u]);
+            const float x1 = float(xr[r][g * kMoEGroupSize + lane * 2u + 1u]);
+            const float sum = x0 + x1;
+            float g_dot = fma(float(uint(gbv & 0x0Fu)), x0, 0.0f);
+            g_dot = fma(float(uint(gbv >> 4)), x1, g_dot);
+            float u_dot = fma(float(uint(ubv & 0x0Fu)), x0, 0.0f);
+            u_dot = fma(float(uint(ubv >> 4)), x1, u_dot);
+            g_acc[r] = fma(gs, g_dot, g_acc[r]);
+            g_acc[r] = fma(gb, sum, g_acc[r]);
+            u_acc[r] = fma(us, u_dot, u_acc[r]);
+            u_acc[r] = fma(ub, sum, u_acc[r]);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        if (r >= n) break;
+        const float gv = simd_sum(g_acc[r]);
+        const float uv = simd_sum(u_acc[r]);
+        if (lane == 0) acts[dst[r]] = half(moe_hidden_activation(gv) * uv);
+    }
+}
+
+/// Down projection of every pair of a work item against one weight row `d`
+/// (one simdgroup per d), times the pair's routing weight, into `partial`
+/// ([pairs, D] float, pair = token * top_k + rank). The reduce below adds them.
+kernel void moe_phase2_rows_shared(
+    device const ShortBranchExpertAddress* experts [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* acts [[buffer(2)]],
+    device const half* routing_w [[buffer(3)]],
+    device float* partial [[buffer(4)]],
+    device const PrefillTokenExpertPairMSL* sorted_pairs [[buffer(5)]],
+    device const PrefillRoutedQMMWork* work [[buffer(6)]],
+    constant uint& D [[buffer(7)]],
+    constant uint& F [[buffer(8)]],
+    constant uint& top_k [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint R = kMoERowsSharedEdge;
+    const PrefillRoutedQMMWork item = work[tg.y];
+    const uint n = min(item.rows, R);
+    if (n == 0u) return;
+    const uint DD = moe_fc_d(D);
+    const uint FF = moe_fc_f(F);
+    const uint K = moe_fc_top_k(top_k);
+    const uint d = tg.x * 8u + sg_idx;
+    if (d >= DD) return;
+
+    device const uint8_t* base = experts[item.slot].blob;
+    const ExpertOffsets re = routed_offsets;
+    const uint n_groups = FF / kMoEGroupSize;
+    const uint row_bytes = FF / 2;
+    device const uint8_t* W_row = base + re.down_W_off + d * row_bytes;
+    device const bfloat* s_row = (device const bfloat*)(base + re.down_s_off) + d * n_groups;
+    device const bfloat* b_row = (device const bfloat*)(base + re.down_b_off) + d * n_groups;
+
+    device const half* ar[R];
+    uint pair_index[R];
+    float acc[R];
+    for (uint r = 0; r < R; ++r) {
+        const PrefillTokenExpertPairMSL p = sorted_pairs[item.row + min(r, n - 1u)];
+        pair_index[r] = p.token * K + p.rank;
+        ar[r] = acts + pair_index[r] * FF;
+        acc[r] = 0.0f;
+    }
+
+    const uint full_blocks = n_groups / 4;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        device const ushort* wp = (device const ushort*)(W_row + byte_base);
+        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint g = blk * 4u + (lane >> 3);
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint b0 = w4 & 0xFFu;
+        const uint b1 = (w4 >> 8) & 0xFFu;
+        const uint b2 = (w4 >> 16) & 0xFFu;
+        const uint b3 = (w4 >> 24) & 0xFFu;
+        const float q0 = float(b0 & 0x0Fu), q1 = float(b0 >> 4);
+        const float q2 = float(b1 & 0x0Fu), q3 = float(b1 >> 4);
+        const float q4 = float(b2 & 0x0Fu), q5 = float(b2 >> 4);
+        const float q6 = float(b3 & 0x0Fu), q7 = float(b3 >> 4);
+        for (uint r = 0; r < R; ++r) {
+            if (r >= n) break;
+            const half4 xa = *((device const half4*)(ar[r] + elem));
+            const half4 xb = *((device const half4*)(ar[r] + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y);
+            const float e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y);
+            const float e6 = float(xb.z), e7 = float(xb.w);
+            float dot = 0.0f;
+            dot = fma(q0, e0, dot); dot = fma(q1, e1, dot);
+            dot = fma(q2, e2, dot); dot = fma(q3, e3, dot);
+            dot = fma(q4, e4, dot); dot = fma(q5, e5, dot);
+            dot = fma(q6, e6, dot); dot = fma(q7, e7, dot);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, sum, acc[r]);
+        }
+    }
+    for (uint g = full_blocks * 4u; g < n_groups; ++g) {
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint8_t byte = W_row[g * (kMoEGroupSize / 2) + lane];
+        for (uint r = 0; r < R; ++r) {
+            if (r >= n) break;
+            const float x0 = float(ar[r][g * kMoEGroupSize + lane * 2u]);
+            const float x1 = float(ar[r][g * kMoEGroupSize + lane * 2u + 1u]);
+            float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+            dot = fma(float(uint(byte >> 4)), x1, dot);
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, x0 + x1, acc[r]);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        if (r >= n) break;
+        const float value = simd_sum(acc[r]);
+        if (lane == 0) {
+            partial[pair_index[r] * DD + d] = float(routing_w[pair_index[r]]) * value;
+        }
+    }
+}
+
+/// y[row, d] = residual[row, d] + the row's eight weighted partials, added in
+/// rank order from a float accumulator, as `moe_phase2_down_reduce_k8_rows`.
+kernel void moe_rows_shared_reduce_k8(
+    device const float* partial [[buffer(0)]],
+    device const half* residual [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant uint& D [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint DD = moe_fc_d(D);
+    const uint d = gid.x;
+    const uint row = gid.y;
+    if (d >= DD || row >= rows) return;
+    device const float* p = partial + (row * 8u) * DD + d;
+    float acc = float(residual[row * DD + d]);
+    acc += p[0]; acc += p[DD]; acc += p[2u * DD]; acc += p[3u * DD];
+    acc += p[4u * DD]; acc += p[5u * DD]; acc += p[6u * DD]; acc += p[7u * DD];
+    y[row * DD + d] = half(acc);
+}
