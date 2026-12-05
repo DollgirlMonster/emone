@@ -91,11 +91,14 @@ final class DequantInt4GEMV {
     static let rowsRuleOverride =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_GEMV"] == "rows"
 
-    /// Inputs per `kr` y-block: more inputs go as blocks of this many and a
-    /// shorter last block, in one dispatch. Measured (M1 Max, 1e45f42,
-    /// `EmoneBench head_rows`): two rows per simdgroup on the head cost 1.04,
-    /// 1.32, 1.61, 1.89 ms at one to four inputs and 7.28 at eight in one
-    /// block, against 3.78 for two blocks of four.
+    /// Inputs per `kr` dispatch block: more inputs go as several blocks of
+    /// this many (in one dispatch) and one smaller block on its own pipeline.
+    /// Measured (M1 Max, 1e45f42, `EmoneBench head_rows`): two rows per
+    /// simdgroup on the head cost 1.04, 1.32, 1.61, 1.89 ms at one to four
+    /// inputs and 7.28 at eight in one block, against 3.78 for two blocks of
+    /// four. A short last block inside the same dispatch (347f0a7, a live
+    /// count checked in every input loop) made the kernel 1.7 to 3 times
+    /// slower at two inputs and up, so the remainder keeps its own dispatch.
     static let krBlock = 4
 
     /// The `kr` kernel with two rows per simdgroup on projections of at
@@ -400,10 +403,10 @@ final class DequantInt4GEMV {
         return true
     }
 
-    /// `encodeSharedRows` on `dequant_int4_gemv_kr_simd`, in one dispatch:
-    /// up to `krBlock` inputs as one block on the pipeline sized to them,
-    /// more as blocks of `krBlock` with a shorter last block. The caller has
-    /// checked the layout.
+    /// `encodeSharedRows` on `dequant_int4_gemv_kr_simd`: the inputs in
+    /// blocks of `krBlock`, then the remainder as one smaller block, each
+    /// dispatch on the pipeline sized to its block. The caller has checked
+    /// the layout.
     private func encodeSharedRowsKR(
         commandBuffer: MTLCommandBuffer,
         weights: MTLBuffer, weightsOffset: Int,
@@ -413,34 +416,40 @@ final class DequantInt4GEMV {
         m: UInt32, n: UInt32, rowsPerSimd: Int
     ) throws {
         let half = MemoryLayout<Float16>.stride
-        let block = min(rows.count, Self.krBlock)
-        let pipeline = try krPipeline(m: m, n: n, rows: rowsPerSimd, inputs: block)
-        guard let encoder = commandBuffer.timedComputeEncoder() else {
-            throw MetalError.commandEncoderFailed
+        let block = Self.krBlock
+        let remainder = rows.count % block
+        let runs = [(rows.count / block, block), (remainder > 0 ? 1 : 0, remainder)]
+        var done = 0
+        for (blocks, inputs) in runs where blocks > 0 {
+            let pipeline = try krPipeline(m: m, n: n, rows: rowsPerSimd, inputs: inputs)
+            guard let encoder = commandBuffer.timedComputeEncoder() else {
+                throw MetalError.commandEncoderFailed
+            }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+            encoder.setBuffer(scales, offset: scalesOffset, index: 1)
+            encoder.setBuffer(biases, offset: biasesOffset, index: 2)
+            encoder.setBuffer(x, offset: rows.xOffset + done * rows.xRowStride, index: 3)
+            encoder.setBuffer(y, offset: rows.yOffset + done * rows.yRowStride, index: 4)
+            var params = (
+                m, n, UInt32(blocks * inputs), UInt32(rows.xRowStride / half),
+                UInt32(rows.yRowStride / half)
+            )
+            encoder.setBytes(&params.0, length: 4, index: 5)
+            encoder.setBytes(&params.1, length: 4, index: 6)
+            encoder.setBytes(&params.2, length: 4, index: 7)
+            encoder.setBytes(&params.3, length: 4, index: 8)
+            encoder.setBytes(&params.4, length: 4, index: 9)
+            let outputRows = Self.rowsPerThreadgroup * rowsPerSimd
+            encoder.dispatchThreadgroups(
+                MTLSize(
+                    width: (Int(m) + outputRows - 1) / outputRows,
+                    height: blocks, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+            encoder.releaseEncoder()
+            done += blocks * inputs
         }
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
-        encoder.setBuffer(scales, offset: scalesOffset, index: 1)
-        encoder.setBuffer(biases, offset: biasesOffset, index: 2)
-        encoder.setBuffer(x, offset: rows.xOffset, index: 3)
-        encoder.setBuffer(y, offset: rows.yOffset, index: 4)
-        var params = (
-            m, n, UInt32(rows.count), UInt32(rows.xRowStride / half),
-            UInt32(rows.yRowStride / half)
-        )
-        encoder.setBytes(&params.0, length: 4, index: 5)
-        encoder.setBytes(&params.1, length: 4, index: 6)
-        encoder.setBytes(&params.2, length: 4, index: 7)
-        encoder.setBytes(&params.3, length: 4, index: 8)
-        encoder.setBytes(&params.4, length: 4, index: 9)
-        let outputRows = Self.rowsPerThreadgroup * rowsPerSimd
-        encoder.dispatchThreadgroups(
-            MTLSize(
-                width: (Int(m) + outputRows - 1) / outputRows,
-                height: (rows.count + block - 1) / block, depth: 1),
-            threadsPerThreadgroup: MTLSize(
-                width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
-        encoder.releaseEncoder()
     }
 
     /// The `kr` pipeline for this shape (folded if it is one of the folded

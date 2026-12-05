@@ -8,7 +8,7 @@
 //  (one and four output rows per simdgroup, the `kr` kernel with K rows per
 //  simdgroup and all the inputs in one block, and `auto`, the runtime's
 //  default: `kr` with two rows per simdgroup from 2048 rows up, else one, in
-//  blocks of four inputs and a shorter last one, in one dispatch), all
+//  blocks of four inputs and a smaller remainder block), all
 //  constant-folded at the shape. Every output is compared bit for bit with
 //  the one-input GEMV, which is what decode runs. The GPU is kept busy for a
 //  moment before each shape so its clock has ramped, and each time is the
@@ -30,9 +30,9 @@ private struct GEMVRowsVariant {
         /// `dequant_int4_gemv_kr_simd` with this many rows per simdgroup,
         /// every input in one block.
         case kr(rowsPerSimd: Int)
-        /// The same in blocks of `block` inputs and a shorter last block, in
-        /// one dispatch (pipelines keyed by block size), as
-        /// `DequantInt4GEMV.encodeSharedRows` runs it.
+        /// The same in blocks of `block` inputs, then the remainder as one
+        /// smaller block in a second dispatch (pipelines keyed by block
+        /// size), as `DequantInt4GEMV.encodeSharedRows` runs it.
         case krBlocks(rowsPerSimd: Int, block: Int)
     }
     let name: String
@@ -126,23 +126,25 @@ private struct GEMVRowsData {
                 enc, variant.pipelines[inputs], outputRows: 8 * rowsPerSimd, blocks: 1,
                 inputs: inputs)
         case .krBlocks(let rowsPerSimd, let block):
-            let size = min(inputs, block)
+            let remainder = inputs % block
             encodeBlocks(
-                enc, variant.pipelines[size], outputRows: 8 * rowsPerSimd,
-                blocks: (inputs + size - 1) / size, inputs: inputs)
+                enc, variant.pipelines[block], outputRows: 8 * rowsPerSimd,
+                first: 0, blocks: inputs / block, inputs: inputs - remainder)
+            encodeBlocks(
+                enc, variant.pipelines[remainder], outputRows: 8 * rowsPerSimd,
+                first: inputs - remainder, blocks: remainder > 0 ? 1 : 0, inputs: remainder)
         }
     }
 
-    /// `inputs` inputs as `blocks` y-blocks (the last may be short), one
-    /// dispatch.
+    /// `inputs` inputs from input `first` as `blocks` y-blocks, one dispatch.
     private func encodeBlocks(
         _ enc: MTLComputeCommandEncoder, _ pipeline: PSO?, outputRows: Int,
-        blocks: Int, inputs: Int
+        first: Int = 0, blocks: Int, inputs: Int
     ) {
-        guard let pipeline else { return }
+        guard blocks > 0, let pipeline else { return }
         enc.setComputePipelineState(pipeline)
-        enc.setBuffer(x, offset: 0, index: 3)
-        enc.setBuffer(y, offset: 0, index: 4)
+        enc.setBuffer(x, offset: first * Int(n) * 2, index: 3)
+        enc.setBuffer(y, offset: first * Int(m) * 2, index: 4)
         var count = UInt32(inputs)
         var xStride = n
         var yStride = m
