@@ -23,12 +23,18 @@ public enum DFlashRunCommand {
         usage: EmoneCLI dflash-run --model <install> --drafter <dir> --prompts <file>
                  [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
                  [--policy evict|block:<k>] [--cost 1:17,2:25,4:36,8:61,16:109]
-                 [--decode-ms 17] [--max-rows 16]
+                 [--decode-ms 17|auto] [--online-cost] [--max-rows 16]
           --policy: evict (default) verifies the prefix with the most expected
           tokens per ms by the drafter's probabilities and --cost, one row being
           a plain decode step at --decode-ms; block:<k> always verifies k rows.
+          --decode-ms auto: each prompt's own plain decode ms per token.
+          --online-cost: evict learns its costs in the run: each pass is the
+          drafter's mean time plus the rows' measured verify and commit time
+          (one row: a decode step), with --cost and --decode-ms as the prior.
           --max-rows: the most rows a pass verifies (2 ... 16).
-          Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off.
+          Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
+          times the drafter phase by phase; EMONE_DFLASH_HEAD=rows|qmm|exact and
+          EMONE_DFLASH_SPLITK=0 pick its head and turn split-K off.
         """
 
     enum Policy: Equatable {
@@ -47,6 +53,9 @@ public enum DFlashRunCommand {
         var policy = Policy.evict
         var cost: VerifyCostTable?
         var decodeMs: Double?
+        /// Each prompt's plain decode ms per token as `decodeMs`.
+        var autoDecode = false
+        var onlineCost = false
         var maxRows = 16
     }
 
@@ -54,8 +63,8 @@ public enum DFlashRunCommand {
         var o = Options()
         var index = 0
         while index < argv.count {
-            if argv[index] == "--raw" {
-                o.raw = true
+            if argv[index] == "--raw" || argv[index] == "--online-cost" {
+                if argv[index] == "--raw" { o.raw = true } else { o.onlineCost = true }
                 index += 1
                 continue
             }
@@ -83,7 +92,11 @@ public enum DFlashRunCommand {
             case "--cost":
                 guard let table = VerifyCostTable(value) else { return nil }; o.cost = table
             case "--decode-ms":
-                guard let v = Double(value), v > 0 else { return nil }; o.decodeMs = v
+                if value == "auto" {
+                    o.autoDecode = true
+                } else {
+                    guard let v = Double(value), v > 0 else { return nil }; o.decodeMs = v
+                }
             case "--max-rows":
                 guard let v = Int(value), (2...16).contains(v) else { return nil }; o.maxRows = v
             default: return nil
@@ -91,7 +104,9 @@ public enum DFlashRunCommand {
             index += 2
         }
         guard !o.model.isEmpty, !o.drafter.isEmpty, !o.prompts.isEmpty else { return nil }
-        if o.policy == .evict, o.cost == nil || o.decodeMs == nil { return nil }
+        if o.policy == .evict, o.cost == nil || (o.decodeMs == nil && !o.autoDecode) {
+            return nil
+        }
         if case .block(let k) = o.policy, k > o.maxRows { o.maxRows = k }
         return o
     }
@@ -116,14 +131,85 @@ public enum DFlashRunCommand {
     static func ms(_ nanos: UInt64) -> Double { Double(nanos) / 1e6 }
     static func f2(_ value: Double) -> String { String(format: "%.2f", value) }
 
-    /// Rows to verify for a draft whose top picks have probabilities `probs`.
-    static func verifyRows(for probs: [Float], options o: Options) -> Int {
+    /// Rows to verify for a draft whose top picks have probabilities `probs`,
+    /// EVICT's costs being `online`'s when learning, else the table's with
+    /// one row at `decodeMs`.
+    static func verifyRows(
+        for probs: [Float], options o: Options, decodeMs: Double, online: OnlineCost?
+    ) -> Int {
         switch o.policy {
         case .block(let k): return k
         case .evict:
-            guard let cost = o.cost, let decodeMs = o.decodeMs else { return 1 }
+            if let online {
+                return DFlashPolicy.evictRows(probs: probs, maxRows: o.maxRows) {
+                    online.passMs(rows: $0)
+                }
+            }
+            guard let cost = o.cost else { return 1 }
             return DFlashPolicy.evictRows(
                 probs: probs, maxRows: o.maxRows, cost: cost, decodeMs: decodeMs)
+        }
+    }
+
+    /// EVICT's costs learnt in the run (`--online-cost`). A pass of R rows
+    /// costs the drafter's mean pass time plus R rows' verify and commit time;
+    /// a one-row pass, the drafter plus a decode step. Each R's time is its
+    /// measured mean shrunk toward the prior (the `--cost` table, scaled by
+    /// how all measured passes compare with it, so rows never tried move with
+    /// the rest; one row: `decodeMs`), the prior counting as `priorWeight`
+    /// passes. The drafter's time counts because every pass pays it: a pass
+    /// that keeps fewer tokens means more passes.
+    struct OnlineCost {
+        static let priorWeight = 4.0
+        let table: VerifyCostTable
+        var decodeMs: Double
+        private var sums: [Int: Double] = [:]
+        private var counts: [Int: Int] = [:]
+        private var measuredTotal = 0.0
+        private var priorTotal = 0.0
+        private var draftSum = 0.0
+        private var draftCount = 0
+
+        init(table: VerifyCostTable, decodeMs: Double) {
+            self.table = table
+            self.decodeMs = decodeMs
+        }
+
+        mutating func recordDraft(ms: Double) {
+            draftSum += ms
+            draftCount += 1
+        }
+
+        /// One pass of `rows` rows took `ms` after the draft (a decode step
+        /// for one row).
+        mutating func record(rows: Int, ms: Double) {
+            sums[rows, default: 0] += ms
+            counts[rows, default: 0] += 1
+            if rows > 1 {
+                measuredTotal += ms
+                priorTotal += table.ms(rows: rows)
+            }
+        }
+
+        var draftMs: Double { draftCount == 0 ? 0 : draftSum / Double(draftCount) }
+        /// Measured verify time over the table's, across every verify pass.
+        var scale: Double { priorTotal > 0 ? measuredTotal / priorTotal : 1 }
+
+        /// The time after the draft of a pass of `rows` rows.
+        func stepMs(rows: Int) -> Double {
+            let prior = rows == 1 ? decodeMs : table.ms(rows: rows) * scale
+            let n = Double(counts[rows] ?? 0)
+            return (prior * Self.priorWeight + (sums[rows] ?? 0)) / (Self.priorWeight + n)
+        }
+
+        func passMs(rows: Int) -> Double { draftMs + stepMs(rows: rows) }
+
+        /// `draft=… 1:… 2:… 4:… 8:… 16:…` for the log.
+        var summary: String {
+            let rows = [1, 2, 3, 4, 6, 8, 12, 16]
+            return "draft=\(DFlashRunCommand.f2(draftMs)) scale=\(DFlashRunCommand.f2(scale)) "
+                + rows.map { "\($0):\(DFlashRunCommand.f2(stepMs(rows: $0)))" }
+                .joined(separator: " ")
         }
     }
 
@@ -214,9 +300,13 @@ public enum DFlashRunCommand {
             directory: drafterURL, runner: loaded.runner, session: session,
             maxContext: maxContext, samplingVocab: loaded.samplingVocab)
         let c = drafter.config
-        say(
-            "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
-                + "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows)")
+        let decodeSetting = o.autoDecode ? "auto" : (o.decodeMs.map { f2($0) } ?? "-")
+        var header = "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
+        header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
+        header += "head \(session.draftHeadMode.rawValue), split-K \(drafter.splitK), "
+        header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
+        header += "decode-ms \(decodeSetting)"
+        say(header)
         // A verify block is decode's arithmetic only on the resident expert
         // path, so every routed expert is read in before anything is timed
         // (and plain decode then runs warm too).
@@ -233,6 +323,10 @@ public enum DFlashRunCommand {
         guard !prompts.isEmpty else { throw DFlashRunError.noPrompts }
         say("prompt\tP\tN\t" + "result")
         var total = Tally()
+        var online: OnlineCost?
+        if o.onlineCost, o.policy == .evict, let table = o.cost {
+            online = OnlineCost(table: table, decodeMs: o.decodeMs ?? 0)
+        }
         for (index, prompt) in prompts.enumerated() {
             let ids: [Int32]
             if o.raw {
@@ -248,12 +342,26 @@ public enum DFlashRunCommand {
                 continue
             }
             let (tally, firstMismatch, n) = try await runPrompt(
-                ids, options: o, loaded: loaded, drafter: drafter)
+                ids, options: o, loaded: loaded, drafter: drafter, online: &online)
             total.merge(tally)
             let match = firstMismatch.map { "differ_at=\($0)" } ?? "identical"
             say("\(index)\t\(ids.count)\t\(n)\t\(tally.line)\t\(match)")
         }
         say("SUMMARY\t" + total.line)
+        if let online { say("# online cost (ms after the draft by rows): \(online.summary)") }
+        let headPasses = session.verifyHeadPasses
+        let headMs = session.verifyHeadMillis / Double(max(1, headPasses))
+        say("# verify head + picks: \(f2(headMs)) GPU ms per pass over \(headPasses) passes")
+        if DFlashDrafter.splitTiming {
+            let passes = Double(max(1, drafter.timedPasses))
+            let parts = DFlashDrafter.phases.map { name in
+                "\(name)=\(f2((drafter.phaseMillis[name] ?? 0) / passes))"
+            }
+            let sum = drafter.phaseMillis.values.reduce(0, +) / passes
+            say(
+                "DRAFT_PHASES\tpasses=\(drafter.timedPasses)\tgpu_ms_per_pass=\(f2(sum))\t"
+                    + parts.joined(separator: "\t"))
+        }
         return total.mismatches == 0 ? 0 : 3
     }
 
@@ -275,7 +383,7 @@ public enum DFlashRunCommand {
     /// where (if anywhere) the speculative tokens first differ.
     static func runPrompt(
         _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded,
-        drafter: DFlashDrafter
+        drafter: DFlashDrafter, online: inout OnlineCost?
     ) async throws -> (Tally, Int?, Int) {
         let runner = loaded.runner
         var tally = Tally()
@@ -297,6 +405,11 @@ public enum DFlashRunCommand {
         }
         tally.plainTokens = plain.count
         tally.plainNanos = UInt64(plainResult.decodeSeconds * 1e9)
+        var decodeMs = o.decodeMs ?? 0
+        if o.autoDecode, !plain.isEmpty {
+            decodeMs = plainResult.decodeSeconds * 1000 / Double(plain.count)
+            online?.decodeMs = decodeMs
+        }
 
         // 2. Speculative.
         await runner.resetSequence(slot: 0)
@@ -331,9 +444,13 @@ public enum DFlashRunCommand {
             let t0 = now()
             let top = try drafter.appendAndDraft(
                 contextRows: pendingContext, lastToken: next, headRows: headRows)
-            tally.draftNanos += now() - t0
+            let draftNanos = now() - t0
+            tally.draftNanos += draftNanos
+            online?.recordDraft(ms: ms(draftNanos))
             // Never verify more rows than tokens still wanted.
-            let rows = min(verifyRows(for: top.map { $0.prob }, options: o), o.maxNew - out.count)
+            let chosen = verifyRows(
+                for: top.map { $0.prob }, options: o, decodeMs: decodeMs, online: online)
+            let rows = min(chosen, o.maxNew - out.count)
             tally.rows += rows
             let drafts = top.prefix(rows - 1).map { $0.id }
             let t1 = now()
@@ -348,7 +465,9 @@ public enum DFlashRunCommand {
                 // decode step, which is decode's by definition.
                 let stepStarted = now()
                 let pick = try await runner.decodeSpeculativeStep(token: next, position: position)
-                tally.decodeNanos += now() - stepStarted
+                let stepNanos = now() - stepStarted
+                tally.decodeNanos += stepNanos
+                online?.record(rows: 1, ms: ms(stepNanos))
                 position += 1
                 pendingContext = 1
                 next = pick
@@ -362,6 +481,7 @@ public enum DFlashRunCommand {
                 keepRows: accepted + 1, passRows: rows, startPosition: position)
             tally.verifyNanos += t2 - t1
             tally.commitNanos += now() - t2
+            online?.record(rows: rows, ms: ms(now() - t1))
             position += accepted + 1
             pendingContext = accepted + 1
             next = picks[accepted]

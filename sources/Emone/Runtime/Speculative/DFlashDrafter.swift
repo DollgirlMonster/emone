@@ -72,6 +72,32 @@ public final class DFlashDrafter {
     private let topIDs: MTLBuffer
     private let topProbs: MTLBuffer
     private let samplingVocab: Int
+    /// fp32 split-K partial tiles, `[splits, rows, N]` for the largest plan.
+    private let partials: MTLBuffer
+
+    /// Split-K for products of at most 16 rows (`EMONE_DFLASH_SPLITK=0`
+    /// turns it off): a block's projections cut K into ranges, one
+    /// threadgroup each, so the GPU has enough threadgroups to keep its loads
+    /// in flight. Moves rounding only (fp32 partials, summed in order).
+    public internal(set) var splitK =
+        ProcessInfo.processInfo.environment["EMONE_DFLASH_SPLITK"] != "0"
+    /// The fewest 32-wide K steps a split may take (tests lower it to reach
+    /// the split path on tiny widths; the partials are sized for 1).
+    var splitKMinSteps = 4
+
+    /// `EMONE_DFLASH_SPLIT=1`: each phase of a pass (context, embed,
+    /// attention projections, attention, output projection, MLP, head,
+    /// top-1) on its own command buffer, waited on, its GPU time added to
+    /// `phaseMillis`. For finding where a pass's time goes: the waits cost
+    /// time of their own, so a split pass is slower than a plain one.
+    public static let splitTiming = ProcessInfo.processInfo.environment["EMONE_DFLASH_SPLIT"] == "1"
+    /// GPU milliseconds per phase over `timedPasses` split passes.
+    public private(set) var phaseMillis: [String: Double] = [:]
+    public private(set) var timedPasses = 0
+    /// The phases in pass order, for reporting.
+    public static let phases = [
+        "context", "embed", "attn_proj", "attn", "o_proj", "mlp", "head", "top1",
+    ]
 
     public enum Failure: Error, CustomStringConvertible {
         case shape(String)
@@ -204,6 +230,13 @@ public final class DFlashDrafter {
             config.blockSize * runner.cfg.vocabSize * half, "blockLogits")
         topIDs = try scratch(config.blockSize * 4, "topIDs", shared: true)
         topProbs = try scratch(config.blockSize * 4, "topProbs", shared: true)
+        let shapes = [
+            (h, featureWidth), (qDim, h), (kvDim, h), (h, qDim), (f, h), (h, f),
+        ]
+        let partialFloats = shapes.map { n, k in
+            Self.splitKPlan(n: n, k: k, m: 16, minSteps: 1).splits * 16 * n
+        }.max() ?? 0
+        partials = try scratch(partialFloats * 4, "partials")
 
         // The mask row never changes: embed it once.
         let queue = runner.speculativeContext.queue
@@ -220,11 +253,34 @@ public final class DFlashDrafter {
 
     // MARK: - Encoders
 
+    /// Split-K plan for an `m`-row product: about 512 threadgroups, each at
+    /// least `minSteps` 32-wide steps of K, or one split (no partials) when
+    /// M is more than one 16-row tile or K is too short to cut.
+    static func splitKPlan(n: Int, k: Int, m: Int, minSteps: Int) -> (splits: Int, kPerSplit: Int) {
+        let steps = k / 32
+        let tiles = (n + 63) / 64
+        let wanted = min(steps / max(1, minSteps), (512 + tiles - 1) / tiles)
+        guard m <= 16, wanted > 1 else { return (1, k) }
+        let per = (steps + wanted - 1) / wanted
+        return ((steps + per - 1) / per, per * 32)
+    }
+
     private func encodeGEMM(
         _ cb: MTLCommandBuffer, weight: MTLBuffer, x: MTLBuffer, xOffset: Int = 0,
         xStride: Int, y: MTLBuffer, yOffset: Int = 0, yStride: Int,
         n: Int, k: Int, m: Int, addResidual: Bool = false
     ) throws {
+        let plan =
+            splitK
+            ? Self.splitKPlan(n: n, k: k, m: m, minSteps: splitKMinSteps)
+            : (splits: 1, kPerSplit: k)
+        if plan.splits > 1 {
+            try encodeSplitGEMM(
+                cb, weight: weight, x: x, xOffset: xOffset, xStride: xStride, y: y,
+                yOffset: yOffset, yStride: yStride, n: n, k: k, m: m,
+                addResidual: addResidual, splits: plan.splits, kPerSplit: plan.kPerSplit)
+            return
+        }
         guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
         encoder.setComputePipelineState(kernels.gemm)
         encoder.setBuffer(weight, offset: 0, index: 0)
@@ -246,6 +302,49 @@ public final class DFlashDrafter {
             MTLSize(width: (n + 63) / 64, height: (m + 15) / 16, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         encoder.releaseEncoder()
+    }
+
+    /// The split-K product: partial tiles per K range, then their in-order
+    /// sum (and the residual) into Y.
+    private func encodeSplitGEMM(
+        _ cb: MTLCommandBuffer, weight: MTLBuffer, x: MTLBuffer, xOffset: Int, xStride: Int,
+        y: MTLBuffer, yOffset: Int, yStride: Int, n: Int, k: Int, m: Int,
+        addResidual: Bool, splits: Int, kPerSplit: Int
+    ) throws {
+        guard splits * m * n * 4 <= partials.length else {
+            throw Failure.shape("split-K partials \(splits) x \(m) x \(n) exceed the scratch")
+        }
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.gemmSplitK)
+        encoder.setBuffer(weight, offset: 0, index: 0)
+        encoder.setBuffer(x, offset: xOffset, index: 1)
+        encoder.setBuffer(partials, offset: 0, index: 2)
+        var p = (UInt32(n), UInt32(k), UInt32(m), UInt32(xStride), UInt32(kPerSplit))
+        encoder.setBytes(&p.0, length: 4, index: 4)
+        encoder.setBytes(&p.1, length: 4, index: 5)
+        encoder.setBytes(&p.2, length: 4, index: 6)
+        encoder.setBytes(&p.3, length: 4, index: 7)
+        encoder.setBytes(&p.4, length: 4, index: 8)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (n + 63) / 64, height: (m + 15) / 16, depth: splits),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        encoder.releaseEncoder()
+
+        guard let reduce = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        reduce.setComputePipelineState(kernels.splitKReduce)
+        reduce.setBuffer(partials, offset: 0, index: 0)
+        reduce.setBuffer(y, offset: yOffset, index: 1)
+        reduce.setBuffer(y, offset: yOffset, index: 2)
+        var r = (UInt32(n), UInt32(m), UInt32(yStride), UInt32(splits), UInt32(addResidual ? 1 : 0))
+        reduce.setBytes(&r.0, length: 4, index: 3)
+        reduce.setBytes(&r.1, length: 4, index: 4)
+        reduce.setBytes(&r.2, length: 4, index: 5)
+        reduce.setBytes(&r.3, length: 4, index: 6)
+        reduce.setBytes(&r.4, length: 4, index: 7)
+        reduce.dispatchThreadgroups(
+            MTLSize(width: (n + 63) / 64, height: m, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        reduce.releaseEncoder()
     }
 
     private func encodeNorm(
@@ -295,9 +394,33 @@ public final class DFlashDrafter {
         for (i, value) in rows.enumerated() { out[i] = value }
     }
 
+    /// Runs `body` on `cb`; under split timing (`cb` nil) on a command buffer
+    /// of its own, waited on, with its GPU time added to phase `name`.
+    private func phase(
+        _ name: String, _ cb: MTLCommandBuffer?, _ body: (MTLCommandBuffer) throws -> Void
+    ) throws {
+        if let cb {
+            try body(cb)
+            return
+        }
+        guard let own = runner.speculativeContext.queue.makeCommandBuffer() else {
+            throw MetalError.commandEncoderFailed
+        }
+        own.label = "dflash.\(name)"
+        try body(own)
+        own.commitEncoded()
+        own.waitUntilCompleted()
+        if let error = own.error { throw ModelError.commandBufferFailed(detail: "\(error)") }
+        phaseMillis[name, default: 0] += max(0, own.gpuEndTime - own.gpuStartTime) * 1000
+    }
+
     /// Appends context for the next `rows` positions from the session's
     /// feature rows `0 ..< rows`, on `cb`.
     public func encodeAppendContext(_ cb: MTLCommandBuffer, rows: Int) throws {
+        try appendContext(cb, rows: rows)
+    }
+
+    private func appendContext(_ cb: MTLCommandBuffer?, rows: Int) throws {
         guard rows > 0 else { return }
         guard rows <= rowCapacity, rows <= session.featureRowCapacity else {
             throw Failure.shape("\(rows) context rows exceed \(rowCapacity)")
@@ -308,22 +431,24 @@ public final class DFlashDrafter {
         let h = config.hidden
         let kvDim = config.kvHeads * config.headDim
         let half = MemoryLayout<Float16>.stride
-        try encodeGEMM(
-            cb, weight: fc, x: session.features, xStride: session.featureWidth,
-            y: contextRows, yStride: h, n: h, k: session.featureWidth, m: rows)
-        try encodeNorm(cb, x: contextRows, weight: hiddenNorm, y: contextNormed, rows: rows)
         writeRope(contextRope, start: contextCount, count: rows)
         let at = contextCount * kvDim * half
-        for layer in layers {
+        try phase("context", cb) { cb in
             try encodeGEMM(
-                cb, weight: layer.k, x: contextNormed, xStride: h,
-                y: layer.keys, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: rows)
-            try encodeHeadNormRope(
-                cb, x: layer.keys, xOffset: at, rowStride: kvDim, heads: config.kvHeads,
-                weight: layer.kNorm, rope: contextRope, rows: rows)
-            try encodeGEMM(
-                cb, weight: layer.v, x: contextNormed, xStride: h,
-                y: layer.values, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: rows)
+                cb, weight: fc, x: session.features, xStride: session.featureWidth,
+                y: contextRows, yStride: h, n: h, k: session.featureWidth, m: rows)
+            try encodeNorm(cb, x: contextRows, weight: hiddenNorm, y: contextNormed, rows: rows)
+            for layer in layers {
+                try encodeGEMM(
+                    cb, weight: layer.k, x: contextNormed, xStride: h,
+                    y: layer.keys, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: rows)
+                try encodeHeadNormRope(
+                    cb, x: layer.keys, xOffset: at, rowStride: kvDim, heads: config.kvHeads,
+                    weight: layer.kNorm, rope: contextRope, rows: rows)
+                try encodeGEMM(
+                    cb, weight: layer.v, x: contextNormed, xStride: h,
+                    y: layer.values, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: rows)
+            }
         }
         contextCount += rows
     }
@@ -332,6 +457,10 @@ public final class DFlashDrafter {
     /// position `contextCount`), running the head on rows `1 ... headRows`.
     /// Read the picks with `readDraft(headRows:)` once `cb` has completed.
     public func encodeDraft(_ cb: MTLCommandBuffer, lastToken: Int32, headRows: Int) throws {
+        try draft(cb, lastToken: lastToken, headRows: headRows)
+    }
+
+    private func draft(_ cb: MTLCommandBuffer?, lastToken: Int32, headRows: Int) throws {
         let block = config.blockSize
         guard (1..<block).contains(headRows) else {
             throw Failure.shape("head rows \(headRows) outside 1 ..< \(block)")
@@ -346,68 +475,82 @@ public final class DFlashDrafter {
         let half = MemoryLayout<Float16>.stride
         let rowBytes = h * half
 
-        try runner.encodeRawTokenEmbedding(commandBuffer: cb, token: lastToken, out: tokenRow)
-        guard let blit = cb.blitEncoder() else { throw MetalError.commandEncoderFailed }
-        blit.copy(from: tokenRow, sourceOffset: 0, to: x, destinationOffset: 0, size: rowBytes)
-        for row in 1..<block {
-            blit.copy(
-                from: maskRow, sourceOffset: 0, to: x, destinationOffset: row * rowBytes,
-                size: rowBytes)
+        try phase("embed", cb) { cb in
+            try runner.encodeRawTokenEmbedding(commandBuffer: cb, token: lastToken, out: tokenRow)
+            guard let blit = cb.blitEncoder() else { throw MetalError.commandEncoderFailed }
+            blit.copy(from: tokenRow, sourceOffset: 0, to: x, destinationOffset: 0, size: rowBytes)
+            for row in 1..<block {
+                blit.copy(
+                    from: maskRow, sourceOffset: 0, to: x, destinationOffset: row * rowBytes,
+                    size: rowBytes)
+            }
+            blit.endEncoding()
         }
-        blit.endEncoding()
         writeRope(blockRope, start: contextCount, count: block)
         let at = contextCount * kvDim * half
         for (l, layer) in layers.enumerated() {
-            try encodeNorm(cb, x: x, weight: layer.inputNorm, y: normed, rows: block)
-            try encodeGEMM(
-                cb, weight: layer.q, x: normed, xStride: h, y: q, yStride: qDim,
-                n: qDim, k: h, m: block)
-            try encodeHeadNormRope(
-                cb, x: q, xOffset: 0, rowStride: qDim, heads: config.heads,
-                weight: layer.qNorm, rope: blockRope, rows: block)
-            try encodeGEMM(
-                cb, weight: layer.k, x: normed, xStride: h,
-                y: layer.keys, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: block)
-            try encodeHeadNormRope(
-                cb, x: layer.keys, xOffset: at, rowStride: kvDim, heads: config.kvHeads,
-                weight: layer.kNorm, rope: blockRope, rows: block)
-            try encodeGEMM(
-                cb, weight: layer.v, x: normed, xStride: h,
-                y: layer.values, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: block)
-            try encodeAttention(cb, layer: l, rows: block)
-            try encodeGEMM(
-                cb, weight: layer.o, x: attended, xStride: qDim, y: x, yStride: h,
-                n: h, k: qDim, m: block, addResidual: true)
-            try encodeNorm(cb, x: x, weight: layer.postNorm, y: normed, rows: block)
-            try encodeGEMM(
-                cb, weight: layer.gate, x: normed, xStride: h, y: gateRows, yStride: f,
-                n: f, k: h, m: block)
-            try encodeGEMM(
-                cb, weight: layer.up, x: normed, xStride: h, y: upRows, yStride: f,
-                n: f, k: h, m: block)
-            try encodeSwiGLU(cb, count: block * f)
-            try encodeGEMM(
-                cb, weight: layer.down, x: actRows, xStride: f, y: x, yStride: h,
-                n: h, k: f, m: block, addResidual: true)
+            try phase("attn_proj", cb) { cb in
+                try encodeNorm(cb, x: x, weight: layer.inputNorm, y: normed, rows: block)
+                try encodeGEMM(
+                    cb, weight: layer.q, x: normed, xStride: h, y: q, yStride: qDim,
+                    n: qDim, k: h, m: block)
+                try encodeHeadNormRope(
+                    cb, x: q, xOffset: 0, rowStride: qDim, heads: config.heads,
+                    weight: layer.qNorm, rope: blockRope, rows: block)
+                try encodeGEMM(
+                    cb, weight: layer.k, x: normed, xStride: h,
+                    y: layer.keys, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: block)
+                try encodeHeadNormRope(
+                    cb, x: layer.keys, xOffset: at, rowStride: kvDim, heads: config.kvHeads,
+                    weight: layer.kNorm, rope: blockRope, rows: block)
+                try encodeGEMM(
+                    cb, weight: layer.v, x: normed, xStride: h,
+                    y: layer.values, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: block)
+            }
+            try phase("attn", cb) { cb in try encodeAttention(cb, layer: l, rows: block) }
+            try phase("o_proj", cb) { cb in
+                try encodeGEMM(
+                    cb, weight: layer.o, x: attended, xStride: qDim, y: x, yStride: h,
+                    n: h, k: qDim, m: block, addResidual: true)
+            }
+            try phase("mlp", cb) { cb in
+                try encodeNorm(cb, x: x, weight: layer.postNorm, y: normed, rows: block)
+                try encodeGEMM(
+                    cb, weight: layer.gate, x: normed, xStride: h, y: gateRows, yStride: f,
+                    n: f, k: h, m: block)
+                try encodeGEMM(
+                    cb, weight: layer.up, x: normed, xStride: h, y: upRows, yStride: f,
+                    n: f, k: h, m: block)
+                try encodeSwiGLU(cb, count: block * f)
+                try encodeGEMM(
+                    cb, weight: layer.down, x: actRows, xStride: f, y: x, yStride: h,
+                    n: h, k: f, m: block, addResidual: true)
+            }
         }
         // Rows 1 ... headRows: final norm, the target's head, top token.
-        try encodeNorm(
-            cb, x: x, xOffset: rowBytes, weight: finalNorm, y: normed, rows: headRows)
-        try runner.encodeLMHeadRows(
-            commandBuffer: cb, x: normed, rows: headRows, logits: blockLogits)
-        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
-        encoder.setComputePipelineState(kernels.top1)
-        encoder.setBuffer(blockLogits, offset: 0, index: 0)
-        encoder.setBuffer(topIDs, offset: 0, index: 1)
-        encoder.setBuffer(topProbs, offset: 0, index: 2)
-        var p = (UInt32(samplingVocab), UInt32(runner.cfg.vocabSize))
-        encoder.setBytes(&p.0, length: 4, index: 3)
-        encoder.setBytes(&p.1, length: 4, index: 4)
-        let threads = min(1024, kernels.top1.maxTotalThreadsPerThreadgroup) / 32 * 32
-        encoder.dispatchThreadgroups(
-            MTLSize(width: headRows, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
-        encoder.releaseEncoder()
+        try phase("head", cb) { cb in
+            try encodeNorm(
+                cb, x: x, xOffset: rowBytes, weight: finalNorm, y: normed, rows: headRows)
+            try runner.encodeLMHeadRows(
+                commandBuffer: cb, x: normed, rows: headRows, logits: blockLogits)
+        }
+        try phase("top1", cb) { cb in
+            guard let encoder = cb.timedComputeEncoder() else {
+                throw MetalError.commandEncoderFailed
+            }
+            encoder.setComputePipelineState(kernels.top1)
+            encoder.setBuffer(blockLogits, offset: 0, index: 0)
+            encoder.setBuffer(topIDs, offset: 0, index: 1)
+            encoder.setBuffer(topProbs, offset: 0, index: 2)
+            var p = (UInt32(samplingVocab), UInt32(runner.cfg.vocabSize))
+            encoder.setBytes(&p.0, length: 4, index: 3)
+            encoder.setBytes(&p.1, length: 4, index: 4)
+            let threads = min(1024, kernels.top1.maxTotalThreadsPerThreadgroup) / 32 * 32
+            encoder.dispatchThreadgroups(
+                MTLSize(width: headRows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+            encoder.releaseEncoder()
+        }
     }
 
     /// The last draft's picks for rows `1 ... headRows`, after its command
@@ -473,15 +616,27 @@ public final class DFlashDrafter {
 
     /// One speculative pass's drafting: appends the `contextRows` feature rows
     /// the last pass kept, then drafts after `lastToken`, in one command
-    /// buffer, waiting once.
+    /// buffer, waiting once (or phase by phase under split timing).
     public func appendAndDraft(
         contextRows: Int, lastToken: Int32, headRows: Int
     ) throws -> [(id: Int32, prob: Float)] {
-        try run {
-            try encodeAppendContext($0, rows: contextRows)
-            try encodeDraft($0, lastToken: lastToken, headRows: headRows)
+        if Self.splitTiming {
+            try appendContext(nil, rows: contextRows)
+            try draft(nil, lastToken: lastToken, headRows: headRows)
+            timedPasses += 1
+        } else {
+            try run {
+                try appendContext($0, rows: contextRows)
+                try draft($0, lastToken: lastToken, headRows: headRows)
+            }
         }
         return readDraft(headRows: headRows)
+    }
+
+    /// Forgets the split timings.
+    public func resetPhaseTimes() {
+        phaseMillis = [:]
+        timedPasses = 0
     }
 
     /// The last draft's final-normed rows `1 ... rows` (what the head read),

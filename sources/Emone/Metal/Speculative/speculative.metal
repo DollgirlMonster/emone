@@ -40,6 +40,12 @@ kernel void spec_capture_rows(
 // (as float), and each simdgroup multiplies its 16 x 16 quarter from there, so
 // every weight is read from memory once per 16 rows of X. K must be a multiple
 // of 32 and each row stride of X a multiple of 4; M and N may be anything.
+//
+// A block has at most 16 rows, so a projection is only N / 64 threadgroups
+// (32 for a 2048-wide output), each walking all of K with two barriers a
+// step: too few to keep the GPU's loads in flight. Split-K cuts K into
+// `splits` ranges, one threadgroup each (grid z), writing fp32 partial tiles;
+// a second kernel sums them in split order, adds the residual and rounds once.
 // ----------------------------------------------------------------------------
 constant constexpr uint kGemmTileM = 16;
 constant constexpr uint kGemmTileN = 64;
@@ -55,26 +61,13 @@ static inline float4 dflash_bf16x4(device const ushort* p) {
         as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
 }
 
-kernel void dflash_gemm_bf16(
-    device const ushort* W       [[buffer(0)]],   // [N, K] bf16 bits
-    device const half*   X       [[buffer(1)]],   // [M, xStride]
-    device half*         Y       [[buffer(2)]],   // [M, yStride]
-    device const half*   R       [[buffer(3)]],   // residual, [M, yStride]
-    constant uint&       N       [[buffer(4)]],
-    constant uint&       K       [[buffer(5)]],
-    constant uint&       M       [[buffer(6)]],
-    constant uint&       xStride [[buffer(7)]],
-    constant uint&       yStride [[buffer(8)]],
-    constant uint&       addResidual [[buffer(9)]],
-    uint2 tg   [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]]
+/// One 16 x 64 tile of X[m0 ..][kBegin ..< kEnd] * W[n0 ..][kBegin ..< kEnd]^T,
+/// left in `ws` (row stride kGemmLdc) for the caller to write out.
+static inline void dflash_gemm_tile(
+    device const ushort* W, device const half* X, uint N, uint M, uint K, uint xStride,
+    uint n0, uint m0, uint kBegin, uint kEnd, uint tid, uint sg,
+    threadgroup float* xs, threadgroup float* ws
 ) {
-    threadgroup float xs[kGemmTileM * kGemmLdk];
-    threadgroup float ws[kGemmTileN * kGemmLdk];
-    const uint n0 = tg.x * kGemmTileN;
-    const uint m0 = tg.y * kGemmTileM;
-
     simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -91,7 +84,7 @@ kernel void dflash_gemm_bf16(
     device const half* xRow = X + (xLive ? (m0 + xr) * xStride : 0u);
     device const ushort* wRow = W + (wLive ? (n0 + wr) * K : 0u);
 
-    for (uint k0 = 0; k0 < K; k0 += kGemmTileK) {
+    for (uint k0 = kBegin; k0 < kEnd; k0 += kGemmTileK) {
         const float4 xv = xLive
             ? float4(*reinterpret_cast<device const half4*>(xRow + k0 + xc))
             : float4(0.0f);
@@ -123,23 +116,186 @@ kernel void dflash_gemm_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // The tile through threadgroup memory (the W staging is free now), then
-    // out with the residual, bounded by M and N.
-    threadgroup float* cs = ws;
-    simdgroup_store(c00, cs + sg * 16u, kGemmLdc);
-    simdgroup_store(c01, cs + sg * 16u + 8u, kGemmLdc);
-    simdgroup_store(c10, cs + 8u * kGemmLdc + sg * 16u, kGemmLdc);
-    simdgroup_store(c11, cs + 8u * kGemmLdc + sg * 16u + 8u, kGemmLdc);
+    // The tile through threadgroup memory (the W staging is free now).
+    simdgroup_store(c00, ws + sg * 16u, kGemmLdc);
+    simdgroup_store(c01, ws + sg * 16u + 8u, kGemmLdc);
+    simdgroup_store(c10, ws + 8u * kGemmLdc + sg * 16u, kGemmLdc);
+    simdgroup_store(c11, ws + 8u * kGemmLdc + sg * 16u + 8u, kGemmLdc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void dflash_gemm_bf16(
+    device const ushort* W       [[buffer(0)]],   // [N, K] bf16 bits
+    device const half*   X       [[buffer(1)]],   // [M, xStride]
+    device half*         Y       [[buffer(2)]],   // [M, yStride]
+    device const half*   R       [[buffer(3)]],   // residual, [M, yStride]
+    constant uint&       N       [[buffer(4)]],
+    constant uint&       K       [[buffer(5)]],
+    constant uint&       M       [[buffer(6)]],
+    constant uint&       xStride [[buffer(7)]],
+    constant uint&       yStride [[buffer(8)]],
+    constant uint&       addResidual [[buffer(9)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float xs[kGemmTileM * kGemmLdk];
+    threadgroup float ws[kGemmTileN * kGemmLdk];
+    const uint n0 = tg.x * kGemmTileN;
+    const uint m0 = tg.y * kGemmTileM;
+    dflash_gemm_tile(W, X, N, M, K, xStride, n0, m0, 0u, K, tid, sg, xs, ws);
+    // Out with the residual, bounded by M and N.
     for (uint i = tid; i < kGemmTileM * kGemmTileN; i += kGemmThreads) {
         const uint r = i / kGemmTileN;
         const uint c = i % kGemmTileN;
         const uint row = m0 + r;
         const uint col = n0 + c;
         if (row < M && col < N) {
-            float y = cs[r * kGemmLdc + c];
+            float y = ws[r * kGemmLdc + c];
             if (addResidual != 0u) y += float(R[row * yStride + col]);
             Y[row * yStride + col] = half(y);
+        }
+    }
+}
+
+/// Split `tg.z` of a split-K product: K range [z * kPerSplit, + kPerSplit),
+/// its fp32 partial tile into P[z][M][N].
+kernel void dflash_gemm_bf16_splitk(
+    device const ushort* W         [[buffer(0)]],   // [N, K] bf16 bits
+    device const half*   X         [[buffer(1)]],   // [M, xStride]
+    device float*        P         [[buffer(2)]],   // [splits, M, N]
+    constant uint&       N         [[buffer(4)]],
+    constant uint&       K         [[buffer(5)]],
+    constant uint&       M         [[buffer(6)]],
+    constant uint&       xStride   [[buffer(7)]],
+    constant uint&       kPerSplit [[buffer(8)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float xs[kGemmTileM * kGemmLdk];
+    threadgroup float ws[kGemmTileN * kGemmLdk];
+    const uint n0 = tg.x * kGemmTileN;
+    const uint m0 = tg.y * kGemmTileM;
+    const uint kBegin = tg.z * kPerSplit;
+    const uint kEnd = min(K, kBegin + kPerSplit);
+    dflash_gemm_tile(W, X, N, M, K, xStride, n0, m0, kBegin, kEnd, tid, sg, xs, ws);
+    device float* part = P + tg.z * M * N;
+    for (uint i = tid; i < kGemmTileM * kGemmTileN; i += kGemmThreads) {
+        const uint r = i / kGemmTileN;
+        const uint c = i % kGemmTileN;
+        const uint row = m0 + r;
+        const uint col = n0 + c;
+        if (row < M && col < N) part[row * N + col] = ws[r * kGemmLdc + c];
+    }
+}
+
+/// Y[m, n] = sum over splits of P[s][m][n] (in split order) (+ R), one
+/// thread per output.
+kernel void dflash_splitk_reduce(
+    device const float* P           [[buffer(0)]],   // [splits, M, N]
+    device half*        Y           [[buffer(1)]],   // [M, yStride]
+    device const half*  R           [[buffer(2)]],   // residual, [M, yStride]
+    constant uint&      N           [[buffer(3)]],
+    constant uint&      M           [[buffer(4)]],
+    constant uint&      yStride     [[buffer(5)]],
+    constant uint&      splits      [[buffer(6)]],
+    constant uint&      addResidual [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (col >= N || row >= M) return;
+    float y = 0.0f;
+    for (uint s = 0; s < splits; ++s) y += P[(s * M + row) * N + col];
+    if (addResidual != 0u) y += float(R[row * yStride + col]);
+    Y[row * yStride + col] = half(y);
+}
+
+// ----------------------------------------------------------------------------
+// The drafter's head on several rows at once: Y[r, n] = X[r] . W[n] for the
+// target's 4-bit affine head (eight values a word, low nibble first; a bf16
+// scale and bias per `groupSize` values along K, per output row). Every weight
+// word is read once for all `kHeadRows` rows (a function constant, 1 ... 8),
+// unlike the decode GEMV (once per row) and with none of a 32-row QMM tile's
+// padding. A draft need not be exact, so the sum is regrouped as
+// scale * (q . x) + bias * sum(x) per group, in fp32.
+//
+// A simdgroup owns kHeadCols output columns; lane l takes K values
+// 8 l ... 8 l + 7 of each 256-wide step, holding the rows' inputs there in
+// registers for all its columns. K must be a multiple of 8 and of nothing
+// else (lanes past K sit out), and groupSize a multiple of 8.
+// ----------------------------------------------------------------------------
+constant uint kHeadRows [[function_constant(0)]];
+constant constexpr uint kHeadRowsMax = 8;
+constant constexpr uint kHeadCols = 4;
+constant constexpr uint kHeadSimdgroups = 2;
+
+kernel void dflash_head_q4_rows(
+    device const uint*   W         [[buffer(0)]],   // [N, K / 8] packed
+    device const ushort* S         [[buffer(1)]],   // [N, K / groupSize] bf16
+    device const ushort* B         [[buffer(2)]],
+    device const half*   X         [[buffer(3)]],   // [kHeadRows, K]
+    device half*         Y         [[buffer(4)]],   // [kHeadRows, N]
+    constant uint&       N         [[buffer(5)]],
+    constant uint&       K         [[buffer(6)]],
+    constant uint&       groupSize [[buffer(7)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint n0 = (tg * kHeadSimdgroups + sg) * kHeadCols;
+    if (n0 >= N) return;
+    const uint words = K / 8u;
+    const uint groups = K / groupSize;
+    float acc[kHeadCols][kHeadRowsMax];
+    for (uint c = 0; c < kHeadCols; ++c) {
+        for (uint r = 0; r < kHeadRowsMax; ++r) acc[c][r] = 0.0f;
+    }
+    for (uint k = lane * 8u; k < K; k += 256u) {
+        float4 xa[kHeadRowsMax];
+        float4 xb[kHeadRowsMax];
+        float xsum[kHeadRowsMax];
+        for (uint r = 0; r < kHeadRowsMax; ++r) {
+            if (r < kHeadRows) {
+                device const half* xr = X + r * K + k;
+                xa[r] = float4(*reinterpret_cast<device const half4*>(xr));
+                xb[r] = float4(*reinterpret_cast<device const half4*>(xr + 4));
+                xsum[r] = dot(xa[r] + xb[r], float4(1.0f));
+            } else {
+                xa[r] = float4(0.0f);
+                xb[r] = float4(0.0f);
+                xsum[r] = 0.0f;
+            }
+        }
+        const uint g = k / groupSize;
+        for (uint c = 0; c < kHeadCols; ++c) {
+            const uint n = n0 + c;
+            if (n >= N) break;
+            const uint packed = W[n * words + k / 8u];
+            const float s = as_type<float>(uint(S[n * groups + g]) << 16);
+            const float b = as_type<float>(uint(B[n * groups + g]) << 16);
+            const float4 qa = float4(
+                float(packed & 0xFu), float((packed >> 4) & 0xFu),
+                float((packed >> 8) & 0xFu), float((packed >> 12) & 0xFu));
+            const float4 qb = float4(
+                float((packed >> 16) & 0xFu), float((packed >> 20) & 0xFu),
+                float((packed >> 24) & 0xFu), float(packed >> 28));
+            for (uint r = 0; r < kHeadRowsMax; ++r) {
+                if (r < kHeadRows) {
+                    acc[c][r] += s * (dot(qa, xa[r]) + dot(qb, xb[r])) + b * xsum[r];
+                }
+            }
+        }
+    }
+    for (uint c = 0; c < kHeadCols; ++c) {
+        const uint n = n0 + c;
+        if (n >= N) break;
+        for (uint r = 0; r < kHeadRowsMax; ++r) {
+            if (r < kHeadRows) {
+                const float v = simd_sum(acc[c][r]);
+                if (lane == 0u) Y[r * N + n] = half(v);
+            }
         }
     }
 }

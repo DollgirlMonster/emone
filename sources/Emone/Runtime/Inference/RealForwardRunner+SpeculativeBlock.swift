@@ -30,6 +30,12 @@ final class SpeculativeKernels {
     let attention: MTLComputePipelineState
     let swiglu: MTLComputePipelineState
     let top1: MTLComputePipelineState
+    let gemmSplitK: MTLComputePipelineState
+    let splitKReduce: MTLComputePipelineState
+    /// `dflash_head_q4_rows` for 1 ... `headRowsPerPass` rows (index rows - 1).
+    let headRows: [MTLComputePipelineState]
+    /// Rows one `dflash_head_q4_rows` dispatch takes (its register budget).
+    static let headRowsPerPass = 8
 
     init(device: MTLDevice) throws {
         let library = try MetalContext.moduleLibrary(device: device, module: "speculative")
@@ -46,6 +52,56 @@ final class SpeculativeKernels {
         attention = try make("dflash_block_attention")
         swiglu = try make("dflash_swiglu")
         top1 = try make("dflash_top1")
+        gemmSplitK = try make("dflash_gemm_bf16_splitk")
+        splitKReduce = try make("dflash_splitk_reduce")
+        headRows = try (1...Self.headRowsPerPass).map { rows in
+            let values = MTLFunctionConstantValues()
+            var count = UInt32(rows)
+            values.setConstantValue(&count, type: .uint, index: 0)
+            let function = try library.makeFunction(
+                name: "dflash_head_q4_rows", constantValues: values)
+            return try device.makeComputePipelineState(function: function)
+        }
+    }
+
+    /// Whether the multi-row head takes a 4-bit head of width `k`.
+    static func headRowsAccept(bits: Int, k: Int) -> Bool {
+        bits == 4 && k > 0 && k % 8 == 0 && k % Quantization.groupSize == 0
+            && Quantization.groupSize % 8 == 0
+    }
+
+    /// `[rows, n]` fp16 logits of `x` (`[rows, k]` fp16) against a 4-bit
+    /// affine head, `headRowsPerPass` rows a dispatch, each dispatch reading
+    /// the head once.
+    func encodeHeadRows(
+        _ cb: MTLCommandBuffer, weights: MTLBuffer, weightsOffset: Int, scales: MTLBuffer,
+        scalesOffset: Int, biases: MTLBuffer, biasesOffset: Int, x: MTLBuffer, xOffset: Int,
+        rows: Int, logits: MTLBuffer, n: Int, k: Int
+    ) throws {
+        let half = MemoryLayout<Float16>.stride
+        var done = 0
+        while done < rows {
+            let chunk = min(Self.headRowsPerPass, rows - done)
+            guard let encoder = cb.timedComputeEncoder() else {
+                throw MetalError.commandEncoderFailed
+            }
+            encoder.setComputePipelineState(headRows[chunk - 1])
+            encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+            encoder.setBuffer(scales, offset: scalesOffset, index: 1)
+            encoder.setBuffer(biases, offset: biasesOffset, index: 2)
+            encoder.setBuffer(x, offset: xOffset + done * k * half, index: 3)
+            encoder.setBuffer(logits, offset: done * n * half, index: 4)
+            var p = (UInt32(n), UInt32(k), UInt32(Quantization.groupSize))
+            encoder.setBytes(&p.0, length: 4, index: 5)
+            encoder.setBytes(&p.1, length: 4, index: 6)
+            encoder.setBytes(&p.2, length: 4, index: 7)
+            // Two simdgroups of four output columns each per threadgroup.
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (n + 7) / 8, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            encoder.releaseEncoder()
+            done += chunk
+        }
     }
 
     func encodeCapture(
@@ -101,6 +157,23 @@ public final class SpeculativeBlockSession: @unchecked Sendable {
     /// The drafter's head: the prefill's tiled QMM over the target's head,
     /// reading it once for all of a block's rows (a draft need not be exact).
     let draftHead: PrefillAffineSimdgroupQMM
+
+    /// How the drafter's head runs (`EMONE_DFLASH_HEAD`): `rows` (default)
+    /// reads the target's head once per eight rows on `dflash_head_q4_rows`;
+    /// `qmm` the prefill's tiled QMM (32-row tiles, padded); `exact` the
+    /// decode GEMV, once per row. A draft need not be exact, so this moves
+    /// time and near-tie picks only; the verify head is always exact.
+    public enum DraftHeadMode: String, Sendable {
+        case rows, qmm, exact
+    }
+    public internal(set) var draftHeadMode: DraftHeadMode =
+        DraftHeadMode(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_HEAD"] ?? "")
+        ?? .rows
+
+    /// GPU milliseconds of the verify passes' exact heads and picks (one
+    /// command buffer a pass), and how many passes.
+    public internal(set) var verifyHeadMillis = 0.0
+    public internal(set) var verifyHeadPasses = 0
 
     /// Rows of the verify chunk in flight (0 outside one): the GDN layers
     /// checkpoint every row of a chunk this wide.
@@ -408,6 +481,10 @@ extension RealForwardRunner {
             cb.commitEncoded()
             try waitForCompletion(cb)
             recordKernelGPU(role: "speculative_head", cb)
+            if cb.gpuEndTime > cb.gpuStartTime {
+                session.verifyHeadMillis += (cb.gpuEndTime - cb.gpuStartTime) * 1000
+                session.verifyHeadPasses += 1
+            }
             let picks = readSpeculativePicks(session, rows: rows)
             await forwardStepGate.release()
             return picks
@@ -521,15 +598,28 @@ extension RealForwardRunner {
 
     /// The target's LM head over `rows` rows the drafter has already normed,
     /// into `[rows, vocabSize]` FP16 logits. A draft needs no decode-exact
-    /// head, so this takes the prefill's tiled QMM, which reads the head once
-    /// for all the rows, where it serves; the exact rows GEMV otherwise.
+    /// head, so by the session's `draftHeadMode` this reads the head once per
+    /// eight rows (`rows`) or once on the prefill's tiled QMM (`qmm`) where
+    /// either serves; the exact rows GEMV otherwise.
     func encodeLMHeadRows(
         commandBuffer: MTLCommandBuffer, x: MTLBuffer, xOffset: Int = 0, rows: Int,
         logits: MTLBuffer
     ) throws {
         let lm = try model.lmHead()
         let bits = model.lmHeadWeightBits
-        if rows >= 2, let qmm = speculativeBlock?.draftHead,
+        let mode = speculativeBlock?.draftHeadMode ?? .exact
+        if mode == .rows, let kernels = speculativeBlock?.kernels,
+            SpeculativeKernels.headRowsAccept(bits: bits, k: cfg.hiddenSize)
+        {
+            try kernels.encodeHeadRows(
+                commandBuffer, weights: lm.buffer, weightsOffset: Int(lm.offset),
+                scales: lm.buffer, scalesOffset: Int(lm.scaleOffset),
+                biases: lm.buffer, biasesOffset: Int(lm.biasOffset),
+                x: x, xOffset: xOffset, rows: rows, logits: logits,
+                n: cfg.vocabSize, k: cfg.hiddenSize)
+            return
+        }
+        if mode == .qmm, rows >= 2, let qmm = speculativeBlock?.draftHead,
             qmm.accepts(bits: bits, n: cfg.vocabSize, k: cfg.hiddenSize)
         {
             try qmm.encode(

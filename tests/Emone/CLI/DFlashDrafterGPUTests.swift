@@ -9,8 +9,24 @@ import Testing
 /// drafter over the synthetic qwen toy target (64 wide, 1024 tokens, 4-bit
 /// head): the same context and block give final-normed rows that agree to
 /// fp16 rounding, the GPU's picks are the target head's argmax of its own
-/// rows, and a second pass after more context still agrees. Loads no model.
+/// rows, and a second pass after more context still agrees; for each draft
+/// head and with split-K on and off. Loads no model.
 @Suite struct DFlashDrafterGPUTests {
+    /// A draft head and whether the drafter's products split K.
+    enum Variant: String, CaseIterable, Sendable {
+        case rowsSplit, qmmWhole, exactSplit
+
+        var head: SpeculativeBlockSession.DraftHeadMode {
+            switch self {
+            case .rowsSplit: .rows
+            case .qmmWhole: .qmm
+            case .exactSplit: .exact
+            }
+        }
+
+        var splitK: Bool { self != .qmmWhole }
+    }
+
     private static let hidden = 64
     private static let featureLayers = [0, 2]
     private static let maskToken: Int32 = 7
@@ -130,10 +146,58 @@ import Testing
         return worst
     }
 
-    @Test(arguments: [
-        ["sliding_attention", "full_attention"], ["full_attention", "sliding_attention"],
-    ])
-    func gpuDrafterMatchesTheCPUReference(layerTypes: [String]) throws {
+    /// The multi-row draft head against the decode GEMV on eleven rows (two
+    /// dispatches, eight rows and three): the same logits to fp16 rounding.
+    @Test func rowsHeadMatchesTheExactHead() throws {
+        let toy = try QwenToySynthetic.write(weightBits: 4)
+        defer { try? FileManager.default.removeItem(at: toy) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy, device: ctx.device, expecting: .qwenToy())
+        let runner = try RealForwardRunner(
+            model: model, context: ctx, maxContext: 128,
+            runtimeConfiguration: try RuntimeConfiguration(forceLogitsHead: true))
+        let vocab = runner.cfg.vocabSize
+        let h = runner.cfg.hiddenSize
+        let session = try SpeculativeBlockSession(
+            runner: runner, maxRows: 4, featureLayers: Self.featureLayers,
+            featureRowCapacity: 16, samplingVocab: vocab, logitSoftcap: 0)
+        runner.speculativeBlock = session
+        let rows = 11
+        let values = (0..<(rows * h)).map { Float16(sin(Float($0) * 0.61) * 1.5) }
+        let x = try #require(
+            values.withUnsafeBytes { raw in
+                raw.baseAddress.flatMap {
+                    ctx.device.makeBuffer(
+                        bytes: $0, length: raw.count, options: .storageModeShared)
+                }
+            })
+        func logits(_ mode: SpeculativeBlockSession.DraftHeadMode) throws -> [Float] {
+            session.draftHeadMode = mode
+            let out = try #require(
+                ctx.device.makeBuffer(
+                    length: rows * vocab * MemoryLayout<Float16>.stride,
+                    options: .storageModeShared))
+            let cb = try #require(ctx.queue.makeCommandBuffer())
+            try runner.encodeLMHeadRows(commandBuffer: cb, x: x, rows: rows, logits: out)
+            cb.commitEncoded()
+            cb.waitUntilCompleted()
+            #expect(cb.error == nil)
+            let base = out.contents().bindMemory(to: Float16.self, capacity: rows * vocab)
+            return (0..<(rows * vocab)).map { Float(base[$0]) }
+        }
+        let fast = try logits(.rows)
+        let exact = try logits(.exact)
+        #expect(exact.contains { $0 != 0 })
+        var worst: Float = 0
+        for (a, b) in zip(fast, exact) { worst = max(worst, abs(a - b) / (0.05 + abs(b))) }
+        #expect(worst < 0.01, "worst relative difference \(worst)")
+    }
+
+    @Test(
+        arguments: [
+            ["sliding_attention", "full_attention"], ["full_attention", "sliding_attention"],
+        ], Variant.allCases)
+    func gpuDrafterMatchesTheCPUReference(layerTypes: [String], variant: Variant) throws {
         let toy = try QwenToySynthetic.write(weightBits: 4)
         let drafterDir = try Self.drafterDirectory(layerTypes: layerTypes)
         defer {
@@ -150,11 +214,15 @@ import Testing
             runner: runner, maxRows: 4, featureLayers: Self.featureLayers,
             featureRowCapacity: 8, samplingVocab: vocab, logitSoftcap: 0)
         // Armed as `makeSpeculativeBlockSession` arms it (which also needs
-        // EMONE_VERIFY_ROWS), so the draft head takes the tiled QMM.
+        // EMONE_VERIFY_ROWS), so the draft head takes the variant's head.
         runner.speculativeBlock = session
+        session.draftHeadMode = variant.head
         let gpu = try DFlashDrafter(
             directory: drafterDir, runner: runner, session: session, maxContext: 64,
             samplingVocab: vocab)
+        // The toy's widths are a few K steps: let every product split.
+        gpu.splitK = variant.splitK
+        gpu.splitKMinSteps = 1
         let cpu = try DFlashDrafterCPU(directory: drafterDir)
 
         // Pass 1: five context positions (more than the window), then a block.
@@ -169,9 +237,9 @@ import Testing
         #expect(cpuRows.count == 3)
         #expect(gpuRows.allSatisfy { row in row.contains { $0 != 0 } })
         #expect(Self.maxDifference(gpuRows, cpuRows) < 0.03, "final rows, pass 1")
-        // The picks are the target head's argmax of the GPU's rows. The draft
-        // head is the tiled QMM, which rounds differently from the probe's
-        // GEMV, so a pick may differ only on a near-tie.
+        // The picks are the target head's argmax of the GPU's rows. A draft
+        // head other than the exact GEMV rounds differently from the probe,
+        // so a pick may differ only on a near-tie.
         let head = try runner.probeHeadTop(gpuRows)
         Self.expectSamePicks(picks, head)
 
@@ -204,8 +272,20 @@ import Testing
         ])
         #expect(evict?.policy == .evict)
         #expect(evict?.maxRows == 16)
-        // EVICT needs the cost table and the decode time.
+        // EVICT needs the cost table and the decode time, which may be each
+        // prompt's own.
         #expect(DFlashRunCommand.parse(["--model", "m", "--drafter", "d", "--prompts", "p"]) == nil)
+        let auto = DFlashRunCommand.parse([
+            "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+            "--decode-ms", "auto", "--online-cost",
+        ])
+        #expect(auto?.autoDecode == true)
+        #expect(auto?.decodeMs == nil)
+        #expect(auto?.onlineCost == true)
+        #expect(
+            DFlashRunCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+            ]) == nil)
         #expect(
             DFlashRunCommand.parse([
                 "--model", "m", "--drafter", "d", "--prompts", "p", "--policy", "block:17",
@@ -217,6 +297,30 @@ import Testing
         #expect(DFlashRunCommand.acceptedDrafts(drafts: [1, 2, 3], picks: [1, 9, 3, 4]) == 1)
         #expect(DFlashRunCommand.acceptedDrafts(drafts: [5], picks: [1, 2]) == 0)
         #expect(DFlashRunCommand.acceptedDrafts(drafts: [], picks: [1]) == 0)
+    }
+
+    @Test func learnsCostsFromThePrior() throws {
+        let table = try #require(VerifyCostTable("2:20,4:30"))
+        var online = DFlashRunCommand.OnlineCost(table: table, decodeMs: 14)
+        // Nothing measured: the table, and no drafter time yet.
+        #expect(online.passMs(rows: 1) == 14)
+        #expect(online.passMs(rows: 4) == 30)
+        // Four-row passes at 40 ms: 4 rows moves toward 40, and 2 rows (never
+        // tried) by the same 4/3 the table was off.
+        online.record(rows: 4, ms: 40)
+        online.record(rows: 4, ms: 40)
+        online.record(rows: 4, ms: 40)
+        online.record(rows: 4, ms: 40)
+        #expect(abs(online.scale - 40.0 / 30) < 1e-9)
+        #expect(abs(online.stepMs(rows: 4) - 40) < 1e-9)
+        #expect(abs(online.stepMs(rows: 2) - 20 * 40.0 / 30) < 1e-9)
+        // Decode steps shrink toward --decode-ms; the drafter adds to every pass.
+        online.record(rows: 1, ms: 18)
+        #expect(abs(online.stepMs(rows: 1) - (14 * 4 + 18) / 5) < 1e-9)
+        online.recordDraft(ms: 3)
+        online.recordDraft(ms: 5)
+        #expect(abs(online.passMs(rows: 4) - 44) < 1e-9)
+        #expect(abs(online.passMs(rows: 1) - (4 + (14 * 4 + 18) / 5)) < 1e-9)
     }
 
     @Test func findsTheFirstDifference() {

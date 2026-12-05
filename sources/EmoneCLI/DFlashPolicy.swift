@@ -107,10 +107,19 @@ extension DFlashPolicy {
     static func evictRows(
         probs: [Float], maxRows: Int, cost: VerifyCostTable, decodeMs: Double
     ) -> Int {
+        evictRows(probs: probs, maxRows: maxRows) { $0 == 1 ? decodeMs : cost.ms(rows: $0) }
+    }
+
+    /// The row count in `1...maxRows` with the most expected tokens per
+    /// millisecond, a pass of `rows` rows costing `passMs(rows)` (one row
+    /// being a plain decode step).
+    static func evictRows(
+        probs: [Float], maxRows: Int, passMs: (Int) -> Double
+    ) -> Int {
         var best = 1
-        var bestRate = 1.0 / decodeMs
+        var bestRate = 1.0 / passMs(1)
         for rows in 2...max(2, maxRows) {
-            let rate = expectedProduced(probs: probs, rows: rows) / cost.ms(rows: rows)
+            let rate = expectedProduced(probs: probs, rows: rows) / passMs(rows)
             if rate > bestRate {
                 bestRate = rate
                 best = rows
