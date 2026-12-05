@@ -42,6 +42,18 @@ if rawArgv.first == "fastpath" {
     sem.wait()
     exit(box.code)
 }
+// `dflash-accept` measures a DFlash drafter's acceptance offline.
+if rawArgv.first == "dflash-accept" {
+    let argv = Array(rawArgv.dropFirst())
+    let box = RunBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        box.code = await DFlashAcceptCommand.run(argv)
+        sem.signal()
+    }
+    sem.wait()
+    exit(box.code)
+}
 let parsedArgs: Args
 do {
     parsedArgs = try Args.parse(rawArgv)
