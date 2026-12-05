@@ -603,10 +603,14 @@ void attention_decode_combine_rows(
     constant     uint&  num_q_heads    [[buffer(7)]],
     constant     uint&  out_row_stride [[buffer(8)]],   // out elements between rows
     constant     uint&  first_row      [[buffer(9)]],
+    // Position attributes in one kernel must share a width, hence uint2
+    // throughout; the threadgroup is one-dimensional (.x).
     uint2 tg_id          [[threadgroup_position_in_grid]],
-    uint lid             [[thread_position_in_threadgroup]],
-    uint lsize           [[threads_per_threadgroup]]
+    uint2 lid2           [[thread_position_in_threadgroup]],
+    uint2 lsize2         [[threads_per_threadgroup]]
 ) {
+    const uint lid = lid2.x;
+    const uint lsize = lsize2.x;
     const uint HD = attn_fc_head_dim(head_dim);
     const uint q_head = tg_id.x;
     const uint row = first_row + tg_id.y;
