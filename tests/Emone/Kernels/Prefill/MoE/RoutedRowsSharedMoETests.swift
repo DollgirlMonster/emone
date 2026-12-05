@@ -142,7 +142,7 @@ import Testing
         let first = try #require(context.queue.makeCommandBuffer())
         try moe.encodeResolveResidentExperts(
             commandBuffer: first, topKIndices: pickBuffer, expertAddresses: addressBuffer,
-            routedArgBuffer: args, routeLog: log,
+            routedArgBuffer: args, routeLog: log, routeLogOffset: 0,
             topK: UInt32(rows * Self.topK), numExperts: UInt32(experts))
         try moe.encodeRoutedRows(
             commandBuffer: first, routedArgBuffer: args, routedOffsets: offsets,
