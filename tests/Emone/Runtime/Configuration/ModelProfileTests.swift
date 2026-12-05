@@ -62,6 +62,21 @@ import Testing
             ).prefillFlashKeySplit)
     }
 
+    /// Decode attention on the simdgroup pass 1 ships on Qwen 3.6 4-bit only
+    /// (the measured row); either environment value overrides it.
+    @Test func onlyTheQwen36FourBitRowDecodesOnTheSimdPass() {
+        func simd(_ id: String, _ bits: Int, _ env: [String: String] = [:]) -> Bool {
+            ModelProfile.resolve(
+                modelID: id, family: .qwen36, weightBits: bits, environment: env
+            ).decodeSimd
+        }
+        #expect(simd("qwen3.6-35b-a3b", 4))
+        #expect(!simd("qwen3.6-35b-a3b", 8))
+        #expect(!simd("ornith-1.5-35b-a3b", 4))
+        #expect(!simd("qwen3.6-35b-a3b", 4, ["EMONE_ATTN_DECODE_SIMD": "0"]))
+        #expect(simd("qwen3.6-35b-a3b", 8, ["EMONE_ATTN_DECODE_SIMD": "1"]))
+    }
+
     /// Small-chunk QMM ships on the same two rows, on the same evidence.
     @Test(arguments: [("qwen3.6-35b-a3b", ModelFamily.qwen36), ("ornith-1.5-35b-a3b", .qwen36)])
     func theMeasured35BRowsTakeSmallChunkQMM(id: String, family: ModelFamily) {
