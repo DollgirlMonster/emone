@@ -173,22 +173,18 @@ final class DFlashDrafterCPU {
 
     // MARK: - Math
 
-    /// `y[rows, out] = x[rows, in] * w[out, in]^T`.
+    /// `y[rows, out] = x[rows, in] * w[out, in]^T`, as `(w * x^T)^T` so
+    /// `vDSP_mmul` reads both operands row-major.
     static func linear(
         _ x: [Float], rows: Int, _ w: [Float], out: Int, in inner: Int
     ) -> [Float] {
+        var xt = [Float](repeating: 0, count: rows * inner)
+        vDSP_mtrans(x, 1, &xt, 1, vDSP_Length(inner), vDSP_Length(rows))
+        var yt = [Float](repeating: 0, count: out * rows)
+        vDSP_mmul(
+            w, 1, xt, 1, &yt, 1, vDSP_Length(out), vDSP_Length(rows), vDSP_Length(inner))
         var y = [Float](repeating: 0, count: rows * out)
-        x.withUnsafeBufferPointer { xp in
-            w.withUnsafeBufferPointer { wp in
-                y.withUnsafeMutableBufferPointer { yp in
-                    cblas_sgemm(
-                        CblasRowMajor, CblasNoTrans, CblasTrans,
-                        Int32(rows), Int32(out), Int32(inner), 1,
-                        xp.baseAddress, Int32(inner), wp.baseAddress, Int32(inner),
-                        0, yp.baseAddress, Int32(out))
-                }
-            }
-        }
+        vDSP_mtrans(yt, 1, &y, 1, vDSP_Length(rows), vDSP_Length(out))
         return y
     }
 
@@ -342,17 +338,22 @@ final class DFlashDrafterCPU {
                                     let kvHead = head / group
                                     let qBase = r * qDim + head * d
                                     // scores = K_head q: keys are rows of kvDim floats.
-                                    cblas_sgemv(
-                                        CblasRowMajor, CblasNoTrans, Int32(total), Int32(d),
-                                        scale, kp + kvHead * d, Int32(kvDim),
-                                        qp + qBase, 1, 0, sp, 1)
+                                    for key in 0..<total {
+                                        vDSP_dotpr(
+                                            kp + key * kvDim + kvHead * d, 1, qp + qBase, 1,
+                                            sp + key, vDSP_Length(d))
+                                    }
+                                    var s = scale
+                                    vDSP_vsmul(sp, 1, &s, sp, 1, vDSP_Length(total))
                                     softmaxVisible(
                                         sBuffer, layer: l, queryPosition: contextCount + r)
-                                    // out_head = V_head^T weights.
-                                    cblas_sgemv(
-                                        CblasRowMajor, CblasTrans, Int32(total), Int32(d),
-                                        1, vp + kvHead * d, Int32(kvDim),
-                                        sp, 1, 0, op + qBase, 1)
+                                    // out_head = sum over keys of weight * V_head row.
+                                    for key in 0..<total where sp[key] != 0 {
+                                        var w = sp[key]
+                                        vDSP_vsma(
+                                            vp + key * kvDim + kvHead * d, 1, &w,
+                                            op + qBase, 1, op + qBase, 1, vDSP_Length(d))
+                                    }
                                 }
                             }
                         }
