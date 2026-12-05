@@ -127,6 +127,9 @@ extension RealForwardRunner {
         try prefillSplitPoint(&cb, role: "prefill_split_gdn_in_proj")
         let convW = linConv
         let tail = gdnState.convTailSlot(layer: L, slot: slot)
+        // A verify block takes decode's conv order and sequential recurrence,
+        // so each row's scan is the bits decode computes for that token.
+        let decodeExact = Self.takesVerifyRows(t)
         try gdn.encodeConvPrefill(
             commandBuffer: cb,
             tail: tail.buffer, tailOffset: tail.offset,
@@ -134,7 +137,7 @@ extension RealForwardRunner {
             convWeight: convW.buffer,
             convWeightOffset: Int(convW.offset),
             out: scratch.gdnConvOut,
-            rows: t)
+            rows: t, decodeOrder: decodeExact)
         if snapshotGDNAfterFirstToken {
             try gdn.encodeConvTailCheckpoint(
                 commandBuffer: cb,
@@ -167,7 +170,7 @@ extension RealForwardRunner {
             checkpointState: snapshotGDNAfterFirstToken
                 ? gdnState.speculativeStateBuffer(layer: L) : nil,
             y: scratch.gdnY,
-            rows: t)
+            rows: t, stepwise: decodeExact)
         let gatedNormW = linNorm
         try gdn.encodeGatedNorm(
             commandBuffer: cb,
@@ -392,36 +395,44 @@ extension RealForwardRunner {
                 ringCapacity > 0 && startPosition + t > ringCapacity
                 ? UInt32(ringCapacity)
                 : 0
-            // Row tiles, each its own command buffer, so a deep chunk cannot
-            // hold the GPU long enough for macOS to kill it (see
-            // PrefillAttention.causalTileRows). Exact; a chunk of up to 4,096
-            // rows is still one dispatch.
-            cb = try prefillAttention.encodeCausalTiled(
-                commandBuffer: cb,
-                queue: ctx.queue,
-                q: attnQ,
-                k: keyView.buffer, kOffset: keyView.offset,
-                v: valueView.buffer, vOffset: valueView.offset,
-                out: scratch.attentionOutput,
-                params: params,
-                kvRingCapacity: activeRingCapacity,
-                keepMask: keepMask?.mask,
-                keepStride: keepMask?.maskStride ?? 0,
-                keepIndices: keepMask?.indices,
-                keepIndexStride: keepMask?.indexStride ?? 0,
-                keepCounts: keepMask?.counts,
-                path: keepMask == nil
-                    ? prefillAttentionPath
-                    // Only the tiled kernel
-                    // honours a selection.
-                    : .causalTiled,
-                // Every tile but the last runs in a buffer this layer never
-                // waits on directly; queue order completes them before the
-                // route readback, which drains them into the GPU timings.
-                onCommit: kernelGPUTimingsEnabled
-                    ? { [unowned self] in self.splitTimedBuffers.append(("prefill_attn_tiles", $0))
-                    }
-                    : nil)
+            if isFull, keepMask == nil, activeRingCapacity == 0, Self.takesVerifyRows(t) {
+                try encodeVerifyRowsAttention(
+                    cb, kv: kv, layer: L, slot: slot, q: attnQ, out: scratch.attentionOutput,
+                    startPosition: startPosition, rows: t, headDim: headDim,
+                    numKVHeads: numKVHeads, qDim: qDim)
+            } else {
+                // Row tiles, each its own command buffer, so a deep chunk cannot
+                // hold the GPU long enough for macOS to kill it (see
+                // PrefillAttention.causalTileRows). Exact; a chunk of up to 4,096
+                // rows is still one dispatch.
+                cb = try prefillAttention.encodeCausalTiled(
+                    commandBuffer: cb,
+                    queue: ctx.queue,
+                    q: attnQ,
+                    k: keyView.buffer, kOffset: keyView.offset,
+                    v: valueView.buffer, vOffset: valueView.offset,
+                    out: scratch.attentionOutput,
+                    params: params,
+                    kvRingCapacity: activeRingCapacity,
+                    keepMask: keepMask?.mask,
+                    keepStride: keepMask?.maskStride ?? 0,
+                    keepIndices: keepMask?.indices,
+                    keepIndexStride: keepMask?.indexStride ?? 0,
+                    keepCounts: keepMask?.counts,
+                    path: keepMask == nil
+                        ? prefillAttentionPath
+                        // Only the tiled kernel
+                        // honours a selection.
+                        : .causalTiled,
+                    // Every tile but the last runs in a buffer this layer never
+                    // waits on directly; queue order completes them before the
+                    // route readback, which drains them into the GPU timings.
+                    onCommit: kernelGPUTimingsEnabled
+                        ? { [unowned self] in
+                            self.splitTimedBuffers.append(("prefill_attn_tiles", $0))
+                        }
+                        : nil)
+            }
         } else {
             throw PrefillError.chunkedUnsupported(
                 "chunked prefill attention requires a KV cache")
@@ -451,5 +462,35 @@ extension RealForwardRunner {
             useTwoRowProjection: useTwoRowProjection,
             layer: L, target: .o)
         try prefillSplitPoint(&cb, role: "prefill_split_attn_o_proj")
+    }
+
+    /// A verify block's full attention on decode's kernel, one row at a time:
+    /// row r attends over the first `startPosition + r + 1` keys of the cache
+    /// the block has just written, exactly as the decode step for that token
+    /// would (`Attention.encodeFull`, same split geometry for that length).
+    /// The causal prefill kernels tile and sum in another order.
+    func encodeVerifyRowsAttention(
+        _ cb: MTLCommandBuffer, kv: KVCacheManager, layer L: Int, slot: Int,
+        q: MTLBuffer, out: MTLBuffer, startPosition: Int, rows: Int,
+        headDim: Int, numKVHeads: Int, qDim: Int
+    ) throws {
+        let rowBytes = qDim * MemoryLayout<Float16>.stride
+        for row in 0..<rows {
+            let seqLen = startPosition + row + 1
+            let keyView = kv.keyView(layer: L, slot: slot, validTokenCount: seqLen)
+            let valueView = kv.valueView(layer: L, slot: slot, validTokenCount: seqLen)
+            try attention.encodeFull(
+                commandBuffer: cb,
+                q: q, qOffset: row * rowBytes,
+                k: keyView.buffer, kOffset: keyView.offset,
+                v: valueView.buffer, vOffset: valueView.offset,
+                out: out, outOffset: row * rowBytes,
+                headDim: UInt32(headDim),
+                numQHeads: UInt32(cfg.numHeads),
+                numKVHeads: UInt32(numKVHeads),
+                seqLen: UInt32(seqLen),
+                scale: Float(cfg.attentionScale),
+                kvFormat: keyView)
+        }
     }
 }

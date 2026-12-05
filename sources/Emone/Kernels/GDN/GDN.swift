@@ -18,6 +18,8 @@ final class GDN {
 
     private let convDecodePSO: MTLComputePipelineState
     private let convPrefillPSO: MTLComputePipelineState
+    /// `gdn_conv_mix_rows`: the prefill conv in decode's summation order.
+    private let convRowsPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
     private let convTailCheckpointPSO: MTLComputePipelineState
     private let qkNormPSO: MTLComputePipelineState
@@ -60,6 +62,7 @@ final class GDN {
         self.config = config
         self.convDecodePSO = try context.pipeline("gdn_conv_mix_decode")
         self.convPrefillPSO = try context.pipeline("gdn_conv_mix_prefill")
+        self.convRowsPSO = try context.pipeline("gdn_conv_mix_rows")
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
         self.convTailCheckpointPSO = try context.pipeline("gdn_conv_tail_checkpoint")
         self.qkNormPSO = try context.pipeline(
@@ -206,18 +209,22 @@ final class GDN {
     }
 
     /// Prefill: conv over [tail | chunk rows]; the tail is read-only here.
+    /// `decodeOrder` sums each row's taps as `encodeConvDecode` does, so row t
+    /// is the bits decode writes for that token (`gdn_conv_mix_rows`).
     func encodeConvPrefill(
         commandBuffer: MTLCommandBuffer,
         tail: MTLBuffer, tailOffset: Int = 0,
         qkvRows: MTLBuffer, qkvRowsOffset: Int = 0,
         convWeight: MTLBuffer, convWeightOffset: Int,
         out: MTLBuffer, outOffset: Int = 0,
-        rows: Int
+        rows: Int,
+        decodeOrder: Bool = false
     ) throws {
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
-        encoder.setComputePipelineState(convPrefillPSO)
+        let pipeline = decodeOrder ? convRowsPSO : convPrefillPSO
+        encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(tail, offset: tailOffset, index: 0)
         encoder.setBuffer(qkvRows, offset: qkvRowsOffset, index: 1)
         encoder.setBuffer(convWeight, offset: convWeightOffset, index: 2)
@@ -229,7 +236,7 @@ final class GDN {
         encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 6)
         dispatch2D(
-            encoder, pipeline: convPrefillPSO,
+            encoder, pipeline: pipeline,
             width: config.qkvDim, height: rows)
         encoder.releaseEncoder()
     }
@@ -361,12 +368,15 @@ final class GDN {
         checkpointState: MTLBuffer? = nil,
         checkpointStateOffset: Int = 0,
         y: MTLBuffer, yOffset: Int = 0,
-        rows: Int
+        rows: Int,
+        stepwise: Bool = false
     ) throws {
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
-        if let chunkPSO = deltaChunkPrefillPSO, checkpointState == nil {
+        // `stepwise` keeps the sequential recurrence, whose per-token math is
+        // `gdn_delta_step_decode`'s, where the chunked form would be taken.
+        if !stepwise, let chunkPSO = deltaChunkPrefillPSO, checkpointState == nil {
             encoder.setComputePipelineState(chunkPSO)
             encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
             encoder.setBuffer(aProj, offset: aProjOffset, index: 1)

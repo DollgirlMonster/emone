@@ -360,6 +360,46 @@ kernel void gdn_conv_mix_prefill(
     out[t * C + ch] = half(gdn_silu(acc));
 }
 
+// Causal depthwise conv over a verify block in decode's order
+// (EMONE_VERIFY_ROWS): row t gets the bits gdn_conv_mix_decode writes for that
+// token once rows 0..t-1 have entered the tail. gdn_conv_mix_prefill above
+// sums the taps oldest first from zero; decode starts from the current row
+// times the last tap and then adds the history oldest first, which rounds
+// differently (GDNVerifyRowsTests). The tail is read-only, as in prefill.
+kernel void gdn_conv_mix_rows(
+    device const half*  tail     [[buffer(0)]],   // [K-1, C] state entering chunk
+    device const half*  qkv      [[buffer(1)]],   // [T, C] raw rows
+    device const bfloat* conv_w  [[buffer(2)]],   // [C, K]
+    device half*        out      [[buffer(3)]],   // [T, C]
+    constant uint&      channels [[buffer(4)]],
+    constant uint&      taps     [[buffer(5)]],
+    constant uint&      rows     [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint C = channels;
+    const uint K = taps;
+    const uint T = rows;
+    const uint ch = gid.x;
+    const uint t = gid.y;
+    if (ch >= C || t >= T) return;
+
+    const uint history = K - 1u;
+    float acc = float(qkv[t * C + ch]) * float(conv_w[ch * K + (K - 1u)]);
+    for (uint j = 0; j < history; ++j) {
+        // Tap j reads virtual row t + j - history of [tail rows | chunk rows],
+        // which is decode's tail[j] for this token.
+        const int src = int(t) + int(j) - int(history);
+        float value;
+        if (src >= 0) {
+            value = float(qkv[uint(src) * C + ch]);
+        } else {
+            value = float(tail[uint(int(history) + src) * C + ch]);
+        }
+        acc = fma(value, float(conv_w[ch * K + j]), acc);
+    }
+    out[t * C + ch] = half(gdn_silu(acc));
+}
+
 // After a prefill chunk: tail := last K-1 raw rows of [old tail | chunk].
 kernel void gdn_conv_tail_update(
     device half*        tail     [[buffer(0)]],   // [K-1, C]
