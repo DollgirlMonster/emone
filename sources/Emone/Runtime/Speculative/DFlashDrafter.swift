@@ -85,6 +85,17 @@ public final class DFlashDrafter {
     /// the split path on tiny widths; the partials are sized for 1).
     var splitKMinSteps = 4
 
+    /// Products of at most 16 rows on `dflash_gemm_bf16_skinny`: W streamed
+    /// into simdgroup fragments with no staging, eight K slices per
+    /// threadgroup summed in order. `EMONE_DFLASH_GEMM=tiled` keeps the
+    /// 16 x 64 tiled GEMM (with split-K). Moves rounding only.
+    public internal(set) var skinny =
+        ProcessInfo.processInfo.environment["EMONE_DFLASH_GEMM"] != "tiled"
+    /// Output columns one `dflash_gemm_bf16_skinny` threadgroup owns, and
+    /// its threads (eight simdgroups).
+    static let skinnyColumns = 32
+    static let skinnyThreads = 256
+
     /// `EMONE_DFLASH_SPLIT=1`: each phase of a pass (context, embed,
     /// attention projections, attention, output projection, MLP, head,
     /// top-1) on its own command buffer, waited on, its GPU time added to
@@ -275,6 +286,16 @@ public final class DFlashDrafter {
         xStride: Int, y: MTLBuffer, yOffset: Int = 0, yStride: Int,
         n: Int, k: Int, m: Int, addResidual: Bool = false
     ) throws {
+        if skinny, m <= 16, n % Self.skinnyColumns == 0, k % 32 == 0, xStride % 8 == 0,
+            xOffset % 16 == 0,
+            kernels.gemmSkinny.maxTotalThreadsPerThreadgroup >= Self.skinnyThreads
+        {
+            try Self.encodeSkinnyGEMM(
+                cb, kernels: kernels, weight: weight, x: x, xOffset: xOffset, xStride: xStride,
+                y: y, yOffset: yOffset, yStride: yStride, n: n, k: k, m: m,
+                addResidual: addResidual)
+            return
+        }
         let plan =
             splitK
             ? Self.splitKPlan(n: n, k: k, m: m, minSteps: splitKMinSteps)
@@ -306,6 +327,35 @@ public final class DFlashDrafter {
         encoder.dispatchThreadgroups(
             MTLSize(width: (n + 63) / 64, height: (m + 15) / 16, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    /// A block's product (M <= 16) on `dflash_gemm_bf16_skinny`: one
+    /// threadgroup per 32 output columns. Y may be the residual (in place).
+    static func encodeSkinnyGEMM(
+        _ cb: MTLCommandBuffer, kernels: SpeculativeKernels, weight: MTLBuffer, x: MTLBuffer,
+        xOffset: Int, xStride: Int, y: MTLBuffer, yOffset: Int, yStride: Int,
+        n: Int, k: Int, m: Int, addResidual: Bool
+    ) throws {
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.gemmSkinny)
+        encoder.setBuffer(weight, offset: 0, index: 0)
+        encoder.setBuffer(x, offset: xOffset, index: 1)
+        encoder.setBuffer(y, offset: yOffset, index: 2)
+        encoder.setBuffer(y, offset: yOffset, index: 3)
+        var p = (
+            UInt32(n), UInt32(k), UInt32(m), UInt32(xStride), UInt32(yStride),
+            UInt32(addResidual ? 1 : 0)
+        )
+        encoder.setBytes(&p.0, length: 4, index: 4)
+        encoder.setBytes(&p.1, length: 4, index: 5)
+        encoder.setBytes(&p.2, length: 4, index: 6)
+        encoder.setBytes(&p.3, length: 4, index: 7)
+        encoder.setBytes(&p.4, length: 4, index: 8)
+        encoder.setBytes(&p.5, length: 4, index: 9)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: n / Self.skinnyColumns, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: Self.skinnyThreads, height: 1, depth: 1))
         encoder.releaseEncoder()
     }
 

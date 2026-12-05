@@ -12,9 +12,10 @@ import Testing
 /// rows, and a second pass after more context still agrees; for each draft
 /// head and with split-K on and off. Loads no model.
 @Suite struct DFlashDrafterGPUTests {
-    /// A draft head and whether the drafter's products split K.
+    /// A draft head, and whether the drafter's products take the skinny
+    /// kernel or the tiled one (and then whether they split K).
     enum Variant: String, CaseIterable, Sendable {
-        case rowsSplit, qmm16Split, qmmWhole, exactSplit
+        case rowsSplit, qmm16Split, qmmWhole, exactSplit, qmm16Skinny
 
         var head: SpeculativeBlockSession.DraftHeadMode {
             switch self {
@@ -22,10 +23,12 @@ import Testing
             case .qmm16Split: .qmm16
             case .qmmWhole: .qmm
             case .exactSplit: .exact
+            case .qmm16Skinny: .qmm16
             }
         }
 
         var splitK: Bool { self != .qmmWhole }
+        var skinny: Bool { self == .qmm16Skinny }
     }
 
     private static let hidden = 64
@@ -211,6 +214,54 @@ import Testing
         #expect(worst <= 0.01 * scale, "worst difference \(worst) against logits up to \(scale)")
     }
 
+    /// The skinny product against a double-precision reference: K long
+    /// enough that every slice walks several steps (and an uneven split),
+    /// rows short of 16, and the residual added in place. Weights and inputs
+    /// sit on coarse grids, exact in bf16 and fp16.
+    @Test(
+        arguments: [(64, 2_048, 16, false), (96, 1_056, 5, true), (32, 64, 1, true)])
+    func skinnyGEMMMatchesTheReference(n: Int, k: Int, m: Int, residual: Bool) throws {
+        let ctx = try MetalContext()
+        let device = ctx.device
+        let kernels = try SpeculativeKernels(device: device)
+        let weights = (0..<(n * k)).map { Float((($0 * 37 + 11) % 257) - 128) / 1024 }
+        let inputs = (0..<(m * k)).map { Float((($0 * 53 + 5) % 129) - 64) / 64 }
+        let start = (0..<(m * n)).map { Float((($0 * 29 + 3) % 33) - 16) / 8 }
+        let wBits = weights.map { UInt16($0.bitPattern >> 16) }
+        func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+            try #require(
+                values.withUnsafeBytes { raw in
+                    raw.baseAddress.flatMap {
+                        device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared)
+                    }
+                })
+        }
+        let w = try buffer(wBits)
+        let x = try buffer(inputs.map { Float16($0) })
+        let y = try buffer(start.map { Float16($0) })
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        try DFlashDrafter.encodeSkinnyGEMM(
+            cb, kernels: kernels, weight: w, x: x, xOffset: 0, xStride: k, y: y, yOffset: 0,
+            yStride: n, n: n, k: k, m: m, addResidual: residual)
+        cb.commitEncoded()
+        cb.waitUntilCompleted()
+        #expect(cb.error == nil)
+        let out = y.contents().bindMemory(to: Float16.self, capacity: m * n)
+        var worst = 0.0
+        var largest = 0.0
+        for r in 0..<m {
+            for c in 0..<n {
+                var sum = residual ? Double(start[r * n + c]) : 0
+                for i in 0..<k { sum += Double(inputs[r * k + i]) * Double(weights[c * k + i]) }
+                worst = max(worst, abs(Double(out[r * n + c]) - sum))
+                largest = max(largest, abs(sum))
+            }
+        }
+        #expect(largest > 0.5)
+        // fp16 output: half an ulp of the largest value, with room for fp32 sums.
+        #expect(worst <= largest / 1024 + 1e-3, "worst \(worst) against values up to \(largest)")
+    }
+
     /// The rows argmax kernels against the rule the sampler's greedy kernel
     /// follows (the lowest id among the maxima), over three tiles with ties
     /// inside a tile, across tiles, at a tile edge, and a row of all equal.
@@ -351,6 +402,7 @@ import Testing
         // The toy's widths are a few K steps: let every product split.
         gpu.splitK = variant.splitK
         gpu.splitKMinSteps = 1
+        gpu.skinny = variant.skinny
         let cpu = try DFlashDrafterCPU(directory: drafterDir)
 
         // Pass 1: five context positions (more than the window), then a block.

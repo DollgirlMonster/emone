@@ -32,6 +32,7 @@ final class SpeculativeKernels {
     let top1: MTLComputePipelineState
     let gemmSplitK: MTLComputePipelineState
     let splitKReduce: MTLComputePipelineState
+    let gemmSkinny: MTLComputePipelineState
     let argmaxTiles: MTLComputePipelineState
     let argmaxRows: MTLComputePipelineState
     /// Ids one `spec_argmax_tiles` threadgroup scans.
@@ -58,6 +59,7 @@ final class SpeculativeKernels {
         top1 = try make("dflash_top1")
         gemmSplitK = try make("dflash_gemm_bf16_splitk")
         splitKReduce = try make("dflash_splitk_reduce")
+        gemmSkinny = try make("dflash_gemm_bf16_skinny")
         argmaxTiles = try make("spec_argmax_tiles")
         argmaxRows = try make("spec_argmax_rows")
         headRows = try (1...Self.headRowsPerPass).map { rows in
