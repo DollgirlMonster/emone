@@ -482,7 +482,7 @@ import Testing
     }
 
     /// A stalled pass counts at twice its estimate, not at its own time;
-    /// passes after it pull the estimate back.
+    /// once ordinary passes outnumber it, the medians leave it out.
     @Test func capsAStalledPass() throws {
         let table = try #require(VerifyCostTable("2:20,4:30"))
         var online = DFlashRunCommand.OnlineCost(table: table, decodeMs: 14)
@@ -491,12 +491,29 @@ import Testing
         #expect(abs(online.scale - 2) < 1e-9)
         #expect(abs(online.stepMs(rows: 4) - 60) < 1e-9)
         for _ in 0..<4 { online.record(rows: 4, ms: 30) }
-        // Scale (60 + 120) / 150; 4 rows (36 * 4 + 180) / 9.
-        #expect(abs(online.scale - 1.2) < 1e-9)
-        #expect(abs(online.stepMs(rows: 4) - 36) < 1e-9)
+        // Medians of [2, 1, 1, 1, 1] and [60, 30, 30, 30, 30].
+        #expect(abs(online.scale - 1) < 1e-9)
+        #expect(abs(online.stepMs(rows: 4) - 30) < 1e-9)
         // A one-row (decode) stall is capped the same way.
         online.record(rows: 1, ms: 1_000)
         #expect(abs(online.stepMs(rows: 1) - (14 * 4 + 28) / 5) < 1e-9)
+    }
+
+    /// A slow stretch (another process busy) shorter than half the window
+    /// leaves the estimate where the ordinary passes put it, where a mean
+    /// would carry it for the rest of the run; a lasting change moves it.
+    @Test func ridesOutASlowStretch() throws {
+        let table = try #require(VerifyCostTable("2:20,4:30"))
+        var online = DFlashRunCommand.OnlineCost(table: table, decodeMs: 14)
+        for _ in 0..<40 { online.record(rows: 4, ms: 27) }
+        for _ in 0..<12 { online.record(rows: 4, ms: 45) }
+        #expect(abs(online.stepMs(rows: 4) - 27) < 1e-9)
+        #expect(abs(online.scale - 0.9) < 1e-9)
+        for _ in 0..<DFlashRunCommand.OnlineCost.window { online.record(rows: 4, ms: 33) }
+        #expect(abs(online.stepMs(rows: 4) - 33) < 1e-9)
+        #expect(DFlashRunCommand.OnlineCost.median([3, 1, 2]) == 2)
+        #expect(DFlashRunCommand.OnlineCost.median([4, 1, 2, 3]) == 2.5)
+        #expect(DFlashRunCommand.OnlineCost.median([]) == nil)
     }
 
     @Test func learnsCostsFromThePrior() throws {

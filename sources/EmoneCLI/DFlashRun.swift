@@ -29,8 +29,9 @@ public enum DFlashRunCommand {
           a plain decode step at --decode-ms; block:<k> always verifies k rows.
           --decode-ms auto: each prompt's own plain decode ms per token.
           --online-cost: evict learns its costs in the run: each pass is the
-          drafter's mean time plus the rows' measured verify and commit time
-          (one row: a decode step), with --cost and --decode-ms as the prior.
+          drafter's mean time plus the rows' recent median verify and commit
+          time (one row: a decode step), with --cost and --decode-ms as the
+          prior.
           --max-rows: the most rows a pass verifies (2 ... 16).
           Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
           times the drafter phase by phase and the verify head apart from its
@@ -155,24 +156,28 @@ public enum DFlashRunCommand {
 
     /// EVICT's costs learnt in the run (`--online-cost`). A pass of R rows
     /// costs the drafter's mean pass time plus R rows' verify and commit time;
-    /// a one-row pass, the drafter plus a decode step. Each R's time is its
-    /// measured mean shrunk toward the prior (the `--cost` table, scaled by
-    /// how all measured passes compare with it, so rows never tried move with
-    /// the rest; one row: `decodeMs`), the prior counting as `priorWeight`
-    /// passes. The drafter's time counts because every pass pays it: a pass
-    /// that keeps fewer tokens means more passes. A pass is counted at no
-    /// more than `stallFactor` times its current estimate, so a one-off stall
-    /// (a pipeline compiled mid-run, another process) cannot skew the table
-    /// for the rest of the run, while a lasting change still moves it.
+    /// a one-row pass, the drafter plus a decode step. Each R's time is the
+    /// median of its last `window` passes shrunk toward the prior (the
+    /// `--cost` table, scaled by the median of recent passes' measured-to-table
+    /// ratios, so rows never tried move with the rest; one row: `decodeMs`),
+    /// the prior counting as `priorWeight` passes. The drafter's time counts
+    /// because every pass pays it: a pass that keeps fewer tokens means more
+    /// passes. Medians over a sliding window, and a pass counted at no more
+    /// than `stallFactor` times its current estimate, keep a stall or a slow
+    /// stretch (a pipeline compiled mid-run, another process busy) from
+    /// skewing the table for the rest of the run, while a lasting change
+    /// (longer context, a quieter machine) still moves it.
     struct OnlineCost {
         static let priorWeight = 4.0
         static let stallFactor = 2.0
+        /// How many recent passes of each row count a median is taken over.
+        static let window = 31
+        /// Recent measured-to-table ratios the scale is the median of.
+        static let ratioWindow = 63
         let table: VerifyCostTable
         var decodeMs: Double
-        private var sums: [Int: Double] = [:]
-        private var counts: [Int: Int] = [:]
-        private var measuredTotal = 0.0
-        private var priorTotal = 0.0
+        private var samples: [Int: [Double]] = [:]
+        private var ratios: [Double] = []
         private var draftSum = 0.0
         private var draftCount = 0
 
@@ -191,23 +196,41 @@ public enum DFlashRunCommand {
         mutating func record(rows: Int, ms: Double) {
             let estimate = stepMs(rows: rows)
             let counted = estimate > 0 ? min(ms, Self.stallFactor * estimate) : ms
-            sums[rows, default: 0] += counted
-            counts[rows, default: 0] += 1
-            if rows > 1 {
-                measuredTotal += counted
-                priorTotal += table.ms(rows: rows)
+            var recent = samples[rows] ?? []
+            recent.append(counted)
+            if recent.count > Self.window { recent.removeFirst(recent.count - Self.window) }
+            samples[rows] = recent
+            let prior = table.ms(rows: rows)
+            if rows > 1, prior > 0 {
+                ratios.append(counted / prior)
+                if ratios.count > Self.ratioWindow {
+                    ratios.removeFirst(ratios.count - Self.ratioWindow)
+                }
             }
         }
 
+        /// The middle value (the mean of the two middle ones for an even
+        /// count); nil when empty.
+        static func median(_ values: [Double]) -> Double? {
+            guard !values.isEmpty else { return nil }
+            let sorted = values.sorted()
+            let mid = sorted.count / 2
+            return sorted.count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+        }
+
         var draftMs: Double { draftCount == 0 ? 0 : draftSum / Double(draftCount) }
-        /// Measured verify time over the table's, across every verify pass.
-        var scale: Double { priorTotal > 0 ? measuredTotal / priorTotal : 1 }
+        /// Measured verify time over the table's: the median of the recent
+        /// verify passes' ratios.
+        var scale: Double { Self.median(ratios) ?? 1 }
 
         /// The time after the draft of a pass of `rows` rows.
         func stepMs(rows: Int) -> Double {
             let prior = rows == 1 ? decodeMs : table.ms(rows: rows) * scale
-            let n = Double(counts[rows] ?? 0)
-            return (prior * Self.priorWeight + (sums[rows] ?? 0)) / (Self.priorWeight + n)
+            guard let recent = samples[rows], let middle = Self.median(recent) else {
+                return prior
+            }
+            let n = Double(recent.count)
+            return (prior * Self.priorWeight + middle * n) / (Self.priorWeight + n)
         }
 
         func passMs(rows: Int) -> Double { draftMs + stepMs(rows: rows) }
