@@ -113,7 +113,8 @@ import Testing
             try values.withUnsafeBytes { bytes in
                 let base = try #require(bytes.baseAddress)
                 return try #require(
-                    device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared))
+                    device.makeBuffer(
+                        bytes: base, length: bytes.count, options: .storageModeShared))
             }
         }
         func zeros(_ bytes: Int) throws -> MTLBuffer {
