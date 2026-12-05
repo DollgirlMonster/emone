@@ -23,7 +23,9 @@ public struct DFlashDrafterConfig: Equatable, Sendable {
     public enum Failure: Error, CustomStringConvertible, Equatable {
         case config(String)
         public var description: String {
-            switch self { case .config(let detail): "drafter config: \(detail)" }
+            switch self {
+            case .config(let detail): "drafter config: \(detail)"
+            }
         }
     }
 

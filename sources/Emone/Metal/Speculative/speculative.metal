@@ -524,3 +524,86 @@ kernel void dflash_top1(
         probs[row] = 1.0f / total;
     }
 }
+
+// ----------------------------------------------------------------------------
+// Greedy picks for a verify block's rows. The sampler's `sample` kernel at
+// temperature 0 returns the lowest id among the maxima of a row's fp16
+// probabilities, whatever order its one threadgroup reduces in; these kernels
+// return the same id from many threadgroups. Stage 1: one threadgroup per
+// (tile of kArgmaxTile ids) of one row's probabilities; stage 2: one simdgroup
+// per row over its tiles. Probabilities are in [0, 1], so -1 is "none yet".
+// ----------------------------------------------------------------------------
+constant constexpr uint kArgmaxTile = 4096;
+constant constexpr uint kArgmaxThreads = 256;
+
+kernel void spec_argmax_tiles(
+    device const half* probs   [[buffer(0)]],   // [V], one row's
+    device float*      tileVal [[buffer(1)]],   // [rows, tiles]
+    device uint*       tileIdx [[buffer(2)]],
+    constant uint&     V       [[buffer(3)]],
+    constant uint&     row     [[buffer(4)]],
+    constant uint&     tiles   [[buffer(5)]],
+    uint tile [[threadgroup_position_in_grid]],
+    uint lid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sv[kArgmaxThreads / 32];
+    threadgroup uint si[kArgmaxThreads / 32];
+    const uint begin = tile * kArgmaxTile;
+    const uint end = min(V, begin + kArgmaxTile);
+    float best = -1.0f;
+    uint bestId = 0xFFFFFFFFu;
+    // Ascending ids per thread with a strict compare: each thread keeps the
+    // lowest id of its own maximum.
+    for (uint i = begin + lid; i < end; i += kArgmaxThreads) {
+        const float p = float(probs[i]);
+        if (p > best) {
+            best = p;
+            bestId = i;
+        }
+    }
+    const float m = simd_max(best);
+    const uint id = simd_min(best == m ? bestId : 0xFFFFFFFFu);
+    if (lane == 0u) {
+        sv[sg] = m;
+        si[sg] = id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        float v = sv[0];
+        uint j = si[0];
+        for (uint s = 1u; s < kArgmaxThreads / 32; ++s) {
+            if (sv[s] > v || (sv[s] == v && si[s] < j)) {
+                v = sv[s];
+                j = si[s];
+            }
+        }
+        tileVal[row * tiles + tile] = v;
+        tileIdx[row * tiles + tile] = j;
+    }
+}
+
+kernel void spec_argmax_rows(
+    device const float* tileVal [[buffer(0)]],   // [rows, tiles]
+    device const uint*  tileIdx [[buffer(1)]],
+    device uint*        picks   [[buffer(2)]],   // [rows]
+    constant uint&      tiles   [[buffer(3)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    float best = -1.0f;
+    uint bestId = 0xFFFFFFFFu;
+    for (uint t = lane; t < tiles; t += 32u) {
+        const float v = tileVal[row * tiles + t];
+        const uint i = tileIdx[row * tiles + t];
+        if (v > best || (v == best && i < bestId)) {
+            best = v;
+            bestId = i;
+        }
+    }
+    const float m = simd_max(best);
+    const uint id = simd_min(best == m ? bestId : 0xFFFFFFFFu);
+    // No id at all (an empty row) falls back to 0, as `sample` does.
+    if (lane == 0u) picks[row] = id == 0xFFFFFFFFu ? 0u : id;
+}

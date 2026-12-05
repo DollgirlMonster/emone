@@ -322,22 +322,7 @@ final class Sampler {
                 toLogits: logits.contents().bindMemory(to: Float16.self, capacity: vocab),
                 count: vocab)
         }
-        // The tiled front-end follows the same path selection as the Top-K
-        // half: `generic` forces the single-threadgroup pair so an A/B
-        // measures both halves of the sampler, not one.
-        if samplerPath == .tiled, let softcapTiled {
-            try softcapTiled.encode(
-                commandBuffer: commandBuffer,
-                logits: logits, probs: probs, v: v,
-                softcap: logitSoftcap)
-            lastFrontEnd = .tiled
-        } else {
-            try softcap.encode(
-                commandBuffer: commandBuffer,
-                logits: logits, probs: probs, v: v,
-                softcap: logitSoftcap)
-            lastFrontEnd = .singleThreadgroup
-        }
+        try encodeProbabilities(commandBuffer: commandBuffer, logits: logits, probs: probs)
 
         let isGreedy = config.temperature == 0
         let seed = Self.seedFor(config: config, position: position)
@@ -394,6 +379,31 @@ final class Sampler {
         switch lastFrontEnd {
         case .singleThreadgroup: return softcap.rowMax.isFinite
         case .tiled: return softcapTiled?.rowMax.isFinite ?? true
+        }
+    }
+
+    /// The softcap+softmax front-end `sample` runs, alone: the FP16
+    /// probabilities its kernels read, for a caller that takes the greedy
+    /// argmax of several rows itself (a speculative verify block).
+    func encodeProbabilities(
+        commandBuffer: MTLCommandBuffer, logits: MTLBuffer, probs: MTLBuffer
+    ) throws {
+        let v = UInt32(vocab)
+        // The tiled front-end follows the same path selection as the Top-K
+        // half: `generic` forces the single-threadgroup pair so an A/B
+        // measures both halves of the sampler, not one.
+        if samplerPath == .tiled, let softcapTiled {
+            try softcapTiled.encode(
+                commandBuffer: commandBuffer,
+                logits: logits, probs: probs, v: v,
+                softcap: logitSoftcap)
+            lastFrontEnd = .tiled
+        } else {
+            try softcap.encode(
+                commandBuffer: commandBuffer,
+                logits: logits, probs: probs, v: v,
+                softcap: logitSoftcap)
+            lastFrontEnd = .singleThreadgroup
         }
     }
 

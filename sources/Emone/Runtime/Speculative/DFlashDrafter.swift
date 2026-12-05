@@ -102,7 +102,9 @@ public final class DFlashDrafter {
     public enum Failure: Error, CustomStringConvertible {
         case shape(String)
         public var description: String {
-            switch self { case .shape(let detail): "DFlash drafter: \(detail)" }
+            switch self {
+            case .shape(let detail): "DFlash drafter: \(detail)"
+            }
         }
     }
 
@@ -123,7 +125,8 @@ public final class DFlashDrafter {
         let device = runner.speculativeContext.device
         self.device = device
         guard config.hidden == runner.cfg.hiddenSize else {
-            throw Failure.shape("hidden \(config.hidden) is not the target's \(runner.cfg.hiddenSize)")
+            throw Failure.shape(
+                "hidden \(config.hidden) is not the target's \(runner.cfg.hiddenSize)")
         }
         guard config.headDim == 128 else {
             throw Failure.shape("head width \(config.headDim); the kernels take 128")
@@ -134,7 +137,7 @@ public final class DFlashDrafter {
         }
         guard config.targetLayerIDs == session.featureLayers else {
             throw Failure.shape(
-                "target layers \(config.targetLayerIDs) are not the session's \(session.featureLayers)")
+                "target layers \(config.targetLayerIDs), session \(session.featureLayers)")
         }
         let h = config.hidden
         let qDim = config.heads * config.headDim
@@ -233,9 +236,11 @@ public final class DFlashDrafter {
         let shapes = [
             (h, featureWidth), (qDim, h), (kvDim, h), (h, qDim), (f, h), (h, f),
         ]
-        let partialFloats = shapes.map { n, k in
-            Self.splitKPlan(n: n, k: k, m: 16, minSteps: 1).splits * 16 * n
-        }.max() ?? 0
+        var partialFloats = 0
+        for (n, k) in shapes {
+            let splits = Self.splitKPlan(n: n, k: k, m: 16, minSteps: 1).splits
+            partialFloats = max(partialFloats, splits * 16 * n)
+        }
         partials = try scratch(partialFloats * 4, "partials")
 
         // The mask row never changes: embed it once.

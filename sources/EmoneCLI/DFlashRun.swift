@@ -33,8 +33,10 @@ public enum DFlashRunCommand {
           (one row: a decode step), with --cost and --decode-ms as the prior.
           --max-rows: the most rows a pass verifies (2 ... 16).
           Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
-          times the drafter phase by phase; EMONE_DFLASH_HEAD=rows|qmm|exact and
-          EMONE_DFLASH_SPLITK=0 pick its head and turn split-K off.
+          times the drafter phase by phase and the verify head apart from its
+          picks; EMONE_DFLASH_HEAD=auto|rows|qmm16|qmm|exact and
+          EMONE_DFLASH_SPLITK=0 pick the draft head and turn split-K off;
+          EMONE_DFLASH_PICKS=sampler takes verify picks one sampler pass a row.
         """
 
     enum Policy: Equatable {
@@ -304,6 +306,7 @@ public enum DFlashRunCommand {
         var header = "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
         header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
         header += "head \(session.draftHeadMode.rawValue), split-K \(drafter.splitK), "
+        header += "verify picks \(session.verifyPicksMode.rawValue), "
         header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
         header += "decode-ms \(decodeSetting)"
         say(header)
@@ -352,6 +355,12 @@ public enum DFlashRunCommand {
         let headPasses = session.verifyHeadPasses
         let headMs = session.verifyHeadMillis / Double(max(1, headPasses))
         say("# verify head + picks: \(f2(headMs)) GPU ms per pass over \(headPasses) passes")
+        if DFlashDrafter.splitTiming {
+            let passes = Double(max(1, headPasses))
+            let gemv = f2(session.verifyGemvMillis / passes)
+            let picks = f2(session.verifyPicksMillis / passes)
+            say("VERIFY_HEAD\tgemv=\(gemv)\tpicks=\(picks)")
+        }
         if DFlashDrafter.splitTiming {
             let passes = Double(max(1, drafter.timedPasses))
             let parts = DFlashDrafter.phases.map { name in

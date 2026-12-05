@@ -366,9 +366,10 @@ final class Attention {
             numKVHeads > 0, numQHeads % numKVHeads == 0,
             Int(numQHeads) <= Self.maxQHeads
         else { return false }
-        guard let geometry = verifyRowsGeometry(
-            headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
-            firstSeqLen: firstSeqLen, rows: rows)
+        guard
+            let geometry = verifyRowsGeometry(
+                headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                firstSeqLen: firstSeqLen, rows: rows)
         else { return false }
         let ncMax = geometry.map { Int($0.z) }.max() ?? 1
         let units = rows * Int(numQHeads) * ncMax
@@ -556,8 +557,8 @@ final class Attention {
     private func verifyRowsScratch(
         units: Int, headDim: Int
     ) throws -> (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer, units: Int) {
-        if let scratch = rowsScratch, scratch.units >= units, scratch.o.length
-            >= units * headDim * MemoryLayout<Float>.size
+        if let scratch = rowsScratch, scratch.units >= units,
+            scratch.o.length >= units * headDim * MemoryLayout<Float>.size
         {
             return scratch
         }

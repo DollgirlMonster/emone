@@ -22,7 +22,9 @@ final class DFlashDrafterCPU {
     enum Failure: Error, CustomStringConvertible {
         case config(String)
         var description: String {
-            switch self { case .config(let detail): "drafter config: \(detail)" }
+            switch self {
+            case .config(let detail): "drafter config: \(detail)"
+            }
         }
     }
 

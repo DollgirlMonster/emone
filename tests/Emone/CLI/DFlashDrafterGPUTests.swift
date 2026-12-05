@@ -14,11 +14,12 @@ import Testing
 @Suite struct DFlashDrafterGPUTests {
     /// A draft head and whether the drafter's products split K.
     enum Variant: String, CaseIterable, Sendable {
-        case rowsSplit, qmmWhole, exactSplit
+        case rowsSplit, qmm16Split, qmmWhole, exactSplit
 
         var head: SpeculativeBlockSession.DraftHeadMode {
             switch self {
             case .rowsSplit: .rows
+            case .qmm16Split: .qmm16
             case .qmmWhole: .qmm
             case .exactSplit: .exact
             }
@@ -58,10 +59,14 @@ import Testing
         for l in layerTypes.indices {
             let p = "layers.\(l)."
             shapes += [
-                (p + "input_layernorm.weight", [h]), (p + "post_attention_layernorm.weight", [h]),
-                (p + "self_attn.q_proj.weight", [qDim, h]), (p + "self_attn.k_proj.weight", [kvDim, h]),
-                (p + "self_attn.v_proj.weight", [kvDim, h]), (p + "self_attn.o_proj.weight", [h, qDim]),
-                (p + "self_attn.q_norm.weight", [128]), (p + "self_attn.k_norm.weight", [128]),
+                (p + "input_layernorm.weight", [h]),
+                (p + "post_attention_layernorm.weight", [h]),
+                (p + "self_attn.q_proj.weight", [qDim, h]),
+                (p + "self_attn.k_proj.weight", [kvDim, h]),
+                (p + "self_attn.v_proj.weight", [kvDim, h]),
+                (p + "self_attn.o_proj.weight", [h, qDim]),
+                (p + "self_attn.q_norm.weight", [128]),
+                (p + "self_attn.k_norm.weight", [128]),
                 (p + "mlp.gate_proj.weight", [f, h]), (p + "mlp.up_proj.weight", [f, h]),
                 (p + "mlp.down_proj.weight", [h, f]),
             ]
@@ -146,22 +151,34 @@ import Testing
         return worst
     }
 
-    /// The multi-row draft head against the decode GEMV on eleven rows (two
-    /// dispatches, eight rows and three): the same logits to fp16 rounding.
-    @Test func rowsHeadMatchesTheExactHead() throws {
+    /// A toy runner armed with a session, as `makeSpeculativeBlockSession`
+    /// arms it (which also needs EMONE_VERIFY_ROWS). The caller removes the
+    /// returned directory.
+    private static func toySession(
+        maxRows: Int
+    ) throws -> (URL, MetalContext, RealForwardRunner, SpeculativeBlockSession) {
         let toy = try QwenToySynthetic.write(weightBits: 4)
-        defer { try? FileManager.default.removeItem(at: toy) }
         let ctx = try MetalContext()
         let model = try Model.load(directoryURL: toy, device: ctx.device, expecting: .qwenToy())
         let runner = try RealForwardRunner(
             model: model, context: ctx, maxContext: 128,
             runtimeConfiguration: try RuntimeConfiguration(forceLogitsHead: true))
+        let session = try SpeculativeBlockSession(
+            runner: runner, maxRows: maxRows, featureLayers: featureLayers,
+            featureRowCapacity: 16, samplingVocab: runner.cfg.vocabSize, logitSoftcap: 0)
+        runner.speculativeBlock = session
+        return (toy, ctx, runner, session)
+    }
+
+    /// The fast draft heads against the decode GEMV on eleven rows (`rows`:
+    /// two dispatches of eight and three; `qmm16`: one 16-row tile): the same
+    /// logits to fp16 rounding (the tiles dequantize the weights to half).
+    @Test(arguments: [SpeculativeBlockSession.DraftHeadMode.rows, .qmm16])
+    func fastHeadMatchesTheExactHead(mode: SpeculativeBlockSession.DraftHeadMode) throws {
+        let (toy, ctx, runner, session) = try Self.toySession(maxRows: 4)
+        defer { try? FileManager.default.removeItem(at: toy) }
         let vocab = runner.cfg.vocabSize
         let h = runner.cfg.hiddenSize
-        let session = try SpeculativeBlockSession(
-            runner: runner, maxRows: 4, featureLayers: Self.featureLayers,
-            featureRowCapacity: 16, samplingVocab: vocab, logitSoftcap: 0)
-        runner.speculativeBlock = session
         let rows = 11
         let values = (0..<(rows * h)).map { Float16(sin(Float($0) * 0.61) * 1.5) }
         let x = try #require(
@@ -185,12 +202,123 @@ import Testing
             let base = out.contents().bindMemory(to: Float16.self, capacity: rows * vocab)
             return (0..<(rows * vocab)).map { Float(base[$0]) }
         }
-        let fast = try logits(.rows)
+        let fast = try logits(mode)
         let exact = try logits(.exact)
-        #expect(exact.contains { $0 != 0 })
+        let scale = exact.map { abs($0) }.max() ?? 0
+        #expect(scale > 0)
         var worst: Float = 0
-        for (a, b) in zip(fast, exact) { worst = max(worst, abs(a - b) / (0.05 + abs(b))) }
-        #expect(worst < 0.01, "worst relative difference \(worst)")
+        for (a, b) in zip(fast, exact) { worst = max(worst, abs(a - b)) }
+        #expect(worst <= 0.01 * scale, "worst difference \(worst) against logits up to \(scale)")
+    }
+
+    /// The rows argmax kernels against the rule the sampler's greedy kernel
+    /// follows (the lowest id among the maxima), over three tiles with ties
+    /// inside a tile, across tiles, at a tile edge, and a row of all equal.
+    @Test func argmaxRowsTakesTheLowestIdOfTheMaxima() throws {
+        let ctx = try MetalContext()
+        let kernels = try SpeculativeKernels(device: ctx.device)
+        let v = 10_000
+        let tiles = (v + SpeculativeKernels.argmaxTile - 1) / SpeculativeKernels.argmaxTile
+        var state: UInt64 = 0xA5
+        func random() -> Float {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(state >> 40) / Float(1 << 24) * 0.5
+        }
+        var rows: [[Float16]] = []
+        var row = (0..<v).map { _ in Float16(random()) }
+        row[7000] = 0.75
+        row[300] = 0.75
+        row[9000] = 0.75
+        rows.append(row)  // across tiles: 300
+        row = (0..<v).map { _ in Float16(random()) }
+        row[4095] = 0.875
+        row[4096] = 0.875
+        rows.append(row)  // at a tile edge: 4095
+        row = (0..<v).map { _ in Float16(random()) }
+        row[5000] = 0.625
+        row[4100] = 0.625
+        rows.append(row)  // inside one tile: 4100
+        rows.append([Float16](repeating: 0.25, count: v))  // all equal: 0
+        rows.append((0..<v).map { _ in Float16(random()) })  // plain
+        func reference(_ r: [Float16]) -> UInt32 {
+            var best = 0
+            for i in 1..<r.count where Float(r[i]) > Float(r[best]) { best = i }
+            return UInt32(best)
+        }
+        let half = MemoryLayout<Float16>.stride
+        let tileVal = try #require(
+            ctx.device.makeBuffer(length: rows.count * tiles * 4, options: .storageModePrivate))
+        let tileIdx = try #require(
+            ctx.device.makeBuffer(length: rows.count * tiles * 4, options: .storageModePrivate))
+        let picks = try #require(
+            ctx.device.makeBuffer(length: rows.count * 4, options: .storageModeShared))
+        var probs: [MTLBuffer] = []
+        for r in rows {
+            let made = try #require(
+                r.withUnsafeBytes { raw in
+                    raw.baseAddress.flatMap {
+                        ctx.device.makeBuffer(
+                            bytes: $0, length: v * half, options: .storageModeShared)
+                    }
+                })
+            probs.append(made)
+        }
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        for (index, buffer) in probs.enumerated() {
+            try kernels.encodeArgmaxTiles(
+                cb, probs: buffer, v: v, row: index, tiles: tiles, tileVal: tileVal,
+                tileIdx: tileIdx)
+        }
+        try kernels.encodeArgmaxRows(
+            cb, rows: rows.count, tiles: tiles, tileVal: tileVal, tileIdx: tileIdx,
+            picks: picks)
+        cb.commitEncoded()
+        cb.waitUntilCompleted()
+        #expect(cb.error == nil)
+        let got = picks.contents().bindMemory(to: UInt32.self, capacity: rows.count)
+        #expect((0..<rows.count).map { got[$0] } == rows.map(reference))
+        #expect((0..<4).map { got[$0] } == [300, 4095, 4100, 0])
+    }
+
+    /// A verify block's picks by the rows argmax equal the sampler's own,
+    /// row by row, on logits with planted ties.
+    @Test func greedyRowsPicksEqualTheSamplers() throws {
+        let (toy, ctx, runner, session) = try Self.toySession(maxRows: 6)
+        defer { try? FileManager.default.removeItem(at: toy) }
+        let vocab = runner.cfg.vocabSize
+        var state: UInt64 = 0x51
+        for row in 0..<6 {
+            let logits = session.rowLogits[row].contents()
+                .bindMemory(to: Float16.self, capacity: vocab)
+            for i in 0..<vocab {
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                logits[i] = Float16(Float(state >> 40) / Float(1 << 24) * 8 - 4)
+            }
+            if row == 1 {
+                logits[700] = 9
+                logits[20] = 9
+            }
+            if row == 2 { for i in 0..<vocab { logits[i] = 1 } }
+            if row == 3 { logits[vocab - 1] = 12 }
+        }
+        func picks(_ byRows: Bool) throws -> [Int32] {
+            let cb = try #require(ctx.queue.makeCommandBuffer())
+            if byRows {
+                try runner.encodeSpeculativeGreedyRows(cb, session: session, rows: 6)
+            } else {
+                try runner.encodeSpeculativePicks(cb, session: session, rows: 6)
+            }
+            cb.commitEncoded()
+            cb.waitUntilCompleted()
+            #expect(cb.error == nil)
+            return byRows
+                ? runner.readSpeculativeRowPicks(session, rows: 6)
+                : runner.readSpeculativePicks(session, rows: 6)
+        }
+        let sampler = try picks(false)
+        let rows = try picks(true)
+        #expect(rows == sampler)
+        #expect(sampler[1] == 20 && sampler[2] == 0 && Int(sampler[3]) == vocab - 1)
     }
 
     @Test(
@@ -251,7 +379,8 @@ import Testing
         cpu.appendContext(second)
         #expect(gpu.contextCount == 7)
         let gpuRows2 = try gpu.readFinalRows(2)
-        let cpuRows2 = Array(cpu.draft(try runner.probeEmbeddingRows([23, mask, mask, mask]))[0..<2])
+        let cpuAll2 = cpu.draft(try runner.probeEmbeddingRows([23, mask, mask, mask]))
+        let cpuRows2 = Array(cpuAll2[0..<2])
         #expect(Self.maxDifference(gpuRows2, cpuRows2) < 0.03, "final rows, pass 2")
         Self.expectSamePicks(picks2, try runner.probeHeadTop(gpuRows2))
     }
@@ -274,7 +403,8 @@ import Testing
         #expect(evict?.maxRows == 16)
         // EVICT needs the cost table and the decode time, which may be each
         // prompt's own.
-        #expect(DFlashRunCommand.parse(["--model", "m", "--drafter", "d", "--prompts", "p"]) == nil)
+        let bare = ["--model", "m", "--drafter", "d", "--prompts", "p"]
+        #expect(DFlashRunCommand.parse(bare) == nil)
         let auto = DFlashRunCommand.parse([
             "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
             "--decode-ms", "auto", "--online-cost",
