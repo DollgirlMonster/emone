@@ -123,6 +123,22 @@ import Testing
         #expect(memcmp(untouched.contents(), shared.contents(), bytes) != 0)
     }
 
+    /// The shape rule: four rows per simdgroup only on large projections,
+    /// and an override wins for every shape.
+    @Test func kernelChoiceFollowsTheShape() {
+        typealias Kernel = DequantInt4GEMV.SharedRowsKernel
+        let pick = { (m: UInt32, n: UInt32, forced: Kernel?) in
+            DequantInt4GEMV.sharedRowsKernel(m: m, n: n, forced: forced)
+        }
+        #expect(pick(8_192, 2_048, nil) == .fourRows)
+        #expect(pick(2_048, 4_096, nil) == .fourRows)
+        #expect(pick(512, 2_048, nil) == .oneRow)
+        #expect(pick(2_048, 512, nil) == .oneRow)
+        #expect(pick(32, 2_048, nil) == .oneRow)
+        #expect(pick(8_192, 2_048, .oneRow) == .oneRow)
+        #expect(pick(32, 2_048, .fourRows) == .fourRows)
+    }
+
     /// Rows the kernels' half4 loads cannot take are refused, not misread.
     @Test(arguments: DequantInt4GEMV.SharedRowsKernel.allCases)
     func misalignedRowsAreRefused(kernel: DequantInt4GEMV.SharedRowsKernel) throws {

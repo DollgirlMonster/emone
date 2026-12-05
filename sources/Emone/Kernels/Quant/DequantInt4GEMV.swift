@@ -53,11 +53,26 @@ final class DequantInt4GEMV {
         case fourRows = "4"
     }
 
-    /// EMONE_VERIFY_ROWS_GEMV=1 selects the one-row kernel, for A/B timing;
-    /// the four-row kernel is the default.
-    static let sharedRowsKernel =
+    /// EMONE_VERIFY_ROWS_GEMV=1 or =4 runs that kernel for every shape, for
+    /// A/B timing; unset, `sharedRowsKernel(m:n:)` picks by shape.
+    static let sharedRowsKernelOverride =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_GEMV"]
-        .flatMap(SharedRowsKernel.init(rawValue:)) ?? .fourRows
+        .flatMap(SharedRowsKernel.init(rawValue:))
+
+    /// Four rows per simdgroup only where both dimensions are large. Measured
+    /// on Qwen 3.6 (M1 Max, 7a93351, 4 and 8 verify rows, 30 GDN layers): it
+    /// is faster on the large projections -- GDN qkv 6.7 against 8.1 ms at 8
+    /// rows, GDN out (2048 x 4096) 3.5 against 4.7 -- and slower on the small
+    /// ones, whose M / 32 threadgroups leave most of the GPU idle: the
+    /// shared expert (512-wide) 12.3 against 4.8, GDN a and b (32 x 2048) 3.8
+    /// against 1.1 each.
+    static func sharedRowsKernel(
+        m: UInt32, n: UInt32,
+        forced: SharedRowsKernel? = DequantInt4GEMV.sharedRowsKernelOverride
+    ) -> SharedRowsKernel {
+        if let forced { return forced }
+        return m >= 2_048 && n >= 2_048 ? .fourRows : .oneRow
+    }
 
     /// `additionalShapes` compiles extra constant-folded variants for
     /// Qwen 3.6's decode shapes. Measured: an unspecialized
@@ -242,7 +257,8 @@ final class DequantInt4GEMV {
     /// Several independent inputs through one projection with each weight
     /// row read once per `sharedRowsBlock` inputs, every output the same bits
     /// as `encode` on that input alone (see `dequant_int4_gemv_rows_simd`
-    /// and `dequant_int4_gemv_rows4_simd`; `kernel` picks one).
+    /// and `dequant_int4_gemv_rows4_simd`; `kernel` picks one, by default
+    /// `sharedRowsKernel(m:n:)`).
     /// Returns false, encoding nothing, when the rows are not laid out for
     /// the kernel's half4 loads; the caller then takes another path.
     func encodeSharedRows(
@@ -251,7 +267,7 @@ final class DequantInt4GEMV {
         scales: MTLBuffer, scalesOffset: Int = 0,
         biases: MTLBuffer, biasesOffset: Int = 0,
         x: MTLBuffer, y: MTLBuffer, rows: GEMVRows,
-        m: UInt32, n: UInt32, kernel: SharedRowsKernel = DequantInt4GEMV.sharedRowsKernel
+        m: UInt32, n: UInt32, kernel: SharedRowsKernel? = nil
     ) throws -> Bool {
         let half = MemoryLayout<Float16>.stride
         guard rows.count > 0, n % UInt32(Quantization.groupSize) == 0, weightsOffset % 2 == 0,
@@ -262,7 +278,7 @@ final class DequantInt4GEMV {
             throw MetalError.commandEncoderFailed
         }
         let shape = Shape(m: m, n: n)
-        let fourRows = kernel == .fourRows
+        let fourRows = (kernel ?? Self.sharedRowsKernel(m: m, n: n)) == .fourRows
         encoder.setComputePipelineState(
             fourRows
                 ? specializedSharedRows4Pipelines[shape] ?? sharedRows4Pipeline

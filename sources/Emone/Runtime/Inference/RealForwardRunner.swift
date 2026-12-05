@@ -1208,9 +1208,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// of the tiled QMM (`prefillSmallChunkQMM`), the two-row GEMV and the
     /// eight-tokens-per-threadgroup prefill router. Each row of those stages
     /// is then the bits decode computes for that token, where the tiled paths
-    /// sum in another order. Opt-in until measured. The projections run four
-    /// output rows per simdgroup; `EMONE_VERIFY_ROWS_GEMV=1` selects the
-    /// one-row kernel instead (`DequantInt4GEMV.SharedRowsKernel`).
+    /// sum in another order. Opt-in until measured. Projections at least
+    /// 2048 x 2048 run four output rows per simdgroup and smaller ones one
+    /// (`DequantInt4GEMV.sharedRowsKernel(m:n:)`); `EMONE_VERIFY_ROWS_GEMV=1`
+    /// or `=4` forces one kernel for all of them.
     static let verifyRows =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
     static let verifyRowsMax = 16
