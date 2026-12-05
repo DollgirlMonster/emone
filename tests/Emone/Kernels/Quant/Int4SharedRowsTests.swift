@@ -7,12 +7,14 @@ import Testing
 /// `DequantInt4GEMV.encodeSharedRows` (`EMONE_VERIFY_ROWS`) reads each weight
 /// row once for up to eight inputs. It is only worth having because every
 /// output is still the bits decode's one-input GEMV writes for that input, so
-/// it is held to that bit for bit, on both of its kernels (one and four
-/// output rows per simdgroup): one input, partial and full input blocks, two
-/// blocks, a group count with a scalar remainder, output counts that leave
-/// the four-row kernel a partial simdgroup or idle ones, strided rows, and a
-/// constant-folded shape against the constant-folded one-input pipeline, and
-/// the folded head shape against the generic one.
+/// it is held to that bit for bit, on every kernel (one and four output rows
+/// per simdgroup, and the `kr` kernel at 1, 2, 4 and 8 rows per simdgroup):
+/// one input, partial and full input blocks, two blocks (and for `kr` a full
+/// block plus a smaller remainder block), a group count with a scalar
+/// remainder, output counts that leave a multi-row kernel a partial
+/// simdgroup or idle ones, strided rows, and a constant-folded shape against
+/// the constant-folded one-input pipeline, and the folded head shape against
+/// the generic one.
 @Suite struct Int4SharedRowsTests {
 
     private struct LCG {
@@ -187,7 +189,7 @@ import Testing
     @Test func kernelChoiceFollowsTheShape() {
         typealias Kernel = DequantInt4GEMV.SharedRowsKernel
         let pick = { (m: UInt32, n: UInt32, forced: Kernel?) in
-            DequantInt4GEMV.sharedRowsKernel(m: m, n: n, forced: forced)
+            DequantInt4GEMV.sharedRowsKernel(m: m, n: n, forced: forced, krByShape: false)
         }
         #expect(pick(8_192, 2_048, nil) == .fourRows)
         #expect(pick(2_048, 4_096, nil) == .fourRows)
@@ -196,6 +198,28 @@ import Testing
         #expect(pick(32, 2_048, nil) == .oneRow)
         #expect(pick(8_192, 2_048, .oneRow) == .oneRow)
         #expect(pick(32, 2_048, .fourRows) == .fourRows)
+        #expect(pick(8_192, 2_048, .k4) == .k4)
+        let byShape = { (m: UInt32) in
+            DequantInt4GEMV.sharedRowsKernel(m: m, n: 2_048, forced: nil, krByShape: true)
+        }
+        #expect(byShape(248_320) == .k8)
+        #expect(byShape(8_192) == .k8)
+        #expect(byShape(4_096) == .k4)
+        #expect(byShape(2_048) == .k2)
+        #expect(byShape(512) == .k1)
+        #expect(byShape(32) == .k1)
+    }
+
+    /// EMONE_VERIFY_ROWS_GEMV names a kernel by its raw value.
+    @Test func kernelNamesParse() {
+        typealias Kernel = DequantInt4GEMV.SharedRowsKernel
+        #expect(Kernel(rawValue: "1") == .oneRow)
+        #expect(Kernel(rawValue: "4") == .fourRows)
+        #expect(Kernel(rawValue: "k2") == .k2)
+        #expect(Kernel(rawValue: "k8") == .k8)
+        #expect(Kernel(rawValue: "k3") == nil)
+        #expect(Kernel.k4.krRows == 4)
+        #expect(Kernel.fourRows.krRows == nil)
     }
 
     /// Rows the kernels' half4 loads cannot take are refused, not misread.

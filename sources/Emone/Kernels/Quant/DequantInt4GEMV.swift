@@ -39,25 +39,66 @@ final class DequantInt4GEMV {
     /// weight rows.
     private let sharedRows4Pipeline: MTLComputePipelineState
     private let specializedSharedRows4Pipelines: [Shape: MTLComputePipelineState]
+    /// `dequant_int4_gemv_kr_simd` pipelines, made on first use: one per
+    /// (shape, rows per simdgroup, inputs per dispatch), constant-folded on
+    /// the shapes the others are.
+    private struct KRKey: Hashable {
+        var shape: Shape
+        var rows: Int
+        var inputs: Int
+    }
+    private let context: MetalContext
+    private let foldedShapes: Set<Shape>
+    private var krPipelines: [KRKey: MTLComputePipelineState] = [:]
+    private let krLock = NSLock()
     /// Inputs per weight read (`kInt4RowsBlock` in dequant_int4.metal).
     static let sharedRowsBlock = 8
     /// Output rows per threadgroup of `dequant_int4_gemv_rows4_simd`: eight
     /// simdgroups of `kInt4RowsPerSimd` (4) rows.
     static let sharedRows4PerThreadgroup = 32
 
-    /// Which kernel `encodeSharedRows` runs. Both give every output the bits
+    /// Which kernel `encodeSharedRows` runs. All give every output the bits
     /// of the one-input decode GEMV; they differ only in how many weight rows
-    /// one simdgroup carries.
+    /// one simdgroup carries and how a block's work is ordered. `k1` ... `k8`
+    /// are `dequant_int4_gemv_kr_simd` with that many rows per simdgroup and
+    /// the inputs per dispatch fixed when its pipeline is made.
     enum SharedRowsKernel: String, CaseIterable, Sendable {
         case oneRow = "1"
         case fourRows = "4"
+        case k1, k2, k4, k8
+
+        /// Output rows per simdgroup of the `kr` kernel; nil for the others.
+        var krRows: Int? {
+            switch self {
+            case .k1: return 1
+            case .k2: return 2
+            case .k4: return 4
+            case .k8: return 8
+            case .oneRow, .fourRows: return nil
+            }
+        }
     }
 
-    /// EMONE_VERIFY_ROWS_GEMV=1 or =4 runs that kernel for every shape, for
-    /// A/B timing; unset, `sharedRowsKernel(m:n:)` picks by shape.
+    /// EMONE_VERIFY_ROWS_GEMV=1, =4 or =k1, =k2, =k4, =k8 runs that kernel
+    /// for every shape, for A/B timing; =kr runs the `kr` kernel with its
+    /// rows per simdgroup picked by shape (`krKernel(m:)`); unset,
+    /// `sharedRowsKernel(m:n:)` picks by shape.
     static let sharedRowsKernelOverride =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_GEMV"]
         .flatMap(SharedRowsKernel.init(rawValue:))
+    static let krByShape = ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_GEMV"] == "kr"
+
+    /// The `kr` kernel's rows per simdgroup for an M-row projection: as many
+    /// as keep about 128 threadgroups of eight simdgroups (four per core on
+    /// an M1 Max), from one up to eight.
+    static func krKernel(m: UInt32) -> SharedRowsKernel {
+        switch m {
+        case 8_192...: return .k8
+        case 4_096...: return .k4
+        case 2_048...: return .k2
+        default: return .k1
+        }
+    }
 
     /// Four rows per simdgroup only where both dimensions are large. Measured
     /// on Qwen 3.6 (M1 Max, 7a93351, 4 and 8 verify rows, 30 GDN layers): it
@@ -68,9 +109,11 @@ final class DequantInt4GEMV {
     /// against 1.1 each.
     static func sharedRowsKernel(
         m: UInt32, n: UInt32,
-        forced: SharedRowsKernel? = DequantInt4GEMV.sharedRowsKernelOverride
+        forced: SharedRowsKernel? = DequantInt4GEMV.sharedRowsKernelOverride,
+        krByShape: Bool = DequantInt4GEMV.krByShape
     ) -> SharedRowsKernel {
         if let forced { return forced }
+        if krByShape { return krKernel(m: m) }
         return m >= 2_048 && n >= 2_048 ? .fourRows : .oneRow
     }
 
@@ -81,6 +124,7 @@ final class DequantInt4GEMV {
         context: MetalContext,
         additionalShapes: [(m: Int, n: Int)] = []
     ) throws {
+        self.context = context
         self.pipeline = try context.pipeline(
             "dequant_int4_gemv_simd",
             constants: [],
@@ -152,6 +196,7 @@ final class DequantInt4GEMV {
         self.specializedManyXPipelines = specializedManyXPipelines
         self.specializedSharedRowsPipelines = specializedSharedRowsPipelines
         self.specializedSharedRows4Pipelines = specializedSharedRows4Pipelines
+        self.foldedShapes = Set(shapes)
     }
 
     func encode(
@@ -274,11 +319,21 @@ final class DequantInt4GEMV {
             rows.xOffset % 8 == 0, rows.xRowStride % 8 == 0,
             rows.yOffset % half == 0, rows.yRowStride % half == 0
         else { return false }
+        let chosen = kernel ?? Self.sharedRowsKernel(m: m, n: n)
+        if let rowsPerSimd = chosen.krRows {
+            try encodeSharedRowsKR(
+                commandBuffer: commandBuffer,
+                weights: weights, weightsOffset: weightsOffset,
+                scales: scales, scalesOffset: scalesOffset,
+                biases: biases, biasesOffset: biasesOffset,
+                x: x, y: y, rows: rows, m: m, n: n, rowsPerSimd: rowsPerSimd)
+            return true
+        }
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
         let shape = Shape(m: m, n: n)
-        let fourRows = (kernel ?? Self.sharedRowsKernel(m: m, n: n)) == .fourRows
+        let fourRows = chosen == .fourRows
         encoder.setComputePipelineState(
             fourRows
                 ? specializedSharedRows4Pipelines[shape] ?? sharedRows4Pipeline
@@ -308,6 +363,83 @@ final class DequantInt4GEMV {
                 width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
         encoder.releaseEncoder()
         return true
+    }
+
+    /// `encodeSharedRows` on `dequant_int4_gemv_kr_simd`: the inputs in
+    /// blocks of `sharedRowsBlock`, then the remainder as one smaller block,
+    /// each dispatch on the pipeline sized to its block. The caller has
+    /// checked the layout.
+    private func encodeSharedRowsKR(
+        commandBuffer: MTLCommandBuffer,
+        weights: MTLBuffer, weightsOffset: Int,
+        scales: MTLBuffer, scalesOffset: Int,
+        biases: MTLBuffer, biasesOffset: Int,
+        x: MTLBuffer, y: MTLBuffer, rows: GEMVRows,
+        m: UInt32, n: UInt32, rowsPerSimd: Int
+    ) throws {
+        let half = MemoryLayout<Float16>.stride
+        let block = Self.sharedRowsBlock
+        let remainder = rows.count % block
+        let runs = [(rows.count / block, block), (remainder > 0 ? 1 : 0, remainder)]
+        var done = 0
+        for (blocks, inputs) in runs where blocks > 0 {
+            let pipeline = try krPipeline(m: m, n: n, rows: rowsPerSimd, inputs: inputs)
+            guard let encoder = commandBuffer.timedComputeEncoder() else {
+                throw MetalError.commandEncoderFailed
+            }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+            encoder.setBuffer(scales, offset: scalesOffset, index: 1)
+            encoder.setBuffer(biases, offset: biasesOffset, index: 2)
+            encoder.setBuffer(x, offset: rows.xOffset + done * rows.xRowStride, index: 3)
+            encoder.setBuffer(y, offset: rows.yOffset + done * rows.yRowStride, index: 4)
+            var params = (
+                m, n, UInt32(blocks * inputs), UInt32(rows.xRowStride / half),
+                UInt32(rows.yRowStride / half)
+            )
+            encoder.setBytes(&params.0, length: 4, index: 5)
+            encoder.setBytes(&params.1, length: 4, index: 6)
+            encoder.setBytes(&params.2, length: 4, index: 7)
+            encoder.setBytes(&params.3, length: 4, index: 8)
+            encoder.setBytes(&params.4, length: 4, index: 9)
+            let outputRows = Self.rowsPerThreadgroup * rowsPerSimd
+            encoder.dispatchThreadgroups(
+                MTLSize(
+                    width: (Int(m) + outputRows - 1) / outputRows,
+                    height: blocks, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+            encoder.releaseEncoder()
+            done += blocks * inputs
+        }
+    }
+
+    /// The `kr` pipeline for this shape, rows per simdgroup and inputs per
+    /// dispatch, made once.
+    private func krPipeline(
+        m: UInt32, n: UInt32, rows: Int, inputs: Int
+    ) throws -> MTLComputePipelineState {
+        let shape = Shape(m: m, n: n)
+        let key = KRKey(shape: shape, rows: rows, inputs: inputs)
+        krLock.lock()
+        defer { krLock.unlock() }
+        if let made = krPipelines[key] { return made }
+        var constants = [
+            MetalFunctionConstant(index: 27, value: .uint32(UInt32(rows))),
+            MetalFunctionConstant(index: 28, value: .uint32(UInt32(inputs))),
+        ]
+        if foldedShapes.contains(shape) {
+            constants += [
+                MetalFunctionConstant(index: 20, value: .uint32(m)),
+                MetalFunctionConstant(index: 21, value: .uint32(n)),
+                MetalFunctionConstant(index: 22, value: .bool(true)),
+            ]
+        }
+        let made = try context.pipeline(
+            "dequant_int4_gemv_kr_simd", constants: constants,
+            maxTotalThreadsPerThreadgroup: 512)
+        krPipelines[key] = made
+        return made
     }
 
     func encodeTwoRows(

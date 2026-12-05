@@ -1221,8 +1221,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// is then the bits decode computes for that token, where the tiled paths
     /// sum in another order. Opt-in until measured. Projections at least
     /// 2048 x 2048 run four output rows per simdgroup and smaller ones one
-    /// (`DequantInt4GEMV.sharedRowsKernel(m:n:)`); `EMONE_VERIFY_ROWS_GEMV=1`
-    /// or `=4` forces one kernel for all of them. The GDN conv and recurrence
+    /// (`DequantInt4GEMV.sharedRowsKernel(m:n:)`); `EMONE_VERIFY_ROWS_GEMV=1`,
+    /// `=4` or `=k1` ... `=k8` forces one kernel for all of them, and `=kr`
+    /// the `kr` kernel sized by shape. The GDN conv and recurrence
     /// and full attention take decode's arithmetic too
     /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`), so the
     /// block's last row is the bits R decode steps produce
