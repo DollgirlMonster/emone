@@ -487,10 +487,11 @@ kernel void dequant_int4_gemv_rows4_simd(
 
 // `dequant_int4_gemv_rows4_simd` reordered and sized at pipeline creation:
 // K output rows per simdgroup (function constant 27, 1..8) and R inputs per
-// y-block (function constant 28, 1..8; the host dispatches count / R
-// y-blocks, count a multiple of R). Per 4-group block a lane first loads its
-// eight x values for each of the R inputs and sums them, then takes the K
-// weight rows one at a time: load, unpack, and the R dots into acc[row][input].
+// y-block (function constant 28, 1..8; the host dispatches ceil(count / R)
+// y-blocks, the last of which may hold fewer than R inputs). Per 4-group
+// block a lane first loads its eight x values for each of the R inputs and
+// sums them, then takes the K weight rows one at a time: load, unpack, and
+// the R dots into acc[row][input].
 // So a row's unpacked nibbles live for one row, not for the whole block, the
 // accumulators are exactly K x R, and each x value is loaded once per K rows.
 //
@@ -501,7 +502,8 @@ kernel void dequant_int4_gemv_rows4_simd(
 // every output is the bits of `dequant_int4_gemv_simd` on that input
 // (`Int4SharedRowsTests`, every K).
 //
-// Grid: x = ceil(M / (8 K)) threadgroups of eight simdgroups, y = count / R.
+// Grid: x = ceil(M / (8 K)) threadgroups of eight simdgroups,
+// y = ceil(count / R).
 constant uint FC_INT4_KR_ROWS [[function_constant(27)]];
 constant uint FC_INT4_KR_INPUTS [[function_constant(28)]];
 constant constexpr uint kInt4KRMax = 8;
@@ -532,7 +534,11 @@ kernel void dequant_int4_gemv_kr_simd(
     if (row0 >= MM) return;
     const uint nrows = min(K, MM - row0);
     const uint first = tg.y * R;
-    if (first + R > count) return;
+    if (first >= count) return;
+    // The last y-block may hold fewer than R inputs. `live` is the same for
+    // the whole threadgroup, and every loop below still stops at R first, so
+    // the loops unroll to R as before.
+    const uint live = min(R, count - first);
     device const half* x0 = x + first * xStride;
     const uint n_groups  = NN / kGroupSize;
     const uint row_bytes = NN / 2;
@@ -551,7 +557,7 @@ kernel void dequant_int4_gemv_kr_simd(
         float e[kInt4KRMax][8];
         float sum[kInt4KRMax];
         for (uint j = 0; j < kInt4KRMax; ++j) {
-            if (j >= R) break;
+            if (j >= R || j >= live) break;
             device const half* xj = x0 + j * xStride;
             const half4 xa = *((device const half4*)(xj + elem));
             const half4 xb = *((device const half4*)(xj + elem + 4u));
@@ -580,7 +586,7 @@ kernel void dequant_int4_gemv_kr_simd(
             const float q4 = float(b2 & 0x0Fu), q5 = float(b2 >> 4);
             const float q6 = float(b3 & 0x0Fu), q7 = float(b3 >> 4);
             for (uint j = 0; j < kInt4KRMax; ++j) {
-                if (j >= R) break;
+                if (j >= R || j >= live) break;
                 float dot = 0.0f;
                 dot = fma(q0, e[j][0], dot); dot = fma(q1, e[j][1], dot);
                 dot = fma(q2, e[j][2], dot); dot = fma(q3, e[j][3], dot);
@@ -596,7 +602,7 @@ kernel void dequant_int4_gemv_kr_simd(
         float v1[kInt4KRMax];
         float vsum[kInt4KRMax];
         for (uint j = 0; j < kInt4KRMax; ++j) {
-            if (j >= R) break;
+            if (j >= R || j >= live) break;
             device const half* xj = x0 + j * xStride;
             v0[j] = float(xj[g * kGroupSize + lane * 2u]);
             v1[j] = float(xj[g * kGroupSize + lane * 2u + 1u]);
@@ -611,7 +617,7 @@ kernel void dequant_int4_gemv_kr_simd(
             const float s = float(scales[uint(row) * n_groups + g]);
             const float b = float(biases[uint(row) * n_groups + g]);
             for (uint j = 0; j < kInt4KRMax; ++j) {
-                if (j >= R) break;
+                if (j >= R || j >= live) break;
                 float dot = fma(lo, v0[j], 0.0f);
                 dot = fma(hi, v1[j], dot);
                 acc[r][j] = fma(s, dot, acc[r][j]);
@@ -622,7 +628,7 @@ kernel void dequant_int4_gemv_kr_simd(
     for (uint r = 0; r < kInt4KRMax; ++r) {
         if (r >= K || r >= nrows) break;
         for (uint j = 0; j < kInt4KRMax; ++j) {
-            if (j >= R) break;
+            if (j >= R || j >= live) break;
             const float total = simd_sum(acc[r][j]);
             if (lane == 0) {
                 y[(first + j) * yStride + row0 + r] = half(total);

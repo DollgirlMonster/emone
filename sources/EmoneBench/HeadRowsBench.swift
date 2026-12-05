@@ -8,10 +8,11 @@
 //  (one and four output rows per simdgroup, the `kr` kernel with K rows per
 //  simdgroup and all the inputs in one block, and `auto`, the runtime's
 //  default: `kr` with two rows per simdgroup from 2048 rows up, else one, in
-//  blocks of at most four inputs), all constant-folded at the shape. Every
-//  output is compared bit for bit with the one-input GEMV, which is what
-//  decode runs. The GPU is kept busy for a moment before each shape so its
-//  clock has ramped, and each time is the best of three interleaved rounds.
+//  blocks of four inputs and a shorter last one, in one dispatch), all
+//  constant-folded at the shape. Every output is compared bit for bit with
+//  the one-input GEMV, which is what decode runs. The GPU is kept busy for a
+//  moment before each shape so its clock has ramped, and each time is the
+//  best of three interleaved rounds.
 //
 
 import Foundation
@@ -29,8 +30,9 @@ private struct GEMVRowsVariant {
         /// `dequant_int4_gemv_kr_simd` with this many rows per simdgroup,
         /// every input in one block.
         case kr(rowsPerSimd: Int)
-        /// The same in blocks of at most `block` inputs (pipelines keyed by
-        /// block size), as `DequantInt4GEMV.encodeSharedRows` runs it.
+        /// The same in blocks of `block` inputs and a shorter last block, in
+        /// one dispatch (pipelines keyed by block size), as
+        /// `DequantInt4GEMV.encodeSharedRows` runs it.
         case krBlocks(rowsPerSimd: Int, block: Int)
     }
     let name: String
@@ -117,33 +119,31 @@ private struct GEMVRowsData {
         case .rows(let perThreadgroup):
             // All the inputs (at most eight) in one y-block.
             encodeBlocks(
-                enc, variant.pipelines[inputs], outputRows: perThreadgroup,
-                first: 0, blocks: 1, block: inputs)
+                enc, variant.pipelines[inputs], outputRows: perThreadgroup, blocks: 1,
+                inputs: inputs)
         case .kr(let rowsPerSimd):
             encodeBlocks(
-                enc, variant.pipelines[inputs], outputRows: 8 * rowsPerSimd,
-                first: 0, blocks: 1, block: inputs)
+                enc, variant.pipelines[inputs], outputRows: 8 * rowsPerSimd, blocks: 1,
+                inputs: inputs)
         case .krBlocks(let rowsPerSimd, let block):
-            let remainder = inputs % block
+            let size = min(inputs, block)
             encodeBlocks(
-                enc, variant.pipelines[block], outputRows: 8 * rowsPerSimd,
-                first: 0, blocks: inputs / block, block: block)
-            encodeBlocks(
-                enc, variant.pipelines[remainder], outputRows: 8 * rowsPerSimd,
-                first: inputs - remainder, blocks: remainder > 0 ? 1 : 0, block: remainder)
+                enc, variant.pipelines[size], outputRows: 8 * rowsPerSimd,
+                blocks: (inputs + size - 1) / size, inputs: inputs)
         }
     }
 
-    /// `blocks` y-blocks of `block` inputs from input `first`, one dispatch.
+    /// `inputs` inputs as `blocks` y-blocks (the last may be short), one
+    /// dispatch.
     private func encodeBlocks(
         _ enc: MTLComputeCommandEncoder, _ pipeline: PSO?, outputRows: Int,
-        first: Int, blocks: Int, block: Int
+        blocks: Int, inputs: Int
     ) {
-        guard blocks > 0, let pipeline else { return }
+        guard let pipeline else { return }
         enc.setComputePipelineState(pipeline)
-        enc.setBuffer(x, offset: first * Int(n) * 2, index: 3)
-        enc.setBuffer(y, offset: first * Int(m) * 2, index: 4)
-        var count = UInt32(blocks * block)
+        enc.setBuffer(x, offset: 0, index: 3)
+        enc.setBuffer(y, offset: 0, index: 4)
+        var count = UInt32(inputs)
         var xStride = n
         var yStride = m
         enc.setBytes(&count, length: 4, index: 7)
@@ -290,10 +290,11 @@ extension EmoneBench {
                     best[key] = min(best[key] ?? .infinity, seconds)
                     guard round == 0 else { continue }
                     let produced = Data(bytes: data.y.contents(), count: inputs * rowBytes)
-                    differing[key] = (0..<inputs).filter { input in
-                        let range = (input * rowBytes)..<((input + 1) * rowBytes)
-                        return produced[range] != reference[range]
-                    }.count
+                    differing[key] =
+                        (0..<inputs).filter { input in
+                            let range = (input * rowBytes)..<((input + 1) * rowBytes)
+                            return produced[range] != reference[range]
+                        }.count
                 }
             }
         }
