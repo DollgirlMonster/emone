@@ -119,28 +119,43 @@ extension RealForwardRunner {
         guard let rowArgs = residentRowsArgBuffer, let rowActs = residentRowsActs,
             let rowLog = residentRowsRouteLog
         else { throw MetalError.bufferAllocationFailed("prefill.residentRows") }
-        for block in ResidentRowBlocks.blocks(rows: t, blockRows: MoE.maxRoutedRows) {
-            let rowBytes = D * half
-            try moe.encodeResolveResidentExperts(
-                commandBuffer: cb,
-                topKIndices: scratch.routeIDs,
-                topKIndicesOffset: block.start * k * MemoryLayout<UInt32>.stride,
-                expertAddresses: addresses,
-                routedArgBuffer: rowArgs,
-                routedArgBufferOffset: block.index * argBlockBytes,
-                routeLog: rowLog, routeLogOffset: block.index * logBlockBytes,
-                topK: UInt32(block.count * k), numExperts: UInt32(cfg.numExperts))
-            try moe.encodeRoutedRows(
-                commandBuffer: cb,
-                routedArgBuffer: rowArgs, routedArgOffset: block.index * argBlockBytes,
-                routedOffsets: routedOffsets,
-                x: scratch.routedX, xOffset: block.start * rowBytes,
-                acts: rowActs, actsOffset: block.index * actsBlockBytes,
-                routingWeights: scratch.routeWeights,
-                routingWeightsOffset: block.start * k * half,
-                residual: scratch.h1, residualOffset: block.start * rowBytes,
-                y: scratch.h2, yOffset: block.start * rowBytes,
-                rows: block.count, d: d, f: f, allResident: slots)
+        if Self.routedRowsShared, t <= RoutedRowsSharedMoE.maxRows,
+            RoutedRowsSharedMoE.accepts(
+                d: D, f: cfg.moeIntermediateSize, topK: k,
+                weightBits: model.routedExpertWeightBits, numExperts: cfg.numExperts)
+        {
+            // EMONE_MOE_ROWS_SHARED=1: the same per-row arithmetic with each
+            // picked expert's weights read once per call, not once per row.
+            try routedRowsSharedKernels().encode(
+                commandBuffer: cb, routeIDs: scratch.routeIDs,
+                routeWeights: scratch.routeWeights, x: scratch.routedX, acts: rowActs,
+                residual: scratch.h1, y: scratch.h2, expertAddresses: addresses,
+                residentBuffers: slots, offsets: routedOffsets, rows: t, topK: k, d: D,
+                f: cfg.moeIntermediateSize, numExperts: cfg.numExperts)
+        } else {
+            for block in ResidentRowBlocks.blocks(rows: t, blockRows: MoE.maxRoutedRows) {
+                let rowBytes = D * half
+                try moe.encodeResolveResidentExperts(
+                    commandBuffer: cb,
+                    topKIndices: scratch.routeIDs,
+                    topKIndicesOffset: block.start * k * MemoryLayout<UInt32>.stride,
+                    expertAddresses: addresses,
+                    routedArgBuffer: rowArgs,
+                    routedArgBufferOffset: block.index * argBlockBytes,
+                    routeLog: rowLog, routeLogOffset: block.index * logBlockBytes,
+                    topK: UInt32(block.count * k), numExperts: UInt32(cfg.numExperts))
+                try moe.encodeRoutedRows(
+                    commandBuffer: cb,
+                    routedArgBuffer: rowArgs, routedArgOffset: block.index * argBlockBytes,
+                    routedOffsets: routedOffsets,
+                    x: scratch.routedX, xOffset: block.start * rowBytes,
+                    acts: rowActs, actsOffset: block.index * actsBlockBytes,
+                    routingWeights: scratch.routeWeights,
+                    routingWeightsOffset: block.start * k * half,
+                    residual: scratch.h1, residualOffset: block.start * rowBytes,
+                    y: scratch.h2, yOffset: block.start * rowBytes,
+                    rows: block.count, d: d, f: f, allResident: slots)
+            }
         }
         try prefillSplitPoint(&cb, role: "prefill_split_routed_rows")
         // h2 already carries the shared branch, as decode's does.
@@ -194,6 +209,20 @@ extension RealForwardRunner {
     }
 
     /// The grouped stage's pipelines, built the first time a short branch takes it.
+    /// EMONE_MOE_ROWS_SHARED=1 (read once): the resident per-row routed
+    /// stage reads each picked expert once per call (`RoutedRowsSharedMoE`).
+    static let routedRowsShared =
+        ProcessInfo.processInfo.environment["EMONE_MOE_ROWS_SHARED"] == "1"
+
+    func routedRowsSharedKernels() throws -> RoutedRowsSharedMoE {
+        if let built = routedRowsSharedStorage { return built }
+        let built = try RoutedRowsSharedMoE(
+            context: ctx, siluActivation: cfg.hiddenActivation == "silu",
+            d: cfg.hiddenSize, f: cfg.moeIntermediateSize, topK: cfg.topKExperts)
+        routedRowsSharedStorage = built
+        return built
+    }
+
     func shortBranchGroupedKernels() throws -> ShortBranchGroupedMoE {
         if let built = shortBranchGroupedStorage { return built }
         let built = try ShortBranchGroupedMoE(

@@ -321,6 +321,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// (`shortBranchGroupedKernels`), so nothing outside a short branch pays
     /// for them.
     var shortBranchGroupedStorage: ShortBranchGroupedMoE?
+    var routedRowsSharedStorage: RoutedRowsSharedMoE?
     /// Set by a short branch whose row count the router sends to the grouped stage.
     var shortBranchGroupedChosen = false
     /// Rows per QMM tile the grouped stage uses for this branch.
