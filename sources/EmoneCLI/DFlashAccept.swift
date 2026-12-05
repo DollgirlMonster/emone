@@ -27,6 +27,10 @@ public enum DFlashAcceptCommand {
     public static let usage = """
         usage: EmoneCLI dflash-accept --model <install> --drafter <dir> --prompts <file>
                  [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
+                 [--verify-rows 4,8,16]
+          --verify-rows: block sizes to walk (each a verify pass of that many rows,
+          drafting rows-1 tokens, as the reference's block_size); default the
+          drafter's own block.
           --prompts: prompts separated by lines of exactly `---`; each is wrapped
           in the chat template as one user message unless --raw.
           Needs EMONE_PREFILL_ANE=off (the readout cannot follow ANE prefill).
@@ -40,6 +44,7 @@ public enum DFlashAcceptCommand {
         var raw = false
         var thinking = "off"
         var chunk: Int?
+        var verifyRows: [Int] = []
     }
 
     static func parse(_ argv: [String]) -> Options? {
@@ -62,6 +67,12 @@ public enum DFlashAcceptCommand {
             case "--thinking":
                 guard ["on", "off"].contains(value) else { return nil }; options.thinking = value
             case "--chunk": guard let v = Int(value), v >= 32 else { return nil }; options.chunk = v
+            case "--verify-rows":
+                let rows = value.split(separator: ",").compactMap { Int($0) }
+                guard !rows.isEmpty, rows.allSatisfy({ (2...64).contains($0) }) else {
+                    return nil
+                }
+                options.verifyRows = rows
             default: return nil
             }
             index += 2
@@ -196,8 +207,9 @@ public enum DFlashAcceptCommand {
         say(
             "# model \(o.model); \(prompts.count) prompts; max-new \(o.maxNew); "
                 + "thinking \(o.thinking)")
-        say("prompt\tP\tN\tagree\tpasses\ttau\taccept_hist")
-        var all: [Int] = []
+        say("prompt\trows\tP\tN\tagree\tpasses\ttau\taccept_hist")
+        let rowsList = o.verifyRows.isEmpty ? [drafter.config.blockSize] : o.verifyRows
+        var all: [Int: [Int]] = [:]
         for (index, prompt) in prompts.enumerated() {
             let ids: [Int32]
             if o.raw {
@@ -213,19 +225,25 @@ public enum DFlashAcceptCommand {
                 continue
             }
             let produced = try await measurePrompt(
-                ids, options: o, loaded: loaded, drafter: drafter, index: index, say: say)
-            all += produced
+                ids, options: o, rowsList: rowsList, loaded: loaded, drafter: drafter,
+                index: index, say: say)
+            for (rows, steps) in produced { all[rows, default: []] += steps }
         }
         guard !all.isEmpty else { return 1 }
-        let tau = Double(all.reduce(0, +)) / Double(all.count)
-        say("SUMMARY\tpasses=\(all.count)\ttau=\(f2(tau))\ttokens=\(all.reduce(0, +))")
+        for rows in rowsList {
+            let steps = all[rows] ?? []
+            let tau = Double(steps.reduce(0, +)) / Double(max(1, steps.count))
+            say(
+                "SUMMARY\trows=\(rows)\tpasses=\(steps.count)\ttau=\(f2(tau))"
+                    + "\ttokens=\(steps.reduce(0, +))")
+        }
         return 0
     }
 
     static func measurePrompt(
-        _ promptIDs: [Int32], options o: Options, loaded: Loaded, drafter: DFlashDrafterCPU,
-        index: Int, say: (String) -> Void
-    ) async throws -> [Int] {
+        _ promptIDs: [Int32], options o: Options, rowsList: [Int], loaded: Loaded,
+        drafter: DFlashDrafterCPU, index: Int, say: (String) -> Void
+    ) async throws -> [Int: [Int]] {
         let runner = loaded.runner
         let c = drafter.config
         // 1. The greedy truth.
@@ -245,9 +263,9 @@ public enum DFlashAcceptCommand {
         }
         let truth = promptIDs + generated
         let p = promptIDs.count
-        guard generated.count > c.blockSize else {
+        guard generated.count > (rowsList.max() ?? c.blockSize) else {
             say("# prompt \(index): only \(generated.count) tokens generated; skipped")
-            return []
+            return [:]
         }
 
         // 2. Features and final rows at every position, from one prefill.
@@ -277,28 +295,32 @@ public enum DFlashAcceptCommand {
         let picks = try runner.probeHeadArgmax(Array(readout.final[(p - 1)..<(truth.count - 1)]))
         let agree = zip(picks, truth[p...]).filter { $0 == $1 }.count
 
-        // 3. The DFlash walk.
-        drafter.reset()
-        drafter.appendContext(Array(features[0..<p]))
+        // 3. The DFlash walk, once per block size.
         let maskRow = try runner.probeEmbeddingRows([c.maskTokenID])[0]
         let tokenRows = try runner.probeEmbeddingRows(Array(truth[p...]))
-        let started = now()
-        let produced = try DFlashAcceptCommand.simulate(
-            truth: truth, promptCount: p, block: c.blockSize,
-            draft: { start in
-                let block =
-                    [tokenRows[start - p]] + Array(repeating: maskRow, count: c.blockSize - 1)
-                return try runner.probeHeadArgmax(drafter.draft(block))
-            },
-            commit: { range in drafter.appendContext(Array(features[range])) })
-        let seconds = Double(now() - started) / 1e9
-        var histogram = [Int](repeating: 0, count: c.blockSize + 1)
-        for step in produced { histogram[step] += 1 }
-        let tau = Double(produced.reduce(0, +)) / Double(max(1, produced.count))
-        say(
-            "\(index)\t\(p)\t\(generated.count)\t\(agree)/\(picks.count)\t\(produced.count)\t"
-                + "\(f2(tau))\t\(histogram.dropFirst().map(String.init).joined(separator: ","))"
-                + "\t(cpu drafter \(f2(seconds)) s)")
-        return produced
+        var results: [Int: [Int]] = [:]
+        for rows in rowsList {
+            drafter.reset()
+            drafter.appendContext(Array(features[0..<p]))
+            let started = now()
+            let produced = try DFlashAcceptCommand.simulate(
+                truth: truth, promptCount: p, block: rows,
+                draft: { start in
+                    let block =
+                        [tokenRows[start - p]] + Array(repeating: maskRow, count: rows - 1)
+                    return try runner.probeHeadArgmax(drafter.draft(block))
+                },
+                commit: { range in drafter.appendContext(Array(features[range])) })
+            let seconds = Double(now() - started) / 1e9
+            var histogram = [Int](repeating: 0, count: rows + 1)
+            for step in produced { histogram[step] += 1 }
+            let tau = Double(produced.reduce(0, +)) / Double(max(1, produced.count))
+            let hist = histogram.dropFirst().map(String.init).joined(separator: ",")
+            say(
+                "\(index)\t\(rows)\t\(p)\t\(generated.count)\t\(agree)/\(picks.count)\t"
+                    + "\(produced.count)\t\(f2(tau))\t\(hist)\t(cpu drafter \(f2(seconds)) s)")
+            results[rows] = produced
+        }
+        return results
     }
 }

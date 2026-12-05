@@ -16,6 +16,15 @@ final class DFlashAcceptCommandTests: XCTestCase {
         XCTAssertEqual(o?.maxNew, 128)
         XCTAssertEqual(o?.raw, true)
         XCTAssertEqual(o?.thinking, "on")
+        XCTAssertEqual(o?.verifyRows, [], "default: the drafter's own block")
+        XCTAssertEqual(
+            DFlashAcceptCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--verify-rows", "4,8,16",
+            ])?.verifyRows, [4, 8, 16])
+        XCTAssertNil(
+            DFlashAcceptCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--verify-rows", "1",
+            ]), "a block needs at least one drafted token")
         XCTAssertNil(DFlashAcceptCommand.parse(["--model", "m", "--drafter", "d"]))
         XCTAssertNil(
             DFlashAcceptCommand.parse([
