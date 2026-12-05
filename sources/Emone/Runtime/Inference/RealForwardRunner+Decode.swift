@@ -286,6 +286,12 @@ extension RealForwardRunner {
                 throw ModelError.residentBufferWrapFailed
             }
             if layersPerCB != nil { groupCB = attnCB }
+            // A speculative loop's decode step reads the drafter's features
+            // here: the residual entering layer L is layer L - 1's output.
+            if speculativeBlock?.decodeCapture == true {
+                try encodeSpeculativeDecodeCapture(
+                    commandBuffer: attnCB, layer: L, hidden: hidden)
+            }
             // The PLE block rewrites the wide residual before the attention
             // read gate sees it, so it is encoded ahead of the entry.
             try encodePLEDecode(

@@ -471,6 +471,34 @@ kernel void gdn_conv_tail_checkpoint(
         : qkv[ch];
 }
 
+// The conv tail as it stands after each of a block's first `rows` rows:
+// checkpoint row r holds the last K-1 rows of [tail ++ qkv rows 0 ... r], so a
+// speculative block that keeps rows 0 ... r restores exactly the tail decode
+// would have after those tokens. Runs before `gdn_conv_tail_update` rewrites
+// the tail. Row 0 is `gdn_conv_tail_checkpoint`'s output.
+kernel void gdn_conv_tail_rows_checkpoint(
+    device const half* tail       [[buffer(0)]],
+    device const half* qkv        [[buffer(1)]],
+    device half*       checkpoint [[buffer(2)]],   // [rows, K-1, C]
+    constant uint&     channels   [[buffer(3)]],
+    constant uint&     taps       [[buffer(4)]],
+    constant uint&     rows       [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint C = channels;
+    const uint history = taps - 1u;
+    const uint ch = gid.x;
+    const uint j = gid.y;
+    const uint r = gid.z;
+    if (ch >= C || j >= history || r >= rows) return;
+    // Tail row j after row r is virtual row (r + 1 + j) - history, where
+    // qkv row i is virtual row i and the old tail fills the rows below 0.
+    const int src = int(r) + 1 + int(j) - int(history);
+    checkpoint[(r * history + j) * C + ch] = src >= 0
+        ? qkv[uint(src) * C + ch]
+        : tail[uint(int(history) + src) * C + ch];
+}
+
 // ----------------------------------------------------------------------------
 // Per-head no-weight RMS norm over q and k slices of conv_out, with the
 // delta-rule scales folded in: q *= 1/Dk (inv_scale^2), k *= 1/sqrt(Dk).
@@ -611,6 +639,11 @@ kernel void gdn_delta_step_prefill(
     constant uint&       rowStride [[buffer(12)]], // C, conv_out elements/row
     device float*        checkpointState [[buffer(13)]],
     constant bool&       checkpointEnabled [[buffer(14)]],
+    // The state after rows 0 ..< checkpointRows, row t at float offset
+    // t * checkpointStride: row 0 alone for the MTP pair, all but the last
+    // row for a speculative block, which may keep any prefix of its rows.
+    constant uint&       checkpointRows [[buffer(15)]],
+    constant uint&       checkpointStride [[buffer(16)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tpos [[thread_position_in_threadgroup]]
 ) {
@@ -663,10 +696,11 @@ kernel void gdn_delta_step_prefill(
         }
         out = simd_sum(out);
         if (lane == 0) y[t * Hv * Dv + h * Dv + dv] = half(out);
-        if (checkpointEnabled && t == 0u) {
+        if (checkpointEnabled && t < checkpointRows) {
+            device float* crow = checkpointState + t * checkpointStride
+                + (uint(h) * Dv + dv) * Dk + lane * nPerLane;
             for (uint i = 0; i < nPerLane; ++i) {
-                checkpointState[(uint(h) * Dv + dv) * Dk
-                    + lane * nPerLane + i] = s[i];
+                crow[i] = s[i];
             }
         }
     }

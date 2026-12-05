@@ -109,6 +109,112 @@ final class PrefillFinalRowHeadInt4 {
         }
     }
 
+    /// `encodeLogits` for rows `0 ..< rows` of `hiddenBlock` into `[rows,
+    /// vocab]` FP16 logits, every row the bits `encodeLogits` writes for it:
+    /// each row normed by the same one-row kernel into `normedRows`, then the
+    /// shared-rows GEMV, which reads the head once per eight rows with the
+    /// one-row GEMV's per-row arithmetic (one dispatch per row when the rows
+    /// are not laid out for it). 4-bit heads only.
+    func encodeLogitsRows(
+        commandBuffer: MTLCommandBuffer,
+        hiddenBlock: MTLBuffer,
+        rows: Int,
+        rowStrideElements: Int,
+        normWeight: MTLBuffer,
+        normWeightOffset: Int = 0,
+        weights: MTLBuffer,
+        weightsOffset: Int = 0,
+        scales: MTLBuffer,
+        scalesOffset: Int = 0,
+        biases: MTLBuffer,
+        biasesOffset: Int = 0,
+        normedRows: MTLBuffer,
+        logits: MTLBuffer,
+        d: UInt32,
+        vocab: UInt32,
+        rmsEps: Float
+    ) throws {
+        precondition(rows > 0, "rows must be positive")
+        precondition(rowStrideElements >= Int(d), "row stride must cover d")
+        guard let int4 else {
+            preconditionFailure("encodeLogitsRows serves 4-bit heads only")
+        }
+        let halfBytes = MemoryLayout<Float16>.size
+        for row in 0..<rows {
+            try rms.encodeBF16W(
+                commandBuffer: commandBuffer,
+                x: hiddenBlock,
+                xOffset: row * rowStrideElements * halfBytes,
+                weight: normWeight,
+                weightOffset: normWeightOffset,
+                out: normedRows,
+                outOffset: row * Int(d) * halfBytes,
+                d: d,
+                eps: rmsEps)
+        }
+        let shared = try int4.encodeSharedRows(
+            commandBuffer: commandBuffer,
+            weights: weights, weightsOffset: weightsOffset,
+            scales: scales, scalesOffset: scalesOffset,
+            biases: biases, biasesOffset: biasesOffset,
+            x: normedRows, y: logits,
+            rows: GEMVRows(
+                xOffset: 0, xRowStride: Int(d) * halfBytes,
+                yOffset: 0, yRowStride: Int(vocab) * halfBytes, count: rows),
+            m: vocab, n: d)
+        if shared { return }
+        for row in 0..<rows {
+            try int4.encode(
+                commandBuffer: commandBuffer,
+                weights: weights, weightsOffset: weightsOffset,
+                scales: scales, scalesOffset: scalesOffset,
+                biases: biases, biasesOffset: biasesOffset,
+                x: normedRows, xOffset: row * Int(d) * halfBytes,
+                y: logits, yOffset: row * Int(vocab) * halfBytes,
+                m: vocab, n: d)
+        }
+    }
+
+    /// The head alone over `rows` rows already normed by the caller (a block
+    /// drafter's own final norm), weights read once per eight rows.
+    func encodeHeadRows(
+        commandBuffer: MTLCommandBuffer,
+        x: MTLBuffer, xOffset: Int = 0,
+        rows: Int,
+        weights: MTLBuffer, weightsOffset: Int = 0,
+        scales: MTLBuffer, scalesOffset: Int = 0,
+        biases: MTLBuffer, biasesOffset: Int = 0,
+        logits: MTLBuffer,
+        d: UInt32,
+        vocab: UInt32
+    ) throws {
+        guard let int4 else {
+            preconditionFailure("encodeHeadRows serves 4-bit heads only")
+        }
+        let halfBytes = MemoryLayout<Float16>.size
+        let shared = try int4.encodeSharedRows(
+            commandBuffer: commandBuffer,
+            weights: weights, weightsOffset: weightsOffset,
+            scales: scales, scalesOffset: scalesOffset,
+            biases: biases, biasesOffset: biasesOffset,
+            x: x, y: logits,
+            rows: GEMVRows(
+                xOffset: xOffset, xRowStride: Int(d) * halfBytes,
+                yOffset: 0, yRowStride: Int(vocab) * halfBytes, count: rows),
+            m: vocab, n: d)
+        if shared { return }
+        for row in 0..<rows {
+            try int4.encode(
+                commandBuffer: commandBuffer,
+                weights: weights, weightsOffset: weightsOffset,
+                scales: scales, scalesOffset: scalesOffset,
+                biases: biases, biasesOffset: biasesOffset,
+                x: x, xOffset: xOffset + row * Int(d) * halfBytes,
+                y: logits, yOffset: row * Int(vocab) * halfBytes,
+                m: vocab, n: d)
+        }
+    }
+
     func encodeLogits(
         commandBuffer: MTLCommandBuffer,
         hiddenBlock: MTLBuffer,

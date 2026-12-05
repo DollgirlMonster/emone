@@ -22,6 +22,13 @@ public final class GDNStateManager {
     private let convTailBuffers: [MTLBuffer?]
     private let speculativeStateBuffers: [MTLBuffer?]
     private let speculativeConvTailBuffers: [MTLBuffer?]
+    /// A speculative block's per-row checkpoints (`ensureBlockCheckpoints`):
+    /// per linear layer, the state and the conv tail after each of a block's
+    /// first `blockCheckpointRows` rows, one whole slot-0 state apart.
+    /// Empty until a block loop asks for them.
+    private var blockStateCheckpoints: [MTLBuffer?] = []
+    private var blockTailCheckpoints: [MTLBuffer?] = []
+    public private(set) var blockCheckpointRows = 0
 
     public let stateBytesPerLayer: Int
     public let convTailBytesPerLayer: Int
@@ -257,6 +264,75 @@ public final class GDNStateManager {
                 count: tailLength)
             segment += 1
         }
+    }
+
+    /// Allocates the per-row checkpoints a speculative block of up to
+    /// `rows + 1` rows writes: a block keeps any prefix of its rows, and the
+    /// state after its last row is the live state itself. Private storage:
+    /// only the GPU writes and reads them. About `rows` x 60 MiB on Qwen 3.6.
+    func ensureBlockCheckpoints(device: MTLDevice, rows: Int) throws {
+        guard rows > blockCheckpointRows else { return }
+        var states: [MTLBuffer?] = []
+        var tails: [MTLBuffer?] = []
+        for layer in 0..<config.numLayers {
+            guard stateBuffers[layer] != nil else {
+                states.append(nil)
+                tails.append(nil)
+                continue
+            }
+            guard
+                let state = device.makeBuffer(
+                    length: rows * stateBytesPerLayer, options: .storageModePrivate),
+                let tail = device.makeBuffer(
+                    length: rows * convTailBytesPerLayer, options: .storageModePrivate)
+            else { throw ModelError.residentBufferWrapFailed }
+            state.label = "gdn.block-state.layer\(layer)"
+            tail.label = "gdn.block-convtail.layer\(layer)"
+            states.append(state)
+            tails.append(tail)
+        }
+        blockStateCheckpoints = states
+        blockTailCheckpoints = tails
+        blockCheckpointRows = rows
+    }
+
+    func blockStateCheckpoint(layer: Int) -> MTLBuffer {
+        guard layer < blockStateCheckpoints.count, let buffer = blockStateCheckpoints[layer] else {
+            preconditionFailure("no block checkpoint for layer \(layer)")
+        }
+        return buffer
+    }
+
+    func blockTailCheckpoint(layer: Int) -> MTLBuffer {
+        guard layer < blockTailCheckpoints.count, let buffer = blockTailCheckpoints[layer] else {
+            preconditionFailure("no block checkpoint for layer \(layer)")
+        }
+        return buffer
+    }
+
+    /// Copies the checkpoint after block row `row` back into slot 0's live
+    /// state and conv tail of every linear layer.
+    func encodeBlockRestore(commandBuffer: MTLCommandBuffer, row: Int) throws {
+        guard row >= 0, row < blockCheckpointRows else {
+            throw InferenceStateSnapshotError.invalidLayout
+        }
+        guard let blit = commandBuffer.blitEncoder() else {
+            throw ModelError.residentBufferWrapFailed
+        }
+        for layer in 0..<config.numLayers {
+            guard let state = stateBuffers[layer], let tail = convTailBuffers[layer] else {
+                continue
+            }
+            blit.copy(
+                from: blockStateCheckpoint(layer: layer),
+                sourceOffset: row * stateBytesPerLayer,
+                to: state, destinationOffset: 0, size: stateBytesPerLayer)
+            blit.copy(
+                from: blockTailCheckpoint(layer: layer),
+                sourceOffset: row * convTailBytesPerLayer,
+                to: tail, destinationOffset: 0, size: convTailBytesPerLayer)
+        }
+        blit.endEncoding()
     }
 
     /// Restore the on-GPU state captured immediately after the confirmed row

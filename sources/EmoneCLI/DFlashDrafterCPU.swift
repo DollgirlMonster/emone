@@ -17,21 +17,7 @@ import Foundation
 ///   window; full layers see the whole block.
 /// - output: the final norm; the caller runs the target's LM head on it.
 final class DFlashDrafterCPU {
-    struct Config {
-        let hidden: Int
-        let layers: Int
-        let heads: Int
-        let kvHeads: Int
-        let headDim: Int
-        let intermediate: Int
-        let eps: Float
-        let ropeTheta: Double
-        let causal: [Bool]
-        let window: [Int?]
-        let targetLayerIDs: [Int]
-        let maskTokenID: Int32
-        let blockSize: Int
-    }
+    typealias Config = DFlashDrafterConfig
 
     enum Failure: Error, CustomStringConvertible {
         case config(String)
@@ -67,61 +53,7 @@ final class DFlashDrafterCPU {
     private(set) var contextCount = 0
 
     static func readConfig(_ url: URL) throws -> Config {
-        let data = try Data(contentsOf: url)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw Failure.config("not a JSON object")
-        }
-        let dflash = json["dflash_config"] as? [String: Any] ?? [:]
-        func int(_ key: String) throws -> Int {
-            if let value = dflash[key] as? Int ?? json[key] as? Int { return value }
-            throw Failure.config("missing \(key)")
-        }
-        for unsupported in ["conv_kernel_size", "selector_rank"]
-        where dflash[unsupported] != nil || json[unsupported] != nil {
-            throw Failure.config("\(unsupported) is DFlash2, which this tool does not run")
-        }
-        if let scaling = json["rope_scaling"] as? [String: Any],
-            let kind = scaling["rope_type"] as? String ?? scaling["type"] as? String,
-            kind != "default"
-        {
-            throw Failure.config("rope_scaling \(kind) is not supported")
-        }
-        let ropeParameters = json["rope_parameters"] as? [String: Any]
-        if let kind = ropeParameters?["rope_type"] as? String, kind != "default" {
-            throw Failure.config("rope_parameters.rope_type \(kind) is not supported")
-        }
-        guard
-            let theta = (json["rope_theta"] as? Double)
-                ?? (ropeParameters?["rope_theta"] as? Double)
-        else { throw Failure.config("missing rope_theta") }
-        if let partial = json["partial_rotary_factor"] as? Double, partial != 1 {
-            throw Failure.config("partial_rotary_factor \(partial) is not supported")
-        }
-        let hidden = try int("hidden_size")
-        let layers = try int("num_hidden_layers")
-        let heads = try int("num_attention_heads")
-        let headDim = (json["head_dim"] as? Int) ?? hidden / heads
-        let types =
-            json["layer_types"] as? [String]
-            ?? Array(repeating: "full_attention", count: layers)
-        guard types.count == layers else { throw Failure.config("layer_types length") }
-        let window = json["sliding_window"] as? Int
-        let isCausal = json["is_causal"] as? Bool
-        guard let ids = dflash["target_layer_ids"] as? [Int] ?? json["target_layer_ids"] as? [Int]
-        else { throw Failure.config("missing target_layer_ids") }
-        guard let mask = dflash["mask_token_id"] as? Int ?? json["mask_token_id"] as? Int else {
-            throw Failure.config("missing mask_token_id")
-        }
-        return Config(
-            hidden: hidden, layers: layers, heads: heads,
-            kvHeads: try int("num_key_value_heads"), headDim: headDim,
-            intermediate: try int("intermediate_size"),
-            eps: Float((json["rms_norm_eps"] as? Double) ?? 1e-6),
-            ropeTheta: theta,
-            causal: types.map { isCausal ?? ($0 == "sliding_attention") },
-            window: types.map { $0 == "sliding_attention" ? window : nil },
-            targetLayerIDs: ids, maskTokenID: Int32(mask),
-            blockSize: (dflash["block_size"] as? Int) ?? (json["block_size"] as? Int) ?? 16)
+        try DFlashDrafterConfig.read(url)
     }
 
     init(directory: URL) throws {

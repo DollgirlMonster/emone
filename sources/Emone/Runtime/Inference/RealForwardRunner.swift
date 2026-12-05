@@ -423,6 +423,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// Nil until the first one; disarmed outside one, so ordinary prefills
     /// are unchanged.
     var decisionReadout: DecisionReadoutCapture?
+    /// The speculative block loop's capture and checkpoint state
+    /// (`RealForwardRunner+SpeculativeBlock.swift`). Nil for every ordinary
+    /// runner, and disarmed between its calls, so other passes are unchanged.
+    var speculativeBlock: SpeculativeBlockSession?
     /// A runtime-LoRA adapter laid over this runner's prefill projections
     /// (`RealForwardRunner+LoRA.swift`, Emone-lmw.11). Nil for every
     /// ordinary runner, so their prefills are unchanged.

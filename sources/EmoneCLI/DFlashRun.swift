@@ -1,0 +1,348 @@
+import Emone
+import Foundation
+
+/// `EmoneCLI dflash-run`: real DFlash speculative decoding, timed against
+/// plain greedy decode on the same prompts, and checked token for token.
+///
+/// Per prompt:
+/// 1. Plain greedy decode (`runRawCompletion`, the server's loop): the tokens
+///    speculative decoding must reproduce, and the tok/s it must beat.
+/// 2. The speculative loop. The prompt is prefilled exactly as step 1 did,
+///    capturing the drafter's target features; then each pass drafts a block
+///    on the GPU, picks how many rows to verify (`--policy`), and either runs
+///    one decode step (one row) or verifies the block on decode's arithmetic,
+///    keeps the drafts that match the target's own picks plus the target's
+///    next token, and rolls the rest back. The kept positions' features go to
+///    the drafter's context before the next draft, in the same command buffer.
+///
+/// `match` says whether the speculative tokens equal the plain ones: the loop
+/// is lossless only if they always do. Needs `EMONE_VERIFY_ROWS=1` (verify
+/// on decode's kernels) and `EMONE_PREFILL_ANE=off`.
+public enum DFlashRunCommand {
+    public static let usage = """
+        usage: EmoneCLI dflash-run --model <install> --drafter <dir> --prompts <file>
+                 [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
+                 [--policy evict|block:<k>] [--cost 1:17,2:25,4:36,8:61,16:109]
+                 [--decode-ms 17] [--max-rows 16]
+          --policy: evict (default) verifies the prefix with the most expected
+          tokens per ms by the drafter's probabilities and --cost, one row being
+          a plain decode step at --decode-ms; block:<k> always verifies k rows.
+          --max-rows: the most rows a pass verifies (2 ... 16).
+          Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off.
+        """
+
+    enum Policy: Equatable {
+        case evict
+        case block(Int)
+    }
+
+    struct Options: Equatable {
+        var model = ""
+        var drafter = ""
+        var prompts = ""
+        var maxNew = 256
+        var raw = false
+        var thinking = "off"
+        var chunk: Int?
+        var policy = Policy.evict
+        var cost: VerifyCostTable?
+        var decodeMs: Double?
+        var maxRows = 16
+    }
+
+    static func parse(_ argv: [String]) -> Options? {
+        var o = Options()
+        var index = 0
+        while index < argv.count {
+            if argv[index] == "--raw" {
+                o.raw = true
+                index += 1
+                continue
+            }
+            guard index + 1 < argv.count else { return nil }
+            let value = argv[index + 1]
+            switch argv[index] {
+            case "--model": o.model = value
+            case "--drafter": o.drafter = value
+            case "--prompts": o.prompts = value
+            case "--max-new":
+                guard let v = Int(value), v > 0 else { return nil }; o.maxNew = v
+            case "--thinking":
+                guard ["on", "off"].contains(value) else { return nil }; o.thinking = value
+            case "--chunk": guard let v = Int(value), v >= 32 else { return nil }; o.chunk = v
+            case "--policy":
+                if value == "evict" {
+                    o.policy = .evict
+                } else if value.hasPrefix("block:"), let k = Int(value.dropFirst(6)),
+                    (2...16).contains(k)
+                {
+                    o.policy = .block(k)
+                } else {
+                    return nil
+                }
+            case "--cost":
+                guard let table = VerifyCostTable(value) else { return nil }; o.cost = table
+            case "--decode-ms":
+                guard let v = Double(value), v > 0 else { return nil }; o.decodeMs = v
+            case "--max-rows":
+                guard let v = Int(value), (2...16).contains(v) else { return nil }; o.maxRows = v
+            default: return nil
+            }
+            index += 2
+        }
+        guard !o.model.isEmpty, !o.drafter.isEmpty, !o.prompts.isEmpty else { return nil }
+        if o.policy == .evict, o.cost == nil || o.decodeMs == nil { return nil }
+        if case .block(let k) = o.policy, k > o.maxRows { o.maxRows = k }
+        return o
+    }
+
+    public static func run(
+        _ argv: [String], stdout: FileHandle = .standardOutput,
+        stderr: FileHandle = .standardError
+    ) async -> Int32 {
+        guard let options = parse(argv) else {
+            stderr.write(Data("\(usage)\n".utf8))
+            return 2
+        }
+        do {
+            return try await measure(options, say: { stdout.write(Data(($0 + "\n").utf8)) })
+        } catch {
+            stderr.write(Data("error: \(error)\n".utf8))
+            return 1
+        }
+    }
+
+    static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+    static func ms(_ nanos: UInt64) -> Double { Double(nanos) / 1e6 }
+    static func f2(_ value: Double) -> String { String(format: "%.2f", value) }
+
+    /// Rows to verify for a draft whose top picks have probabilities `probs`.
+    static func verifyRows(for probs: [Float], options o: Options) -> Int {
+        switch o.policy {
+        case .block(let k): return k
+        case .evict:
+            guard let cost = o.cost, let decodeMs = o.decodeMs else { return 1 }
+            return DFlashPolicy.evictRows(
+                probs: probs, maxRows: o.maxRows, cost: cost, decodeMs: decodeMs)
+        }
+    }
+
+    /// The first index where `a` and `b` differ, counting a missing token as
+    /// a difference; nil when they are the same.
+    static func firstDifference(_ a: [Int32], _ b: [Int32]) -> Int? {
+        for index in 0..<min(a.count, b.count) where a[index] != b[index] {
+            return index
+        }
+        return a.count == b.count ? nil : min(a.count, b.count)
+    }
+
+    /// How many drafts the target confirmed: drafts are kept while each
+    /// equals the target's pick after the row before it.
+    static func acceptedDrafts(drafts: [Int32], picks: [Int32]) -> Int {
+        var accepted = 0
+        while accepted < drafts.count, accepted < picks.count, drafts[accepted] == picks[accepted] {
+            accepted += 1
+        }
+        return accepted
+    }
+
+    struct Tally {
+        var plainTokens = 0
+        var plainNanos: UInt64 = 0
+        var specTokens = 0
+        var specNanos: UInt64 = 0
+        var passes = 0
+        var verifyPasses = 0
+        var rows = 0
+        var draftNanos: UInt64 = 0
+        var verifyNanos: UInt64 = 0
+        var commitNanos: UInt64 = 0
+        var decodeNanos: UInt64 = 0
+        var mismatches = 0
+
+        mutating func merge(_ o: Tally) {
+            plainTokens += o.plainTokens
+            plainNanos += o.plainNanos
+            specTokens += o.specTokens
+            specNanos += o.specNanos
+            passes += o.passes
+            verifyPasses += o.verifyPasses
+            rows += o.rows
+            draftNanos += o.draftNanos
+            verifyNanos += o.verifyNanos
+            commitNanos += o.commitNanos
+            decodeNanos += o.decodeNanos
+            mismatches += o.mismatches
+        }
+
+        var line: String {
+            let plainRate = Double(plainTokens) / max(1e-9, Double(plainNanos) / 1e9)
+            let specRate = Double(specTokens) / max(1e-9, Double(specNanos) / 1e9)
+            let f2 = DFlashRunCommand.f2
+            let ms = DFlashRunCommand.ms
+            let p = Double(max(1, passes))
+            return "plain_tok_s=\(f2(plainRate))\tspec_tok_s=\(f2(specRate))"
+                + "\tspeedup=\(f2(specRate / max(1e-9, plainRate)))"
+                + "\tpasses=\(passes)\ttau=\(f2(Double(specTokens) / p))"
+                + "\tmean_rows=\(f2(Double(rows) / p))"
+                + "\tdecode_steps=\(passes - verifyPasses)"
+                + "\tms_per_pass draft=\(f2(ms(draftNanos) / p))"
+                + " verify=\(f2(ms(verifyNanos) / Double(max(1, verifyPasses))))"
+                + " commit=\(f2(ms(commitNanos) / Double(max(1, verifyPasses))))"
+                + " decode=\(f2(ms(decodeNanos) / Double(max(1, passes - verifyPasses))))"
+                + "\tmismatched_prompts=\(mismatches)"
+        }
+    }
+
+    static func measure(_ o: Options, say: (String) -> Void) async throws -> Int32 {
+        let drafterURL = URL(fileURLWithPath: o.drafter)
+        let drafterConfig = try DFlashDrafterConfig.read(
+            drafterURL.appendingPathComponent("config.json"))
+        let accept = DFlashAcceptCommand.Options(
+            model: o.model, drafter: o.drafter, prompts: o.prompts, maxNew: o.maxNew,
+            raw: o.raw, thinking: o.thinking, chunk: o.chunk)
+        let maxContext = 16_384
+        let loaded = try await DFlashAcceptCommand.load(accept, maxContext: maxContext)
+        let session = try loaded.runner.makeSpeculativeBlockSession(
+            maxRows: o.maxRows, featureLayers: drafterConfig.targetLayerIDs,
+            featureRowCapacity: loaded.prefill.chunkTokens, samplingVocab: loaded.samplingVocab,
+            logitSoftcap: loaded.softcap)
+        let drafter = try DFlashDrafter(
+            directory: drafterURL, runner: loaded.runner, session: session,
+            maxContext: maxContext, samplingVocab: loaded.samplingVocab)
+        let c = drafter.config
+        say(
+            "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
+                + "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows)")
+        let text = try String(contentsOfFile: o.prompts, encoding: .utf8)
+        let prompts = DFlashAcceptCommand.splitPrompts(text)
+        guard !prompts.isEmpty else { throw DFlashRunError.noPrompts }
+        say("prompt\tP\tN\t" + "result")
+        var total = Tally()
+        for (index, prompt) in prompts.enumerated() {
+            let ids: [Int32]
+            if o.raw {
+                ids = loaded.tokenizer.encode(prompt, addBOS: true)
+            } else {
+                let rendered = try loaded.tokenizer.applyChatTemplate([
+                    GFTokenizer.Message(role: .user, content: prompt)
+                ])
+                ids = loaded.tokenizer.encode(rendered, addBOS: false)
+            }
+            guard ids.count + o.maxNew + c.blockSize + 1 < maxContext else {
+                say("# prompt \(index) skipped: \(ids.count) tokens is too long")
+                continue
+            }
+            let (tally, firstMismatch, n) = try await runPrompt(
+                ids, options: o, loaded: loaded, drafter: drafter)
+            total.merge(tally)
+            let match = firstMismatch.map { "differ_at=\($0)" } ?? "identical"
+            say("\(index)\t\(ids.count)\t\(n)\t\(tally.line)\t\(match)")
+        }
+        say("SUMMARY\t" + total.line)
+        return total.mismatches == 0 ? 0 : 3
+    }
+
+    enum DFlashRunError: Error, CustomStringConvertible {
+        case noPrompts
+        var description: String { "no prompts" }
+    }
+
+    /// One prompt's two runs, plain greedy decode then speculative, and
+    /// where (if anywhere) the speculative tokens first differ.
+    static func runPrompt(
+        _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded,
+        drafter: DFlashDrafter
+    ) async throws -> (Tally, Int?, Int) {
+        let runner = loaded.runner
+        var tally = Tally()
+
+        // 1. Plain greedy decode.
+        await runner.resetSequence(slot: 0)
+        let scratch = try RawCompletionScratch(
+            context: loaded.context, vocab: loaded.vocab, samplingVocab: loaded.samplingVocab,
+            logitSoftcap: loaded.softcap)
+        let config = GenerationConfig(
+            maxNewTokens: o.maxNew, temperature: 0, topK: nil, topP: nil, presencePenalty: 0,
+            minP: 0, repetitionPenalty: 1, seed: 0)
+        var plain: [Int32] = []
+        let plainResult = try await runRawCompletion(
+            producer: runner, tokenizer: loaded.tokenizer, promptIds: ids, config: config,
+            context: loaded.context, scratch: scratch, prefillConfig: loaded.prefill
+        ) { progress in
+            if case .token(_, let id, _) = progress { plain.append(id) }
+        }
+        tally.plainTokens = plain.count
+        tally.plainNanos = UInt64(plainResult.decodeSeconds * 1e9)
+
+        // 2. Speculative.
+        await runner.resetSequence(slot: 0)
+        drafter.reset()
+        let stops = loaded.tokenizer.stopTokenIDs
+        var next = try await runner.prefillCapturingFeatures(
+            tokens: ids[...], startPosition: 0, config: loaded.prefill
+        ) { rows in try drafter.appendContext(rows: rows) }
+        let started = now()
+        var out: [Int32] = []
+        var stopped = false
+        func emit(_ token: Int32) {
+            guard !stopped else { return }
+            if stops.contains(token) {
+                stopped = true
+                return
+            }
+            out.append(token)
+            if out.count >= o.maxNew { stopped = true }
+        }
+        emit(next)
+        var position = ids.count
+        var pendingContext = 0
+        let headRows: Int
+        switch o.policy {
+        case .block(let k): headRows = k - 1
+        case .evict: headRows = o.maxRows - 1
+        }
+        while !stopped {
+            tally.passes += 1
+            // Draft, after handing the drafter the positions the last pass kept.
+            let t0 = now()
+            let top = try drafter.appendAndDraft(
+                contextRows: pendingContext, lastToken: next, headRows: headRows)
+            tally.draftNanos += now() - t0
+            // Never verify more rows than tokens still wanted.
+            let rows = min(verifyRows(for: top.map { $0.prob }, options: o), o.maxNew - out.count)
+            tally.rows += rows
+            if rows <= 1 {
+                let t1 = now()
+                let pick = try await runner.decodeSpeculativeStep(token: next, position: position)
+                tally.decodeNanos += now() - t1
+                position += 1
+                pendingContext = 1
+                next = pick
+                emit(pick)
+                continue
+            }
+            tally.verifyPasses += 1
+            let drafts = top.prefix(rows - 1).map { $0.id }
+            let t1 = now()
+            let picks = try await runner.verifySpeculativeBlock(
+                tokens: [next] + drafts, startPosition: position, config: loaded.prefill)
+            let t2 = now()
+            let accepted = acceptedDrafts(drafts: drafts, picks: picks)
+            try await runner.commitSpeculativeBlock(
+                keepRows: accepted + 1, passRows: rows, startPosition: position)
+            tally.verifyNanos += t2 - t1
+            tally.commitNanos += now() - t2
+            position += accepted + 1
+            pendingContext = accepted + 1
+            next = picks[accepted]
+            for token in drafts.prefix(accepted) { emit(token) }
+            emit(next)
+        }
+        tally.specNanos = now() - started
+        tally.specTokens = out.count
+        let firstMismatch = firstDifference(out, plain)
+        if firstMismatch != nil { tally.mismatches = 1 }
+        return (tally, firstMismatch, plain.count)
+    }
+}

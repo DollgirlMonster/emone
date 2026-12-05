@@ -117,6 +117,9 @@ public final class MetalContext: @unchecked Sendable {
         "prefill": "Metal/Prefill",
         "rmsnorm": "Metal/Primitives",
         "rope": "Metal/Primitives",
+        // Compiled on its own, by the speculative block loop only
+        // (`moduleLibrary`), so it is not in `shaderModules`.
+        "speculative": "Metal/Speculative",
         "tensorops": "Metal/TensorCore",
         "utility": "Metal/Primitives",
     ]

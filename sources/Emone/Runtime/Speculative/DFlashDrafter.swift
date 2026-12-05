@@ -1,0 +1,513 @@
+import Foundation
+import Metal
+
+/// The DFlash block drafter on the GPU, the same computation as the CPU
+/// reference (`DFlashDrafterCPU` in the CLI), with the checkpoint's bf16
+/// weights and fp16 activations summed in fp32.
+///
+/// - Context: each committed position's target features (the residual after
+///   `targetLayerIDs`, concatenated) through `fc` and `hidden_norm`, then
+///   every layer's own `k_proj` (with `k_norm` and RoPE at the position) and
+///   `v_proj`, kept in that layer's K/V cache. Only context is cached.
+/// - A block: `[last committed token, mask x (block - 1)]` embedded with the
+///   target's table at positions `contextCount ..< contextCount + block`. Its
+///   K/V rows are written into the cache just past the context, where the next
+///   context rows overwrite them, so attention reads one contiguous run of
+///   keys. Sliding layers are causal with a window; full layers see the block.
+/// - Output: the drafter's final norm, then the target's LM head on rows
+///   `1 ... headRows`, and each row's top token with its probability.
+///
+/// Everything for one pass is encoded into one command buffer on the
+/// target's queue, which runs it in order with the target's own work.
+public final class DFlashDrafter {
+    public let config: DFlashDrafterConfig
+    public let maxContext: Int
+    public private(set) var contextCount = 0
+
+    private let runner: RealForwardRunner
+    private let session: SpeculativeBlockSession
+    private let kernels: SpeculativeKernels
+    private let device: MTLDevice
+
+    private struct Layer {
+        let inputNorm: MTLBuffer
+        let postNorm: MTLBuffer
+        let q: MTLBuffer
+        let k: MTLBuffer
+        let v: MTLBuffer
+        let o: MTLBuffer
+        let qNorm: MTLBuffer
+        let kNorm: MTLBuffer
+        let gate: MTLBuffer
+        let up: MTLBuffer
+        let down: MTLBuffer
+        /// fp16 `[maxContext + block, kvHeads * headDim]`.
+        let keys: MTLBuffer
+        let values: MTLBuffer
+    }
+
+    private let layers: [Layer]
+    private let fc: MTLBuffer
+    private let hiddenNorm: MTLBuffer
+    private let finalNorm: MTLBuffer
+
+    /// Context rows one append may carry (a prefill span).
+    private let rowCapacity: Int
+    private let x: MTLBuffer
+    private let normed: MTLBuffer
+    private let q: MTLBuffer
+    private let attended: MTLBuffer
+    private let gateRows: MTLBuffer
+    private let upRows: MTLBuffer
+    private let actRows: MTLBuffer
+    private let contextRows: MTLBuffer
+    private let contextNormed: MTLBuffer
+    private let maskRow: MTLBuffer
+    private let tokenRow: MTLBuffer
+    /// RoPE rows for a block and for a context span (separate, since one
+    /// command buffer may hold both).
+    private let blockRope: MTLBuffer
+    private let contextRope: MTLBuffer
+    private let blockLogits: MTLBuffer
+    private let topIDs: MTLBuffer
+    private let topProbs: MTLBuffer
+    private let samplingVocab: Int
+
+    public enum Failure: Error, CustomStringConvertible {
+        case shape(String)
+        public var description: String {
+            switch self { case .shape(let detail): "DFlash drafter: \(detail)" }
+        }
+    }
+
+    /// Loads the drafter in `directory` for the target behind `session`,
+    /// whose buffers (features) and kernels it shares. `samplingVocab` bounds
+    /// the draft picks to ids the tokenizer can decode.
+    public init(
+        directory: URL, runner: RealForwardRunner, session: SpeculativeBlockSession,
+        maxContext: Int, samplingVocab: Int
+    ) throws {
+        let config = try DFlashDrafterConfig.read(directory.appendingPathComponent("config.json"))
+        self.config = config
+        self.runner = runner
+        self.session = session
+        self.kernels = session.kernels
+        self.maxContext = maxContext
+        self.samplingVocab = min(samplingVocab, runner.cfg.vocabSize)
+        let device = runner.speculativeContext.device
+        self.device = device
+        guard config.hidden == runner.cfg.hiddenSize else {
+            throw Failure.shape("hidden \(config.hidden) is not the target's \(runner.cfg.hiddenSize)")
+        }
+        guard config.headDim == 128 else {
+            throw Failure.shape("head width \(config.headDim); the kernels take 128")
+        }
+        guard config.heads % config.kvHeads == 0, config.blockSize >= 2 else {
+            throw Failure.shape(
+                "heads \(config.heads) over \(config.kvHeads), block \(config.blockSize)")
+        }
+        guard config.targetLayerIDs == session.featureLayers else {
+            throw Failure.shape(
+                "target layers \(config.targetLayerIDs) are not the session's \(session.featureLayers)")
+        }
+        let h = config.hidden
+        let qDim = config.heads * config.headDim
+        let kvDim = config.kvHeads * config.headDim
+        let f = config.intermediate
+        let featureWidth = h * config.targetLayerIDs.count
+        // The linear kernel reads four inputs at a time.
+        for (name, width) in [("hidden", h), ("intermediate", f), ("features", featureWidth)]
+        where width % 4 != 0 {
+            throw Failure.shape("\(name) width \(width) is not a multiple of 4")
+        }
+
+        let file = try SafeTensorsFile(url: directory.appendingPathComponent("model.safetensors"))
+        let prefix = file.entries["model.fc.weight"] != nil ? "model." : ""
+        func weight(_ name: String, _ count: Int) throws -> MTLBuffer {
+            let entry = try file.entry(prefix + name)
+            guard entry.count == count else {
+                throw Failure.shape("\(name) has \(entry.count) values, expected \(count)")
+            }
+            guard
+                let buffer = device.makeBuffer(
+                    length: max(2, count * 2), options: .storageModeShared)
+            else { throw MetalError.bufferAllocationFailed("dflash.\(name)") }
+            buffer.label = "dflash.\(name)"
+            if entry.dtype == "BF16" {
+                let raw = try file.bytes(prefix + name)
+                guard raw.count == count * 2, let base = raw.baseAddress else {
+                    throw Failure.shape("\(name) holds \(raw.count) bytes")
+                }
+                buffer.contents().copyMemory(from: base, byteCount: count * 2)
+            } else {
+                // Round to nearest even, as torch's bf16 cast does.
+                let values = try file.floats(prefix + name)
+                let bits = buffer.contents().bindMemory(to: UInt16.self, capacity: count)
+                for i in 0..<count {
+                    let u = values[i].bitPattern
+                    bits[i] = UInt16((u &+ 0x7FFF &+ ((u >> 16) & 1)) >> 16)
+                }
+            }
+            return buffer
+        }
+        func scratch(_ bytes: Int, _ label: String, shared: Bool = false) throws -> MTLBuffer {
+            guard
+                let made = device.makeBuffer(
+                    length: max(16, bytes),
+                    options: shared ? .storageModeShared : .storageModePrivate)
+            else { throw MetalError.bufferAllocationFailed(label) }
+            made.label = "dflash.\(label)"
+            return made
+        }
+        let half = MemoryLayout<Float16>.stride
+        let cacheRows = maxContext + config.blockSize
+        fc = try weight("fc.weight", h * featureWidth)
+        hiddenNorm = try weight("hidden_norm.weight", h)
+        finalNorm = try weight("norm.weight", h)
+        layers = try (0..<config.layers).map { l in
+            let p = "layers.\(l)."
+            return Layer(
+                inputNorm: try weight(p + "input_layernorm.weight", h),
+                postNorm: try weight(p + "post_attention_layernorm.weight", h),
+                q: try weight(p + "self_attn.q_proj.weight", qDim * h),
+                k: try weight(p + "self_attn.k_proj.weight", kvDim * h),
+                v: try weight(p + "self_attn.v_proj.weight", kvDim * h),
+                o: try weight(p + "self_attn.o_proj.weight", h * qDim),
+                qNorm: try weight(p + "self_attn.q_norm.weight", config.headDim),
+                kNorm: try weight(p + "self_attn.k_norm.weight", config.headDim),
+                gate: try weight(p + "mlp.gate_proj.weight", f * h),
+                up: try weight(p + "mlp.up_proj.weight", f * h),
+                down: try weight(p + "mlp.down_proj.weight", h * f),
+                keys: try scratch(cacheRows * kvDim * half, "keys\(l)"),
+                values: try scratch(cacheRows * kvDim * half, "values\(l)"))
+        }
+        // A block's rows run the layers; a span of context rows only runs
+        // `fc`, `hidden_norm` and the K/V projections.
+        let block = config.blockSize
+        let rows = max(block, session.featureRowCapacity)
+        rowCapacity = rows
+        x = try scratch(block * h * half, "x")
+        normed = try scratch(block * h * half, "normed")
+        q = try scratch(block * qDim * half, "q")
+        attended = try scratch(block * qDim * half, "attended")
+        gateRows = try scratch(block * f * half, "gate")
+        upRows = try scratch(block * f * half, "up")
+        actRows = try scratch(block * f * half, "act")
+        contextRows = try scratch(rows * h * half, "contextRows")
+        contextNormed = try scratch(rows * h * half, "contextNormed")
+        maskRow = try scratch(h * half, "maskRow")
+        tokenRow = try scratch(h * half, "tokenRow")
+        blockRope = try scratch(
+            config.blockSize * config.headDim * 4, "blockRope", shared: true)
+        contextRope = try scratch(rows * config.headDim * 4, "contextRope", shared: true)
+        blockLogits = try scratch(
+            config.blockSize * runner.cfg.vocabSize * half, "blockLogits")
+        topIDs = try scratch(config.blockSize * 4, "topIDs", shared: true)
+        topProbs = try scratch(config.blockSize * 4, "topProbs", shared: true)
+
+        // The mask row never changes: embed it once.
+        let queue = runner.speculativeContext.queue
+        guard let cb = queue.makeCommandBuffer() else { throw MetalError.commandEncoderFailed }
+        try runner.encodeRawTokenEmbedding(
+            commandBuffer: cb, token: config.maskTokenID, out: maskRow)
+        cb.commitEncoded()
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw ModelError.commandBufferFailed(detail: "\(error)") }
+    }
+
+    /// Forgets the context (a new sequence).
+    public func reset() { contextCount = 0 }
+
+    // MARK: - Encoders
+
+    private func encodeGEMM(
+        _ cb: MTLCommandBuffer, weight: MTLBuffer, x: MTLBuffer, xOffset: Int = 0,
+        xStride: Int, y: MTLBuffer, yOffset: Int = 0, yStride: Int,
+        n: Int, k: Int, m: Int, addResidual: Bool = false
+    ) throws {
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.gemm)
+        encoder.setBuffer(weight, offset: 0, index: 0)
+        encoder.setBuffer(x, offset: xOffset, index: 1)
+        encoder.setBuffer(y, offset: yOffset, index: 2)
+        encoder.setBuffer(y, offset: yOffset, index: 3)
+        var p = (
+            UInt32(n), UInt32(k), UInt32(m), UInt32(xStride), UInt32(yStride),
+            UInt32(addResidual ? 1 : 0)
+        )
+        encoder.setBytes(&p.0, length: 4, index: 4)
+        encoder.setBytes(&p.1, length: 4, index: 5)
+        encoder.setBytes(&p.2, length: 4, index: 6)
+        encoder.setBytes(&p.3, length: 4, index: 7)
+        encoder.setBytes(&p.4, length: 4, index: 8)
+        encoder.setBytes(&p.5, length: 4, index: 9)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (n + 15) / 16, height: (m + 15) / 16, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    private func encodeNorm(
+        _ cb: MTLCommandBuffer, x: MTLBuffer, xOffset: Int = 0, weight: MTLBuffer,
+        y: MTLBuffer, rows: Int
+    ) throws {
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.rmsNorm)
+        encoder.setBuffer(x, offset: xOffset, index: 0)
+        encoder.setBuffer(weight, offset: 0, index: 1)
+        encoder.setBuffer(y, offset: 0, index: 2)
+        var d = UInt32(config.hidden)
+        var eps = config.eps
+        encoder.setBytes(&d, length: 4, index: 3)
+        encoder.setBytes(&d, length: 4, index: 4)
+        encoder.setBytes(&d, length: 4, index: 5)
+        encoder.setBytes(&eps, length: 4, index: 6)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    private func encodeHeadNormRope(
+        _ cb: MTLCommandBuffer, x: MTLBuffer, xOffset: Int, rowStride: Int, heads: Int,
+        weight: MTLBuffer, rope: MTLBuffer, rows: Int
+    ) throws {
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.headNormRope)
+        encoder.setBuffer(x, offset: xOffset, index: 0)
+        encoder.setBuffer(weight, offset: 0, index: 1)
+        encoder.setBuffer(rope, offset: 0, index: 2)
+        var p = (UInt32(heads), UInt32(rowStride))
+        var eps = config.eps
+        encoder.setBytes(&p.0, length: 4, index: 3)
+        encoder.setBytes(&p.1, length: 4, index: 4)
+        encoder.setBytes(&eps, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: heads, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    private func writeRope(_ buffer: MTLBuffer, start: Int, count: Int) {
+        let rows = config.ropeRows(start: start, count: count)
+        let out = buffer.contents().bindMemory(to: Float.self, capacity: rows.count)
+        for (i, value) in rows.enumerated() { out[i] = value }
+    }
+
+    /// Appends context for the next `rows` positions from the session's
+    /// feature rows `0 ..< rows`, on `cb`.
+    public func encodeAppendContext(_ cb: MTLCommandBuffer, rows: Int) throws {
+        guard rows > 0 else { return }
+        guard rows <= rowCapacity, rows <= session.featureRowCapacity else {
+            throw Failure.shape("\(rows) context rows exceed \(rowCapacity)")
+        }
+        guard contextCount + rows <= maxContext else {
+            throw Failure.shape("context \(contextCount + rows) exceeds \(maxContext)")
+        }
+        let h = config.hidden
+        let kvDim = config.kvHeads * config.headDim
+        let half = MemoryLayout<Float16>.stride
+        try encodeGEMM(
+            cb, weight: fc, x: session.features, xStride: session.featureWidth,
+            y: contextRows, yStride: h, n: h, k: session.featureWidth, m: rows)
+        try encodeNorm(cb, x: contextRows, weight: hiddenNorm, y: contextNormed, rows: rows)
+        writeRope(contextRope, start: contextCount, count: rows)
+        let at = contextCount * kvDim * half
+        for layer in layers {
+            try encodeGEMM(
+                cb, weight: layer.k, x: contextNormed, xStride: h,
+                y: layer.keys, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: rows)
+            try encodeHeadNormRope(
+                cb, x: layer.keys, xOffset: at, rowStride: kvDim, heads: config.kvHeads,
+                weight: layer.kNorm, rope: contextRope, rows: rows)
+            try encodeGEMM(
+                cb, weight: layer.v, x: contextNormed, xStride: h,
+                y: layer.values, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: rows)
+        }
+        contextCount += rows
+    }
+
+    /// Drafts one block after `lastToken` (the newest committed token, at
+    /// position `contextCount`), running the head on rows `1 ... headRows`.
+    /// Read the picks with `readDraft(headRows:)` once `cb` has completed.
+    public func encodeDraft(_ cb: MTLCommandBuffer, lastToken: Int32, headRows: Int) throws {
+        let block = config.blockSize
+        guard (1..<block).contains(headRows) else {
+            throw Failure.shape("head rows \(headRows) outside 1 ..< \(block)")
+        }
+        guard contextCount + block <= maxContext + block else {
+            throw Failure.shape("block past the context buffer")
+        }
+        let h = config.hidden
+        let qDim = config.heads * config.headDim
+        let kvDim = config.kvHeads * config.headDim
+        let f = config.intermediate
+        let half = MemoryLayout<Float16>.stride
+        let rowBytes = h * half
+
+        try runner.encodeRawTokenEmbedding(commandBuffer: cb, token: lastToken, out: tokenRow)
+        guard let blit = cb.blitEncoder() else { throw MetalError.commandEncoderFailed }
+        blit.copy(from: tokenRow, sourceOffset: 0, to: x, destinationOffset: 0, size: rowBytes)
+        for row in 1..<block {
+            blit.copy(
+                from: maskRow, sourceOffset: 0, to: x, destinationOffset: row * rowBytes,
+                size: rowBytes)
+        }
+        blit.endEncoding()
+        writeRope(blockRope, start: contextCount, count: block)
+        let at = contextCount * kvDim * half
+        for (l, layer) in layers.enumerated() {
+            try encodeNorm(cb, x: x, weight: layer.inputNorm, y: normed, rows: block)
+            try encodeGEMM(
+                cb, weight: layer.q, x: normed, xStride: h, y: q, yStride: qDim,
+                n: qDim, k: h, m: block)
+            try encodeHeadNormRope(
+                cb, x: q, xOffset: 0, rowStride: qDim, heads: config.heads,
+                weight: layer.qNorm, rope: blockRope, rows: block)
+            try encodeGEMM(
+                cb, weight: layer.k, x: normed, xStride: h,
+                y: layer.keys, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: block)
+            try encodeHeadNormRope(
+                cb, x: layer.keys, xOffset: at, rowStride: kvDim, heads: config.kvHeads,
+                weight: layer.kNorm, rope: blockRope, rows: block)
+            try encodeGEMM(
+                cb, weight: layer.v, x: normed, xStride: h,
+                y: layer.values, yOffset: at, yStride: kvDim, n: kvDim, k: h, m: block)
+            try encodeAttention(cb, layer: l, rows: block)
+            try encodeGEMM(
+                cb, weight: layer.o, x: attended, xStride: qDim, y: x, yStride: h,
+                n: h, k: qDim, m: block, addResidual: true)
+            try encodeNorm(cb, x: x, weight: layer.postNorm, y: normed, rows: block)
+            try encodeGEMM(
+                cb, weight: layer.gate, x: normed, xStride: h, y: gateRows, yStride: f,
+                n: f, k: h, m: block)
+            try encodeGEMM(
+                cb, weight: layer.up, x: normed, xStride: h, y: upRows, yStride: f,
+                n: f, k: h, m: block)
+            try encodeSwiGLU(cb, count: block * f)
+            try encodeGEMM(
+                cb, weight: layer.down, x: actRows, xStride: f, y: x, yStride: h,
+                n: h, k: f, m: block, addResidual: true)
+        }
+        // Rows 1 ... headRows: final norm, the target's head, top token.
+        try encodeNorm(
+            cb, x: x, xOffset: rowBytes, weight: finalNorm, y: normed, rows: headRows)
+        try runner.encodeLMHeadRows(
+            commandBuffer: cb, x: normed, rows: headRows, logits: blockLogits)
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.top1)
+        encoder.setBuffer(blockLogits, offset: 0, index: 0)
+        encoder.setBuffer(topIDs, offset: 0, index: 1)
+        encoder.setBuffer(topProbs, offset: 0, index: 2)
+        var p = (UInt32(samplingVocab), UInt32(runner.cfg.vocabSize))
+        encoder.setBytes(&p.0, length: 4, index: 3)
+        encoder.setBytes(&p.1, length: 4, index: 4)
+        let threads = min(1024, kernels.top1.maxTotalThreadsPerThreadgroup) / 32 * 32
+        encoder.dispatchThreadgroups(
+            MTLSize(width: headRows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    /// The last draft's picks for rows `1 ... headRows`, after its command
+    /// buffer completed.
+    public func readDraft(headRows: Int) -> [(id: Int32, prob: Float)] {
+        let ids = topIDs.contents().bindMemory(to: UInt32.self, capacity: headRows)
+        let probs = topProbs.contents().bindMemory(to: Float.self, capacity: headRows)
+        return (0..<headRows).map { (Int32(bitPattern: ids[$0]), probs[$0]) }
+    }
+
+    private func encodeAttention(_ cb: MTLCommandBuffer, layer l: Int, rows: Int) throws {
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        let layer = layers[l]
+        encoder.setComputePipelineState(kernels.attention)
+        encoder.setBuffer(q, offset: 0, index: 0)
+        encoder.setBuffer(layer.keys, offset: 0, index: 1)
+        encoder.setBuffer(layer.values, offset: 0, index: 2)
+        encoder.setBuffer(attended, offset: 0, index: 3)
+        var p = (
+            UInt32(config.heads), UInt32(config.kvHeads), UInt32(contextCount), UInt32(rows),
+            UInt32(config.causal[l] ? 1 : 0), UInt32(config.window[l] ?? 0)
+        )
+        var scale = 1 / Float(config.headDim).squareRoot()
+        encoder.setBytes(&p.0, length: 4, index: 4)
+        encoder.setBytes(&p.1, length: 4, index: 5)
+        encoder.setBytes(&p.2, length: 4, index: 6)
+        encoder.setBytes(&p.3, length: 4, index: 7)
+        encoder.setBytes(&p.4, length: 4, index: 8)
+        encoder.setBytes(&p.5, length: 4, index: 9)
+        encoder.setBytes(&scale, length: 4, index: 10)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: config.heads, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    private func encodeSwiGLU(_ cb: MTLCommandBuffer, count: Int) throws {
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.swiglu)
+        encoder.setBuffer(gateRows, offset: 0, index: 0)
+        encoder.setBuffer(upRows, offset: 0, index: 1)
+        encoder.setBuffer(actRows, offset: 0, index: 2)
+        var n = UInt32(count)
+        encoder.setBytes(&n, length: 4, index: 3)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (count + 255) / 256, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    // MARK: - Host conveniences (tests, tools)
+
+    /// Appends `rows` feature rows already in the session's buffer, waiting.
+    public func appendContext(rows: Int) throws {
+        try run { try encodeAppendContext($0, rows: rows) }
+    }
+
+    /// Drafts and waits; returns rows `1 ... headRows`' picks.
+    public func draft(lastToken: Int32, headRows: Int) throws -> [(id: Int32, prob: Float)] {
+        try run { try encodeDraft($0, lastToken: lastToken, headRows: headRows) }
+        return readDraft(headRows: headRows)
+    }
+
+    /// One speculative pass's drafting: appends the `contextRows` feature rows
+    /// the last pass kept, then drafts after `lastToken`, in one command
+    /// buffer, waiting once.
+    public func appendAndDraft(
+        contextRows: Int, lastToken: Int32, headRows: Int
+    ) throws -> [(id: Int32, prob: Float)] {
+        try run {
+            try encodeAppendContext($0, rows: contextRows)
+            try encodeDraft($0, lastToken: lastToken, headRows: headRows)
+        }
+        return readDraft(headRows: headRows)
+    }
+
+    /// The last draft's final-normed rows `1 ... rows` (what the head read),
+    /// widened to Float: for comparing against the CPU reference.
+    func readFinalRows(_ rows: Int) throws -> [[Float]] {
+        let h = config.hidden
+        let bytes = rows * h * MemoryLayout<Float16>.stride
+        guard let shared = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            throw MetalError.bufferAllocationFailed("dflash.readFinalRows")
+        }
+        try run { cb in
+            guard let blit = cb.blitEncoder() else { throw MetalError.commandEncoderFailed }
+            blit.copy(from: normed, sourceOffset: 0, to: shared, destinationOffset: 0, size: bytes)
+            blit.endEncoding()
+        }
+        let base = shared.contents().bindMemory(to: Float16.self, capacity: rows * h)
+        return (0..<rows).map { r in (0..<h).map { Float(base[r * h + $0]) } }
+    }
+
+    private func run(_ body: (MTLCommandBuffer) throws -> Void) throws {
+        guard let cb = runner.speculativeContext.queue.makeCommandBuffer() else {
+            throw MetalError.commandEncoderFailed
+        }
+        cb.label = "dflash.drafter"
+        try body(cb)
+        cb.commitEncoded()
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw ModelError.commandBufferFailed(detail: "\(error)") }
+    }
+}

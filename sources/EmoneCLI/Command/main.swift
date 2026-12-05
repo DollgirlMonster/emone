@@ -54,6 +54,18 @@ if rawArgv.first == "dflash-accept" {
     sem.wait()
     exit(box.code)
 }
+// `dflash-run` runs DFlash speculative decoding for real, against plain decode.
+if rawArgv.first == "dflash-run" {
+    let argv = Array(rawArgv.dropFirst())
+    let box = RunBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        box.code = await DFlashRunCommand.run(argv)
+        sem.signal()
+    }
+    sem.wait()
+    exit(box.code)
+}
 let parsedArgs: Args
 do {
     parsedArgs = try Args.parse(rawArgv)

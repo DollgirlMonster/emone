@@ -130,6 +130,10 @@ extension RealForwardRunner {
         // A verify block takes decode's conv order and sequential recurrence,
         // so each row's scan is the bits decode computes for that token.
         let decodeExact = Self.takesVerifyRows(t)
+        // A speculative block keeps any prefix of its rows, so it checkpoints
+        // the state and tail after every row but the last (whose state is
+        // the live one).
+        let blockRows = speculativeBlock?.verifyingRows == t && decodeExact && slot == 0 ? t : 0
         try gdn.encodeConvPrefill(
             commandBuffer: cb,
             tail: tail.buffer, tailOffset: tail.offset,
@@ -138,6 +142,14 @@ extension RealForwardRunner {
             convWeightOffset: Int(convW.offset),
             out: scratch.gdnConvOut,
             rows: t, decodeOrder: decodeExact)
+        if blockRows > 1 {
+            try gdn.encodeConvTailRowsCheckpoint(
+                commandBuffer: cb,
+                tail: tail.buffer, tailOffset: tail.offset,
+                qkvRows: scratch.q,
+                checkpoint: gdnState.blockTailCheckpoint(layer: L),
+                rows: blockRows - 1)
+        }
         if snapshotGDNAfterFirstToken {
             try gdn.encodeConvTailCheckpoint(
                 commandBuffer: cb,
@@ -167,8 +179,11 @@ extension RealForwardRunner {
             dtBias: dtBias.buffer,
             dtBiasOffset: Int(dtBias.offset),
             state: state.buffer, stateOffset: state.offset,
-            checkpointState: snapshotGDNAfterFirstToken
-                ? gdnState.speculativeStateBuffer(layer: L) : nil,
+            checkpointState: blockRows > 1
+                ? gdnState.blockStateCheckpoint(layer: L)
+                : snapshotGDNAfterFirstToken
+                    ? gdnState.speculativeStateBuffer(layer: L) : nil,
+            checkpointRows: blockRows > 1 ? blockRows - 1 : 1,
             y: scratch.gdnY,
             rows: t, stepwise: decodeExact)
         let gatedNormW = linNorm

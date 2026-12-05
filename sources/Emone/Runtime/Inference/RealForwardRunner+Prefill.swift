@@ -71,13 +71,13 @@ extension RealForwardRunner {
     /// and then releasing here is self-defeating, and cost one wrong
     /// conclusion already. For a row that does not wire it, this call is what
     /// makes the cache pageable through prefill (TT-008).
-    private func releasePrefillCacheWiring() {
+    func releasePrefillCacheWiring() {
         if !profile.keepExpertCacheWired {
             model.setExpertCachePinned(false)
         }
     }
 
-    private func validateChunkedPrefill(
+    func validateChunkedPrefill(
         tokens: ArraySlice<Int32>,
         startPosition: Int,
         config: PrefillRuntimeConfig,
@@ -460,6 +460,7 @@ extension RealForwardRunner {
                 !useTwoRowProjection,
                 !pairRoutedMoE,
                 preparedHidden == nil,
+                speculativeBlock?.captureBase == nil,
                 ane.eligibleChunk(
                     startPosition: startPosition,
                     tokenCount: tokens.count,
@@ -494,6 +495,10 @@ extension RealForwardRunner {
             }
             if decisionReadoutArmed {
                 try captureDecisionBlockRows(
+                    layer: L, hidden: scratch.hidden, startPosition: startPosition, tokenCount: t)
+            }
+            if speculativeBlock?.captureBase != nil {
+                try captureSpeculativeFeatures(
                     layer: L, hidden: scratch.hidden, startPosition: startPosition, tokenCount: t)
             }
         }

@@ -138,4 +138,100 @@ import Testing
         let untouched = try Self.zeroed(ctx, bytes: outBytes)
         #expect(memcmp(untouched.contents(), blockOut.contents(), outBytes) != 0)
     }
+
+    /// A speculative block keeps any prefix of its rows, so the block has to
+    /// leave, for each row but the last, the recurrent state and conv tail
+    /// that many decode steps would: the checkpoint after row r is exactly the
+    /// state after decode step r. (The last row's is the live state, which the
+    /// test above pins.)
+    @Test(arguments: [2, 3, 5, 16])
+    func blockCheckpointsMatchDecodeAfterEachRow(rows: Int) throws {
+        let ctx = try MetalContext()
+        let cfg = Self.cfg
+        let gdn = try GDN(context: ctx, config: cfg, chunkedPrefill: true)
+        let input = try Self.inputs(ctx, rows: rows)
+        let half = MemoryLayout<Float16>.stride
+        let (channels, heads, width) = (cfg.qkvDim, cfg.numVHeads, cfg.valueDim)
+        let stateBytes = input.state.count * 4
+        let tailBytes = input.tail.count * half
+        let kept = rows - 1
+
+        // Decode, copying the state and tail out after every step.
+        let decodeTail = try Self.buffer(ctx, input.tail)
+        let decodeState = try Self.buffer(ctx, input.state)
+        let convOne = try Self.zeroed(ctx, bytes: channels * half)
+        let yOne = try Self.zeroed(ctx, bytes: width * half)
+        let decodeOut = try Self.zeroed(ctx, bytes: rows * width * half)
+        let stepStates = try Self.zeroed(ctx, bytes: kept * stateBytes)
+        let stepTails = try Self.zeroed(ctx, bytes: kept * tailBytes)
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        for t in 0..<rows {
+            try gdn.encodeConvDecode(
+                commandBuffer: cb, tail: decodeTail, qkv: input.qkv, qkvOffset: t * channels * half,
+                convWeight: input.convW, convWeightOffset: 0, out: convOne)
+            try gdn.encodeQKNorm(commandBuffer: cb, convOut: convOne)
+            try gdn.encodeDeltaStepDecode(
+                commandBuffer: cb, convOut: convOne,
+                aProj: input.a, aProjOffset: t * heads * half,
+                bProj: input.b, bProjOffset: t * heads * half,
+                aLog: input.aLog, aLogOffset: 0, dtBias: input.dtBias, dtBiasOffset: 0,
+                state: decodeState, y: yOne)
+            try gdn.encodeGatedNorm(
+                commandBuffer: cb, y: yOne, z: input.z, zOffset: t * width * half,
+                weight: input.normW, weightOffset: 0, out: decodeOut, outOffset: t * width * half)
+            if t < kept {
+                let blit = try #require(cb.blitEncoder())
+                blit.copy(
+                    from: decodeState, sourceOffset: 0, to: stepStates,
+                    destinationOffset: t * stateBytes, size: stateBytes)
+                blit.copy(
+                    from: decodeTail, sourceOffset: 0, to: stepTails,
+                    destinationOffset: t * tailBytes, size: tailBytes)
+                blit.endEncoding()
+            }
+        }
+
+        // The block, with its checkpoints, in the order the prefill layer
+        // encodes them: tail checkpoints before the tail update.
+        let blockTail = try Self.buffer(ctx, input.tail)
+        let blockState = try Self.buffer(ctx, input.state)
+        let convRows = try Self.zeroed(ctx, bytes: rows * channels * half)
+        let yRows = try Self.zeroed(ctx, bytes: rows * width * half)
+        let checkpointStates = try Self.zeroed(ctx, bytes: kept * stateBytes)
+        let checkpointTails = try Self.zeroed(ctx, bytes: kept * tailBytes)
+        try gdn.encodeConvPrefill(
+            commandBuffer: cb, tail: blockTail, qkvRows: input.qkv,
+            convWeight: input.convW, convWeightOffset: 0, out: convRows,
+            rows: rows, decodeOrder: true)
+        try gdn.encodeConvTailRowsCheckpoint(
+            commandBuffer: cb, tail: blockTail, qkvRows: input.qkv,
+            checkpoint: checkpointTails, rows: kept)
+        try gdn.encodeConvTailUpdate(
+            commandBuffer: cb, tail: blockTail, qkvRows: input.qkv, rows: rows)
+        try gdn.encodeQKNorm(commandBuffer: cb, convOut: convRows, rows: rows)
+        try gdn.encodeDeltaStepPrefill(
+            commandBuffer: cb, convOut: convRows, aProj: input.a, bProj: input.b,
+            aLog: input.aLog, aLogOffset: 0, dtBias: input.dtBias, dtBiasOffset: 0,
+            state: blockState, checkpointState: checkpointStates, checkpointRows: kept,
+            y: yRows, rows: rows, stepwise: true)
+        cb.commitEncoded()
+        cb.waitUntilCompleted()
+        #expect(cb.error == nil)
+
+        for r in 0..<kept {
+            #expect(
+                memcmp(
+                    stepStates.contents() + r * stateBytes,
+                    checkpointStates.contents() + r * stateBytes, stateBytes) == 0,
+                "state after row \(r)")
+            #expect(
+                memcmp(
+                    stepTails.contents() + r * tailBytes,
+                    checkpointTails.contents() + r * tailBytes, tailBytes) == 0,
+                "conv tail after row \(r)")
+        }
+        // The live state still ends after the last row, as decode does.
+        #expect(memcmp(decodeState.contents(), blockState.contents(), stateBytes) == 0)
+        #expect(memcmp(decodeTail.contents(), blockTail.contents(), tailBytes) == 0)
+    }
 }

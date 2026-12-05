@@ -22,6 +22,8 @@ final class GDN {
     private let convRowsPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
     private let convTailCheckpointPSO: MTLComputePipelineState
+    /// `gdn_conv_tail_rows_checkpoint`: the tail after each row of a block.
+    private let convTailRowsCheckpointPSO: MTLComputePipelineState
     private let qkNormPSO: MTLComputePipelineState
     private let deltaDecodePSO: MTLComputePipelineState
     private let deltaPrefillPSO: MTLComputePipelineState
@@ -65,6 +67,7 @@ final class GDN {
         self.convRowsPSO = try context.pipeline("gdn_conv_mix_rows")
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
         self.convTailCheckpointPSO = try context.pipeline("gdn_conv_tail_checkpoint")
+        self.convTailRowsCheckpointPSO = try context.pipeline("gdn_conv_tail_rows_checkpoint")
         self.qkNormPSO = try context.pipeline(
             "gdn_qk_norm",
             constants: [
@@ -291,6 +294,39 @@ final class GDN {
         encoder.releaseEncoder()
     }
 
+    /// The conv tail after each of the first `rows` rows of `qkvRows`, row r
+    /// at `checkpoint + r * (convKernelSize - 1) * qkvDim` halves. Encode it
+    /// before `encodeConvTailUpdate`, which rewrites the tail it reads.
+    func encodeConvTailRowsCheckpoint(
+        commandBuffer: MTLCommandBuffer,
+        tail: MTLBuffer, tailOffset: Int = 0,
+        qkvRows: MTLBuffer,
+        checkpoint: MTLBuffer, checkpointOffset: Int = 0,
+        rows: Int
+    ) throws {
+        guard rows > 0 else { return }
+        guard let encoder = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        encoder.setComputePipelineState(convTailRowsCheckpointPSO)
+        encoder.setBuffer(tail, offset: tailOffset, index: 0)
+        encoder.setBuffer(qkvRows, offset: 0, index: 1)
+        encoder.setBuffer(checkpoint, offset: checkpointOffset, index: 2)
+        var channels = UInt32(config.qkvDim)
+        var taps = UInt32(config.convKernelSize)
+        var rowCount = UInt32(rows)
+        encoder.setBytes(&channels, length: MemoryLayout<UInt32>.size, index: 3)
+        encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 4)
+        encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 5)
+        let width = 256
+        encoder.dispatchThreadgroups(
+            MTLSize(
+                width: (config.qkvDim + width - 1) / width,
+                height: config.convKernelSize - 1, depth: rows),
+            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
     /// Per-head no-weight RMS norm over the q and k slices of `convOut`,
     /// in place, with the delta-rule scales folded in. `rows` > 1 for prefill.
     func encodeQKNorm(
@@ -367,6 +403,7 @@ final class GDN {
         state: MTLBuffer, stateOffset: Int = 0,
         checkpointState: MTLBuffer? = nil,
         checkpointStateOffset: Int = 0,
+        checkpointRows: Int = 1,
         y: MTLBuffer, yOffset: Int = 0,
         rows: Int,
         stepwise: Bool = false
@@ -418,6 +455,13 @@ final class GDN {
         }
         var checkpointEnabled = checkpointState != nil
         encoder.setBytes(&checkpointEnabled, length: MemoryLayout<Bool>.size, index: 14)
+        // `checkpointRows` states after rows 0 ..< checkpointRows, each a whole
+        // [Hv, Dv, Dk] state apart (the MTP pair keeps only row 0).
+        var checkpointRowCount = UInt32(checkpointState == nil ? 0 : checkpointRows)
+        var checkpointStride = UInt32(
+            config.numVHeads * config.valueHeadDim * config.keyHeadDim)
+        encoder.setBytes(&checkpointRowCount, length: MemoryLayout<UInt32>.size, index: 15)
+        encoder.setBytes(&checkpointStride, length: MemoryLayout<UInt32>.size, index: 16)
         encoder.dispatchThreadgroups(
             MTLSize(
                 width: config.numVHeads,
