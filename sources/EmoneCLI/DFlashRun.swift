@@ -159,6 +159,8 @@ public enum DFlashRunCommand {
         var commitNanos: UInt64 = 0
         var decodeNanos: UInt64 = 0
         var mismatches = 0
+        /// Verify blocks refused because they could not run exactly.
+        var inexactFallbacks = 0
 
         mutating func merge(_ o: Tally) {
             plainTokens += o.plainTokens
@@ -173,6 +175,7 @@ public enum DFlashRunCommand {
             commitNanos += o.commitNanos
             decodeNanos += o.decodeNanos
             mismatches += o.mismatches
+            inexactFallbacks += o.inexactFallbacks
         }
 
         var line: String {
@@ -190,7 +193,7 @@ public enum DFlashRunCommand {
                 + " verify=\(f2(ms(verifyNanos) / Double(max(1, verifyPasses))))"
                 + " commit=\(f2(ms(commitNanos) / Double(max(1, verifyPasses))))"
                 + " decode=\(f2(ms(decodeNanos) / Double(max(1, passes - verifyPasses))))"
-                + "\tmismatched_prompts=\(mismatches)"
+                + "\tinexact_fallbacks=\(inexactFallbacks)\tmismatched_prompts=\(mismatches)"
         }
     }
 
@@ -214,6 +217,17 @@ public enum DFlashRunCommand {
         say(
             "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
                 + "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows)")
+        // A verify block is decode's arithmetic only on the resident expert
+        // path, so every routed expert is read in before anything is timed
+        // (and plain decode then runs warm too).
+        let warmStarted = now()
+        let warmedBefore = loaded.runner.totalResidentWarmedExperts
+        await loaded.runner.warmResidentExpertsWhileIdle()
+        let ready = try await loaded.runner.speculativeVerifyReady(rows: 2)
+        say(
+            "# warm: \(loaded.runner.totalResidentWarmedExperts &- warmedBefore) experts read in "
+                + "\(f2(ms(now() - warmStarted) / 1000)) s; every expert resident: \(ready)")
+        guard ready else { throw DFlashRunError.notResident }
         let text = try String(contentsOfFile: o.prompts, encoding: .utf8)
         let prompts = DFlashAcceptCommand.splitPrompts(text)
         guard !prompts.isEmpty else { throw DFlashRunError.noPrompts }
@@ -245,7 +259,16 @@ public enum DFlashRunCommand {
 
     enum DFlashRunError: Error, CustomStringConvertible {
         case noPrompts
-        var description: String { "no prompts" }
+        case notResident
+        var description: String {
+            switch self {
+            case .noPrompts: "no prompts"
+            case .notResident:
+                "the routed experts are not all resident after the warm (is the expert cache "
+                    + "smaller than the model, or EMONE_DECODE_RESIDENT=0?), so no verify "
+                    + "block could run on decode's arithmetic"
+            }
+        }
     }
 
     /// One prompt's two runs, plain greedy decode then speculative, and
@@ -312,10 +335,20 @@ public enum DFlashRunCommand {
             // Never verify more rows than tokens still wanted.
             let rows = min(verifyRows(for: top.map { $0.prob }, options: o), o.maxNew - out.count)
             tally.rows += rows
-            if rows <= 1 {
-                let t1 = now()
+            let drafts = top.prefix(rows - 1).map { $0.id }
+            let t1 = now()
+            var verified: [Int32]?
+            if rows > 1 {
+                verified = try await runner.verifySpeculativeBlock(
+                    tokens: [next] + drafts, startPosition: position, config: loaded.prefill)
+                if verified == nil { tally.inexactFallbacks += 1 }
+            }
+            guard let picks = verified else {
+                // One row, or a block that could not run exactly: a plain
+                // decode step, which is decode's by definition.
+                let stepStarted = now()
                 let pick = try await runner.decodeSpeculativeStep(token: next, position: position)
-                tally.decodeNanos += now() - t1
+                tally.decodeNanos += now() - stepStarted
                 position += 1
                 pendingContext = 1
                 next = pick
@@ -323,10 +356,6 @@ public enum DFlashRunCommand {
                 continue
             }
             tally.verifyPasses += 1
-            let drafts = top.prefix(rows - 1).map { $0.id }
-            let t1 = now()
-            let picks = try await runner.verifySpeculativeBlock(
-                tokens: [next] + drafts, startPosition: position, config: loaded.prefill)
             let t2 = now()
             let accepted = acceptedDrafts(drafts: drafts, picks: picks)
             try await runner.commitSpeculativeBlock(

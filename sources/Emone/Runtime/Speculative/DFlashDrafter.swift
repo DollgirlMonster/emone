@@ -115,10 +115,10 @@ public final class DFlashDrafter {
         let kvDim = config.kvHeads * config.headDim
         let f = config.intermediate
         let featureWidth = h * config.targetLayerIDs.count
-        // The linear kernel reads four inputs at a time.
+        // The linear kernel steps through its inputs 32 at a time.
         for (name, width) in [("hidden", h), ("intermediate", f), ("features", featureWidth)]
-        where width % 4 != 0 {
-            throw Failure.shape("\(name) width \(width) is not a multiple of 4")
+        where width % 32 != 0 {
+            throw Failure.shape("\(name) width \(width) is not a multiple of 32")
         }
 
         let file = try SafeTensorsFile(url: directory.appendingPathComponent("model.safetensors"))
@@ -241,9 +241,10 @@ public final class DFlashDrafter {
         encoder.setBytes(&p.3, length: 4, index: 7)
         encoder.setBytes(&p.4, length: 4, index: 8)
         encoder.setBytes(&p.5, length: 4, index: 9)
+        // 16 x 64 tiles of Y, four simdgroups each.
         encoder.dispatchThreadgroups(
-            MTLSize(width: (n + 15) / 16, height: (m + 15) / 16, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            MTLSize(width: (n + 63) / 64, height: (m + 15) / 16, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         encoder.releaseEncoder()
     }
 

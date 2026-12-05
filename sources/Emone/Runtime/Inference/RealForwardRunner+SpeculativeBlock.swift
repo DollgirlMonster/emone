@@ -98,6 +98,9 @@ public final class SpeculativeBlockSession: @unchecked Sendable {
     let picks: [MTLBuffer]
     let normedRows: MTLBuffer
     let sampler: Sampler
+    /// The drafter's head: the prefill's tiled QMM over the target's head,
+    /// reading it once for all of a block's rows (a draft need not be exact).
+    let draftHead: PrefillAffineSimdgroupQMM
 
     /// Rows of the verify chunk in flight (0 outside one): the GDN layers
     /// checkpoint every row of a chunk this wide.
@@ -150,6 +153,7 @@ public final class SpeculativeBlockSession: @unchecked Sendable {
             vocab: RawCompletionScratch.samplingVocabulary(
                 head: cfg.vocabSize, tokenizer: samplingVocab),
             logitSoftcap: logitSoftcap)
+        draftHead = try PrefillAffineSimdgroupQMM(context: runner.ctx)
     }
 }
 
@@ -291,14 +295,43 @@ extension RealForwardRunner {
         return readSpeculativePicks(session, rows: 1)[0]
     }
 
+    /// Whether a verify of `rows` rows can run on decode's exact arithmetic
+    /// now: the verify-rows kernels take it, and every routed expert is
+    /// resident. A chunk that is not takes the streamed expert tiles, which
+    /// round differently from decode, so a pick there may not be decode's.
+    /// Call under the step gate: it refreshes the resident address tables,
+    /// and starts filling the cache when it is not full yet.
+    private func speculativeVerifyIsExact(rows: Int) throws -> Bool {
+        guard Self.takesVerifyRows(rows), residentPrefillRefusal(tokenCount: rows) == nil
+        else { return false }
+        return try prepareResidentDecode(warm: true)
+    }
+
+    /// Whether every routed expert is resident, so verify passes are exact.
+    public func speculativeVerifyReady(rows: Int) async throws -> Bool {
+        try await forwardStepGate.acquire()
+        do {
+            let ready = try speculativeVerifyIsExact(rows: rows)
+            await forwardStepGate.release()
+            return ready
+        } catch {
+            await forwardStepGate.release()
+            throw error
+        }
+    }
+
     /// Verifies `tokens` (the last committed token, then the drafts) at
     /// `startPosition`: returns each row's greedy pick, as decode would make
     /// it after that row. Features land in rows `0 ..< tokens.count`. The KV
     /// cursor ends past the whole block; `commitSpeculativeBlock` keeps a
     /// prefix and rolls the rest back.
+    ///
+    /// Returns nil, having run nothing, when the block could not run on
+    /// decode's exact arithmetic (`speculativeVerifyIsExact`): the caller
+    /// takes a plain decode step instead, so the output stays decode's.
     public func verifySpeculativeBlock(
         tokens: [Int32], startPosition: Int, config: PrefillRuntimeConfig
-    ) async throws -> [Int32] {
+    ) async throws -> [Int32]? {
         guard let session = speculativeBlock else {
             throw SpeculativeBlockError.unsupported("no session")
         }
@@ -307,6 +340,15 @@ extension RealForwardRunner {
             throw SpeculativeBlockError.unsupported("\(rows) rows, session allows 2 ... \(session.maxRows)")
         }
         try await forwardStepGate.acquire()
+        do {
+            guard try speculativeVerifyIsExact(rows: rows) else {
+                await forwardStepGate.release()
+                return nil
+            }
+        } catch {
+            await forwardStepGate.release()
+            throw error
+        }
         forwardActivityCount &+= 1
         session.verifyingRows = rows
         session.captureBase = startPosition
@@ -327,7 +369,14 @@ extension RealForwardRunner {
                     tokens: tokens[...], startPosition: startPosition, outputMode: .logits,
                     logits: session.headLogits, scratch: scratch, config: config,
                     writeFinalHead: false)
+                // The check above makes this hold; a block that still took
+                // the streamed tiles would not be decode's, so it is dropped.
+                guard residentPrefillChunk else {
+                    throw SpeculativeBlockError.unsupported(
+                        "the verify block left the resident (exact) path")
+                }
             } catch {
+                try? awaitSpeculativeCapture(session)
                 reset()
                 throw error
             }
@@ -471,12 +520,27 @@ extension RealForwardRunner {
     }
 
     /// The target's LM head over `rows` rows the drafter has already normed,
-    /// into `[rows, vocabSize]` FP16 logits.
+    /// into `[rows, vocabSize]` FP16 logits. A draft needs no decode-exact
+    /// head, so this takes the prefill's tiled QMM, which reads the head once
+    /// for all the rows, where it serves; the exact rows GEMV otherwise.
     func encodeLMHeadRows(
         commandBuffer: MTLCommandBuffer, x: MTLBuffer, xOffset: Int = 0, rows: Int,
         logits: MTLBuffer
     ) throws {
         let lm = try model.lmHead()
+        let bits = model.lmHeadWeightBits
+        if rows >= 2, let qmm = speculativeBlock?.draftHead,
+            qmm.accepts(bits: bits, n: cfg.vocabSize, k: cfg.hiddenSize)
+        {
+            try qmm.encode(
+                commandBuffer: commandBuffer,
+                weights: lm.buffer, weightsOffset: Int(lm.offset),
+                scales: lm.buffer, scalesOffset: Int(lm.scaleOffset),
+                biases: lm.buffer, biasesOffset: Int(lm.biasOffset),
+                x: x, xOffset: xOffset, y: logits,
+                t: rows, n: cfg.vocabSize, k: cfg.hiddenSize, bits: bits)
+            return
+        }
         try prefillFinalRowHead.encodeHeadRows(
             commandBuffer: commandBuffer, x: x, xOffset: xOffset, rows: rows,
             weights: lm.buffer, weightsOffset: Int(lm.offset),

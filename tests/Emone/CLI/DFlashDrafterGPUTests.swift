@@ -109,6 +109,19 @@ import Testing
         #expect(cb.error == nil)
     }
 
+    private static func expectSamePicks(
+        _ picks: [(id: Int32, prob: Float)], _ head: [(id: Int32, prob: Float)]
+    ) {
+        #expect(picks.count == head.count)
+        for (pick, top) in zip(picks, head) {
+            #expect(abs(pick.prob - top.prob) < 5e-3, "pick \(pick) against \(top)")
+            if pick.id != top.id {
+                // Only a near-tie may differ.
+                #expect(abs(pick.prob - top.prob) < 1e-3, "pick \(pick) against \(top)")
+            }
+        }
+    }
+
     private static func maxDifference(_ a: [[Float]], _ b: [[Float]]) -> Float {
         var worst: Float = 0
         for (x, y) in zip(a, b) {
@@ -136,6 +149,9 @@ import Testing
         let session = try SpeculativeBlockSession(
             runner: runner, maxRows: 4, featureLayers: Self.featureLayers,
             featureRowCapacity: 8, samplingVocab: vocab, logitSoftcap: 0)
+        // Armed as `makeSpeculativeBlockSession` arms it (which also needs
+        // EMONE_VERIFY_ROWS), so the draft head takes the tiled QMM.
+        runner.speculativeBlock = session
         let gpu = try DFlashDrafter(
             directory: drafterDir, runner: runner, session: session, maxContext: 64,
             samplingVocab: vocab)
@@ -153,12 +169,11 @@ import Testing
         #expect(cpuRows.count == 3)
         #expect(gpuRows.allSatisfy { row in row.contains { $0 != 0 } })
         #expect(Self.maxDifference(gpuRows, cpuRows) < 0.03, "final rows, pass 1")
-        // The picks are the target head's own argmax of the GPU's rows.
+        // The picks are the target head's argmax of the GPU's rows. The draft
+        // head is the tiled QMM, which rounds differently from the probe's
+        // GEMV, so a pick may differ only on a near-tie.
         let head = try runner.probeHeadTop(gpuRows)
-        #expect(picks.map(\.id) == head.map(\.id))
-        for (pick, top) in zip(picks, head) {
-            #expect(abs(pick.prob - top.prob) < 1e-3)
-        }
+        Self.expectSamePicks(picks, head)
 
         // Pass 2: two more positions kept, drafted in one command buffer. The
         // block's own K/V rows from pass 1 must not leak into the context.
@@ -170,8 +185,7 @@ import Testing
         let gpuRows2 = try gpu.readFinalRows(2)
         let cpuRows2 = Array(cpu.draft(try runner.probeEmbeddingRows([23, mask, mask, mask]))[0..<2])
         #expect(Self.maxDifference(gpuRows2, cpuRows2) < 0.03, "final rows, pass 2")
-        let head2 = try runner.probeHeadTop(gpuRows2)
-        #expect(picks2.map(\.id) == head2.map(\.id))
+        Self.expectSamePicks(picks2, try runner.probeHeadTop(gpuRows2))
     }
 }
 

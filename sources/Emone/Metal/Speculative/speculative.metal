@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // Speculative block decoding (DFlash): the target-side feature capture and
@@ -33,15 +34,19 @@ kernel void spec_capture_rows(
 
 // ----------------------------------------------------------------------------
 // The drafter's linear layers: Y[M, N] = X[M, K] * W[N, K]^T (+ R), with W the
-// checkpoint's own bf16, X and Y fp16, every product and sum in fp32. One
-// simdgroup carries two output columns for up to 16 input rows, so each
-// weight is read once per 16 rows; eight simdgroups per threadgroup. Lanes
-// take four adjacent k at a time, so K (and each row stride) must be a
-// multiple of 4.
+// checkpoint's own bf16, X and Y fp16, products and sums in fp32 on the
+// simdgroup matrix units. A threadgroup of four simdgroups owns a 16 x 64
+// tile of Y: each K step stages X[16, 32] and W[64, 32] in threadgroup memory
+// (as float), and each simdgroup multiplies its 16 x 16 quarter from there, so
+// every weight is read from memory once per 16 rows of X. K must be a multiple
+// of 32 and each row stride of X a multiple of 4; M and N may be anything.
 // ----------------------------------------------------------------------------
-constant constexpr uint kDraftRowsPerTile = 16;
-constant constexpr uint kDraftColsPerSimd = 2;
-constant constexpr uint kDraftSimdsPerGroup = 8;
+constant constexpr uint kGemmTileM = 16;
+constant constexpr uint kGemmTileN = 64;
+constant constexpr uint kGemmTileK = 32;
+constant constexpr uint kGemmLdk = kGemmTileK + 4;   // padded staging row
+constant constexpr uint kGemmLdc = kGemmTileN + 4;
+constant constexpr uint kGemmThreads = 128;
 
 static inline float4 dflash_bf16x4(device const ushort* p) {
     const ushort4 u = *reinterpret_cast<device const ushort4*>(p);
@@ -62,49 +67,79 @@ kernel void dflash_gemm_bf16(
     constant uint&       yStride [[buffer(8)]],
     constant uint&       addResidual [[buffer(9)]],
     uint2 tg   [[threadgroup_position_in_grid]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]]
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint n0 = (tg.x * kDraftSimdsPerGroup + sg) * kDraftColsPerSimd;
-    if (n0 >= N) return;
-    const bool hasSecond = n0 + 1 < N;
-    const uint m0 = tg.y * kDraftRowsPerTile;
-    const uint rows = min(kDraftRowsPerTile, M - m0);
-    device const ushort* w0 = W + n0 * K;
-    device const ushort* w1 = W + (hasSecond ? n0 + 1 : n0) * K;
-    device const half* x0 = X + m0 * xStride;
+    threadgroup float xs[kGemmTileM * kGemmLdk];
+    threadgroup float ws[kGemmTileN * kGemmLdk];
+    const uint n0 = tg.x * kGemmTileN;
+    const uint m0 = tg.y * kGemmTileM;
 
-    float a0[kDraftRowsPerTile];
-    float a1[kDraftRowsPerTile];
-    for (uint m = 0; m < kDraftRowsPerTile; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint k = lane * 4u; k < K; k += 128u) {
-        const float4 u = dflash_bf16x4(w0 + k);
-        const float4 v = dflash_bf16x4(w1 + k);
-        for (uint m = 0; m < kDraftRowsPerTile; ++m) {
-            if (m < rows) {
-                const float4 x = float4(
-                    *reinterpret_cast<device const half4*>(x0 + m * xStride + k));
-                a0[m] += dot(u, x);
-                a1[m] += dot(v, x);
-            }
+    // Staging assignments: X is 16 x 32 (four values a thread), W 64 x 32
+    // (sixteen a thread). Rows past M or N stage zeros.
+    const uint xr = tid / 8u;
+    const uint xc = (tid % 8u) * 4u;
+    const uint wr = tid / 2u;
+    const uint wc = (tid % 2u) * 16u;
+    const bool xLive = m0 + xr < M;
+    const bool wLive = n0 + wr < N;
+    device const half* xRow = X + (xLive ? (m0 + xr) * xStride : 0u);
+    device const ushort* wRow = W + (wLive ? (n0 + wr) * K : 0u);
+
+    for (uint k0 = 0; k0 < K; k0 += kGemmTileK) {
+        const float4 xv = xLive
+            ? float4(*reinterpret_cast<device const half4*>(xRow + k0 + xc))
+            : float4(0.0f);
+        threadgroup float* xDst = xs + xr * kGemmLdk + xc;
+        xDst[0] = xv.x; xDst[1] = xv.y; xDst[2] = xv.z; xDst[3] = xv.w;
+        threadgroup float* wDst = ws + wr * kGemmLdk + wc;
+        for (uint i = 0; i < 16u; i += 4u) {
+            const float4 wv = wLive ? dflash_bf16x4(wRow + k0 + wc + i) : float4(0.0f);
+            wDst[i] = wv.x; wDst[i + 1] = wv.y; wDst[i + 2] = wv.z; wDst[i + 3] = wv.w;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Simdgroup sg owns columns n0 + 16 sg ... + 15. B is W's tile read
+        // transposed, so B[k][n] = W[n][k].
+        threadgroup const float* wTile = ws + sg * 16u * kGemmLdk;
+        for (uint kk = 0; kk < kGemmTileK; kk += 8u) {
+            simdgroup_float8x8 a0;
+            simdgroup_float8x8 a1;
+            simdgroup_float8x8 b0;
+            simdgroup_float8x8 b1;
+            simdgroup_load(a0, xs + kk, kGemmLdk);
+            simdgroup_load(a1, xs + 8u * kGemmLdk + kk, kGemmLdk);
+            simdgroup_load(b0, wTile + kk, kGemmLdk, ulong2(0, 0), true);
+            simdgroup_load(b1, wTile + 8u * kGemmLdk + kk, kGemmLdk, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint m = 0; m < kDraftRowsPerTile; ++m) {
-        if (m < rows) {
-            const float s0 = simd_sum(a0[m]);
-            const float s1 = simd_sum(a1[m]);
-            if (lane == 0) {
-                const uint row = m0 + m;
-                float y0 = s0;
-                float y1 = s1;
-                if (addResidual != 0u) {
-                    y0 += float(R[row * yStride + n0]);
-                    if (hasSecond) y1 += float(R[row * yStride + n0 + 1]);
-                }
-                Y[row * yStride + n0] = half(y0);
-                if (hasSecond) Y[row * yStride + n0 + 1] = half(y1);
-            }
+
+    // The tile through threadgroup memory (the W staging is free now), then
+    // out with the residual, bounded by M and N.
+    threadgroup float* cs = ws;
+    simdgroup_store(c00, cs + sg * 16u, kGemmLdc);
+    simdgroup_store(c01, cs + sg * 16u + 8u, kGemmLdc);
+    simdgroup_store(c10, cs + 8u * kGemmLdc + sg * 16u, kGemmLdc);
+    simdgroup_store(c11, cs + 8u * kGemmLdc + sg * 16u + 8u, kGemmLdc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < kGemmTileM * kGemmTileN; i += kGemmThreads) {
+        const uint r = i / kGemmTileN;
+        const uint c = i % kGemmTileN;
+        const uint row = m0 + r;
+        const uint col = n0 + c;
+        if (row < M && col < N) {
+            float y = cs[r * kGemmLdc + c];
+            if (addResidual != 0u) y += float(R[row * yStride + col]);
+            Y[row * yStride + col] = half(y);
         }
     }
 }
