@@ -682,6 +682,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.int4 = try DequantInt4GEMV(
             context: context,
             additionalShapes: cfg.decodeInt4GEMVShapes + headShapes)
+        // The verify block's GEMV pipelines, compiled at load rather than
+        // inside the first verify passes, whose times the loop learns from.
+        if Self.verifyRows { try int4.prepareSharedRowsKR() }
         // One affine dispatcher per width the model's *roles* actually use.
         // Most families need one (their roles share the attention slot); the
         // dense Qwen 3.5 installs need two at once, because their full-attention
@@ -1219,11 +1222,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// of the tiled QMM (`prefillSmallChunkQMM`), the two-row GEMV and the
     /// eight-tokens-per-threadgroup prefill router. Each row of those stages
     /// is then the bits decode computes for that token, where the tiled paths
-    /// sum in another order. Opt-in until measured. Projections at least
-    /// 2048 x 2048 run four output rows per simdgroup and smaller ones one
-    /// (`DequantInt4GEMV.sharedRowsKernel(m:n:)`); `EMONE_VERIFY_ROWS_GEMV=1`,
-    /// `=4` or `=k1` ... `=k8` forces one kernel for all of them, and `=kr`
-    /// the `kr` kernel sized by shape. The GDN conv and recurrence
+    /// sum in another order. Opt-in until measured. Projections of at least
+    /// 2048 rows run two output rows per simdgroup and smaller ones one, four
+    /// inputs per block (`DequantInt4GEMV.sharedRowsKernel(m:n:)`);
+    /// `EMONE_VERIFY_ROWS_GEMV=1`, `=4` or `=k1` ... `=k8` forces one kernel
+    /// for all of them, and `=rows` the rule before (four rows per simdgroup
+    /// on projections at least 2048 x 2048). The GDN conv and recurrence
     /// and full attention take decode's arithmetic too
     /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`), so the
     /// block's last row is the bits R decode steps produce

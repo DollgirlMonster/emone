@@ -46,9 +46,11 @@ import Testing
     }
 
     /// (m, n, inputs): 320 is five groups of 64, one full block of four and a
-    /// remainder group; 16 inputs are two blocks of eight. For the four-row
-    /// kernel 42 and 38 end on a simdgroup of two rows, and 24 leaves two of
-    /// a threadgroup's eight simdgroups with no rows.
+    /// remainder group; 16 inputs are two blocks of eight (four of four for
+    /// the `kr` kernel, which takes 5, 9 and 13 as blocks of four and one
+    /// more). For the four-row kernel 42 and 38 end on a simdgroup of two
+    /// rows, and 24 leaves two of a threadgroup's eight simdgroups with no
+    /// rows.
     @Test(
         arguments: DequantInt4GEMV.SharedRowsKernel.allCases,
         [
@@ -83,6 +85,23 @@ import Testing
         let ctx = try MetalContext()
         let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: [(m: 64, n: 512)])
         try Self.check(ctx, gemv, kernel: kernel, m: 64, n: 512, inputs: 9)
+    }
+
+    /// The pipelines `prepareSharedRowsKR` makes up front (folded shapes at
+    /// their default rows per simdgroup, and the generic ones) are the ones
+    /// the default choice then encodes with, every output still decode's.
+    @Test func preparedKRPipelinesMatchTheDecodeGEMVExactly() throws {
+        let ctx = try MetalContext()
+        let shapes = [(m: 2_048, n: 256), (m: 64, n: 512)]
+        let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: shapes)
+        try gemv.prepareSharedRowsKR()
+        for (m, n) in shapes + [(m: 40, n: 320)] {
+            let kernel = DequantInt4GEMV.sharedRowsKernel(
+                m: UInt32(m), n: UInt32(n), forced: nil, rowsRule: false)
+            for inputs in [1, 3, 4, 6, 8] {
+                try Self.check(ctx, gemv, kernel: kernel, m: m, n: n, inputs: inputs)
+            }
+        }
     }
 
     /// The LM head's shape class (n = 2048, eight full blocks, m not a
@@ -184,30 +203,31 @@ import Testing
         #expect(memcmp(untouched.contents(), shared.contents(), bytes) != 0)
     }
 
-    /// The shape rule: four rows per simdgroup only on large projections,
-    /// and an override wins for every shape.
+    /// The shape rule: the `kr` kernel with two rows per simdgroup from 2048
+    /// rows up and one below; the rule before it (=rows) puts four rows per
+    /// simdgroup on large projections only; an override wins for every shape.
     @Test func kernelChoiceFollowsTheShape() {
         typealias Kernel = DequantInt4GEMV.SharedRowsKernel
         let pick = { (m: UInt32, n: UInt32, forced: Kernel?) in
-            DequantInt4GEMV.sharedRowsKernel(m: m, n: n, forced: forced, krByShape: false)
+            DequantInt4GEMV.sharedRowsKernel(m: m, n: n, forced: forced, rowsRule: false)
         }
-        #expect(pick(8_192, 2_048, nil) == .fourRows)
-        #expect(pick(2_048, 4_096, nil) == .fourRows)
-        #expect(pick(512, 2_048, nil) == .oneRow)
-        #expect(pick(2_048, 512, nil) == .oneRow)
-        #expect(pick(32, 2_048, nil) == .oneRow)
+        #expect(pick(248_320, 2_048, nil) == .k2)
+        #expect(pick(8_192, 2_048, nil) == .k2)
+        #expect(pick(2_048, 4_096, nil) == .k2)
+        #expect(pick(2_048, 512, nil) == .k2)
+        #expect(pick(512, 2_048, nil) == .k1)
+        #expect(pick(32, 2_048, nil) == .k1)
         #expect(pick(8_192, 2_048, .oneRow) == .oneRow)
         #expect(pick(32, 2_048, .fourRows) == .fourRows)
         #expect(pick(8_192, 2_048, .k4) == .k4)
-        let byShape = { (m: UInt32) in
-            DequantInt4GEMV.sharedRowsKernel(m: m, n: 2_048, forced: nil, krByShape: true)
+        let before = { (m: UInt32, n: UInt32) in
+            DequantInt4GEMV.sharedRowsKernel(m: m, n: n, forced: nil, rowsRule: true)
         }
-        #expect(byShape(248_320) == .k8)
-        #expect(byShape(8_192) == .k8)
-        #expect(byShape(4_096) == .k4)
-        #expect(byShape(2_048) == .k2)
-        #expect(byShape(512) == .k1)
-        #expect(byShape(32) == .k1)
+        #expect(before(8_192, 2_048) == .fourRows)
+        #expect(before(2_048, 4_096) == .fourRows)
+        #expect(before(512, 2_048) == .oneRow)
+        #expect(before(2_048, 512) == .oneRow)
+        #expect(before(32, 2_048) == .oneRow)
     }
 
     /// EMONE_VERIFY_ROWS_GEMV names a kernel by its raw value.

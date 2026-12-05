@@ -160,9 +160,13 @@ public enum DFlashRunCommand {
     /// how all measured passes compare with it, so rows never tried move with
     /// the rest; one row: `decodeMs`), the prior counting as `priorWeight`
     /// passes. The drafter's time counts because every pass pays it: a pass
-    /// that keeps fewer tokens means more passes.
+    /// that keeps fewer tokens means more passes. A pass is counted at no
+    /// more than `stallFactor` times its current estimate, so a one-off stall
+    /// (a pipeline compiled mid-run, another process) cannot skew the table
+    /// for the rest of the run, while a lasting change still moves it.
     struct OnlineCost {
         static let priorWeight = 4.0
+        static let stallFactor = 2.0
         let table: VerifyCostTable
         var decodeMs: Double
         private var sums: [Int: Double] = [:]
@@ -185,10 +189,12 @@ public enum DFlashRunCommand {
         /// One pass of `rows` rows took `ms` after the draft (a decode step
         /// for one row).
         mutating func record(rows: Int, ms: Double) {
-            sums[rows, default: 0] += ms
+            let estimate = stepMs(rows: rows)
+            let counted = estimate > 0 ? min(ms, Self.stallFactor * estimate) : ms
+            sums[rows, default: 0] += counted
             counts[rows, default: 0] += 1
             if rows > 1 {
-                measuredTotal += ms
+                measuredTotal += counted
                 priorTotal += table.ms(rows: rows)
             }
         }

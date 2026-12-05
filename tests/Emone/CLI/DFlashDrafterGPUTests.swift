@@ -429,6 +429,24 @@ import Testing
         #expect(DFlashRunCommand.acceptedDrafts(drafts: [], picks: [1]) == 0)
     }
 
+    /// A stalled pass counts at twice its estimate, not at its own time;
+    /// passes after it pull the estimate back.
+    @Test func capsAStalledPass() throws {
+        let table = try #require(VerifyCostTable("2:20,4:30"))
+        var online = DFlashRunCommand.OnlineCost(table: table, decodeMs: 14)
+        online.record(rows: 4, ms: 300)
+        // Counted as 60: scale 2, and 4 rows (60 * 4 + 60) / 5.
+        #expect(abs(online.scale - 2) < 1e-9)
+        #expect(abs(online.stepMs(rows: 4) - 60) < 1e-9)
+        for _ in 0..<4 { online.record(rows: 4, ms: 30) }
+        // Scale (60 + 120) / 150; 4 rows (36 * 4 + 180) / 9.
+        #expect(abs(online.scale - 1.2) < 1e-9)
+        #expect(abs(online.stepMs(rows: 4) - 36) < 1e-9)
+        // A one-row (decode) stall is capped the same way.
+        online.record(rows: 1, ms: 1_000)
+        #expect(abs(online.stepMs(rows: 1) - (14 * 4 + 28) / 5) < 1e-9)
+    }
+
     @Test func learnsCostsFromThePrior() throws {
         let table = try #require(VerifyCostTable("2:20,4:30"))
         var online = DFlashRunCommand.OnlineCost(table: table, decodeMs: 14)
