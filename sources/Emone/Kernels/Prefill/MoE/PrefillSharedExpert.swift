@@ -126,6 +126,30 @@ final class PrefillSharedExpert {
         return true
     }
 
+    /// The block for a verify pass's rows on decode's shared-expert kernels,
+    /// each weight read once for all the rows (`SharedExpertRuntime.encodeRows`):
+    /// every row is the bits the per-token `encodeBlock` writes for it. Returns
+    /// false, encoding nothing, when the chunk cannot take it.
+    func encodeBlockRows(
+        commandBuffer cb: MTLCommandBuffer,
+        x: MTLBuffer, y: MTLBuffer,
+        gate: SharedExpertInt8Proj, up: SharedExpertInt8Proj, down: SharedExpertInt8Proj,
+        scratchGate: MTLBuffer, scratchUp: MTLBuffer, scratchAct: MTLBuffer,
+        queryCount: Int, d: Int, intermediate: Int,
+        xStrideElements: Int, yStrideElements: Int
+    ) throws -> Bool {
+        guard queryCount > 0,
+            gate.rows == UInt32(intermediate), gate.cols == UInt32(d),
+            up.rows == UInt32(intermediate), up.cols == UInt32(d),
+            down.rows == UInt32(d), down.cols == UInt32(intermediate)
+        else { return false }
+        return try shared.encodeRows(
+            commandBuffer: cb, x: x, xStrideElements: xStrideElements,
+            gate: gate, up: up, down: down, y: y, yStrideElements: yStrideElements,
+            scratchGate: scratchGate, scratchUp: scratchUp, scratchAct: scratchAct,
+            rows: queryCount)
+    }
+
     func encodeBlock(
         commandBuffer cb: MTLCommandBuffer,
         x: MTLBuffer,

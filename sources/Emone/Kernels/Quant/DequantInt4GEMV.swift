@@ -28,6 +28,13 @@ final class DequantInt4GEMV {
     private let manyXPipeline: MTLComputePipelineState
     private let specializedManyXPipelines: [Shape: MTLComputePipelineState]
     static let manyXBlock = 4
+    /// `encodeSharedRows`: the same per-input arithmetic as `pipeline`, with
+    /// each weight row read once for up to `sharedRowsBlock` inputs. Generic
+    /// and specialized on the same shapes, like `manyXPipeline`.
+    private let sharedRowsPipeline: MTLComputePipelineState
+    private let specializedSharedRowsPipelines: [Shape: MTLComputePipelineState]
+    /// Inputs per weight read (`kInt4RowsBlock` in dequant_int4.metal).
+    static let sharedRowsBlock = 8
 
     /// `additionalShapes` compiles extra constant-folded variants for
     /// Qwen 3.6's decode shapes. Measured: an unspecialized
@@ -48,6 +55,10 @@ final class DequantInt4GEMV {
             "dequant_int4_gemv_simd_many_x",
             constants: [],
             maxTotalThreadsPerThreadgroup: 512)
+        self.sharedRowsPipeline = try context.pipeline(
+            "dequant_int4_gemv_rows_simd",
+            constants: [],
+            maxTotalThreadsPerThreadgroup: 512)
 
         let shapes =
             Self.realDecodeShapes
@@ -55,7 +66,16 @@ final class DequantInt4GEMV {
         var specializedPipelines: [Shape: MTLComputePipelineState] = [:]
         var specializedTwoRowPipelines: [Shape: MTLComputePipelineState] = [:]
         var specializedManyXPipelines: [Shape: MTLComputePipelineState] = [:]
+        var specializedSharedRowsPipelines: [Shape: MTLComputePipelineState] = [:]
         for shape in shapes {
+            specializedSharedRowsPipelines[shape] = try context.pipeline(
+                "dequant_int4_gemv_rows_simd",
+                constants: [
+                    MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+                    MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+                    MetalFunctionConstant(index: 22, value: .bool(true)),
+                ],
+                maxTotalThreadsPerThreadgroup: 512)
             specializedManyXPipelines[shape] = try context.pipeline(
                 "dequant_int4_gemv_simd_many_x",
                 constants: [
@@ -84,6 +104,7 @@ final class DequantInt4GEMV {
         self.specializedPipelines = specializedPipelines
         self.specializedTwoRowPipelines = specializedTwoRowPipelines
         self.specializedManyXPipelines = specializedManyXPipelines
+        self.specializedSharedRowsPipelines = specializedSharedRowsPipelines
     }
 
     func encode(
@@ -184,6 +205,54 @@ final class DequantInt4GEMV {
             encoder, xIndex: 3, yIndex: 4,
             threadgroups: threadgroupCount, threadsPerThreadgroup: threadgroupSize)
         encoder.releaseEncoder()
+    }
+
+    /// Several independent inputs through one projection with each weight
+    /// row read once per `sharedRowsBlock` inputs, every output the same bits
+    /// as `encode` on that input alone (see `dequant_int4_gemv_rows_simd`).
+    /// Returns false, encoding nothing, when the rows are not laid out for
+    /// the kernel's half4 loads; the caller then takes another path.
+    func encodeSharedRows(
+        commandBuffer: MTLCommandBuffer,
+        weights: MTLBuffer, weightsOffset: Int = 0,
+        scales: MTLBuffer, scalesOffset: Int = 0,
+        biases: MTLBuffer, biasesOffset: Int = 0,
+        x: MTLBuffer, y: MTLBuffer, rows: GEMVRows,
+        m: UInt32, n: UInt32
+    ) throws -> Bool {
+        let half = MemoryLayout<Float16>.stride
+        guard rows.count > 0, n % UInt32(Quantization.groupSize) == 0, weightsOffset % 2 == 0,
+            rows.xOffset % 8 == 0, rows.xRowStride % 8 == 0,
+            rows.yOffset % half == 0, rows.yRowStride % half == 0
+        else { return false }
+        guard let encoder = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        encoder.setComputePipelineState(
+            specializedSharedRowsPipelines[Shape(m: m, n: n)] ?? sharedRowsPipeline)
+        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+        encoder.setBuffer(scales, offset: scalesOffset, index: 1)
+        encoder.setBuffer(biases, offset: biasesOffset, index: 2)
+        encoder.setBuffer(x, offset: rows.xOffset, index: 3)
+        encoder.setBuffer(y, offset: rows.yOffset, index: 4)
+        var params = (
+            m, n, UInt32(rows.count), UInt32(rows.xRowStride / half),
+            UInt32(rows.yRowStride / half)
+        )
+        encoder.setBytes(&params.0, length: 4, index: 5)
+        encoder.setBytes(&params.1, length: 4, index: 6)
+        encoder.setBytes(&params.2, length: 4, index: 7)
+        encoder.setBytes(&params.3, length: 4, index: 8)
+        encoder.setBytes(&params.4, length: 4, index: 9)
+        encoder.dispatchThreadgroups(
+            MTLSize(
+                width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+                height: (rows.count + Self.sharedRowsBlock - 1) / Self.sharedRowsBlock,
+                depth: 1),
+            threadsPerThreadgroup: MTLSize(
+                width: 32 * Self.rowsPerThreadgroup, height: 1, depth: 1))
+        encoder.releaseEncoder()
+        return true
     }
 
     func encodeTwoRows(

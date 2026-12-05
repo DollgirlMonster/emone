@@ -105,6 +105,77 @@ public final class SharedExpertInt4 {
             y: y, yOffset: yOffset,
             m: down.rows, n: down.cols)
     }
+
+    /// `encode` for `rows` inputs at once (a verify pass), each projection on
+    /// `DequantInt4GEMV.encodeSharedRows` with the same pipelines `encode`
+    /// uses, and the activation over all the rows in one dispatch of the same
+    /// element-wise kernel: every output row is the bits `encode` writes for
+    /// that input alone. Row r reads x at `r * xStrideElements` and writes y at
+    /// `r * yStrideElements`; each scratch holds `rows` intermediate rows.
+    /// Returns false, encoding nothing, when the operands do not fit it.
+    public func encodeRows(
+        commandBuffer cb: MTLCommandBuffer,
+        x: MTLBuffer, xStrideElements: Int,
+        gate: SharedExpertProjection,
+        up: SharedExpertProjection,
+        down: SharedExpertProjection,
+        y: MTLBuffer, yStrideElements: Int,
+        scratchGate: MTLBuffer, scratchUp: MTLBuffer, scratchAct: MTLBuffer,
+        rows: Int
+    ) throws -> Bool {
+        let half = MemoryLayout<Float16>.stride
+        let intermediate = Int(gate.rows)
+        let chunkBytes = rows * intermediate * half
+        let group = UInt32(Quantization.groupSize)
+        let projections = [gate, up, down]
+        guard rows > 0, gate.rows == up.rows, gate.cols == up.cols,
+            down.rows == gate.cols, down.cols == gate.rows,
+            projections.allSatisfy({ $0.cols % group == 0 && $0.weightsOffset % 2 == 0 }),
+            (xStrideElements * half) % 8 == 0, (intermediate * half) % 8 == 0,
+            xStrideElements >= Int(gate.cols), yStrideElements >= Int(down.rows),
+            scratchGate.length >= chunkBytes, scratchUp.length >= chunkBytes,
+            scratchAct.length >= chunkBytes,
+            x.length >= ((rows - 1) * xStrideElements + Int(gate.cols)) * half,
+            y.length >= ((rows - 1) * yStrideElements + Int(down.rows)) * half
+        else { return false }
+        func project(
+            _ p: SharedExpertProjection, _ input: MTLBuffer, _ inputStride: Int,
+            _ output: MTLBuffer, _ outputStride: Int
+        ) throws {
+            let encoded = try int4.encodeSharedRows(
+                commandBuffer: cb,
+                weights: p.weights, weightsOffset: p.weightsOffset,
+                scales: p.scales, scalesOffset: p.scalesOffset,
+                biases: p.biases, biasesOffset: p.biasesOffset,
+                x: input, y: output,
+                rows: GEMVRows(
+                    xOffset: 0, xRowStride: inputStride * half,
+                    yOffset: 0, yRowStride: outputStride * half, count: rows),
+                m: p.rows, n: p.cols)
+            // The guard above checked everything encodeSharedRows checks.
+            guard encoded else {
+                throw SharedExpertError.dimensionMismatch("rows GEMV refused a checked shape")
+            }
+        }
+        try project(gate, x, xStrideElements, scratchGate, intermediate)
+        try project(up, x, xStrideElements, scratchUp, intermediate)
+        guard let encoder = cb.timedComputeEncoder() else {
+            throw SharedExpertError.dimensionMismatch("encoder alloc failed")
+        }
+        encoder.setComputePipelineState(geluMulPSO)
+        encoder.setBuffer(scratchGate, offset: 0, index: 0)
+        encoder.setBuffer(scratchUp, offset: 0, index: 1)
+        encoder.setBuffer(scratchAct, offset: 0, index: 2)
+        var count = UInt32(rows * intermediate)
+        encoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 3)
+        let width = min(geluMulPSO.maxTotalThreadsPerThreadgroup, 256)
+        encoder.dispatchThreads(
+            MTLSize(width: rows * intermediate, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        encoder.releaseEncoder()
+        try project(down, scratchAct, intermediate, y, yStrideElements)
+        return true
+    }
 }
 
 public final class SharedExpertRuntime {
@@ -138,6 +209,26 @@ public final class SharedExpertRuntime {
                     context: context, siluActivation: siluActivation))
         default: throw SharedExpertError.unsupportedWeightBits(weightBits)
         }
+    }
+
+    /// `SharedExpertInt4.encodeRows` for a 4-bit shared expert; false,
+    /// encoding nothing, for every other width or shape.
+    public func encodeRows(
+        commandBuffer: MTLCommandBuffer,
+        x: MTLBuffer, xStrideElements: Int,
+        gate: SharedExpertProjection,
+        up: SharedExpertProjection,
+        down: SharedExpertProjection,
+        y: MTLBuffer, yStrideElements: Int,
+        scratchGate: MTLBuffer, scratchUp: MTLBuffer, scratchAct: MTLBuffer,
+        rows: Int
+    ) throws -> Bool {
+        guard case .int4(let runtime) = implementation else { return false }
+        return try runtime.encodeRows(
+            commandBuffer: commandBuffer, x: x, xStrideElements: xStrideElements,
+            gate: gate, up: up, down: down, y: y, yStrideElements: yStrideElements,
+            scratchGate: scratchGate, scratchUp: scratchUp, scratchAct: scratchAct,
+            rows: rows)
     }
 
     public func encode(

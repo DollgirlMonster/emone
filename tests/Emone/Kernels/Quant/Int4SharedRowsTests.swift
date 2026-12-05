@@ -1,0 +1,119 @@
+import Foundation
+import Metal
+import Testing
+
+@testable import Emone
+
+/// `DequantInt4GEMV.encodeSharedRows` (`EMONE_VERIFY_ROWS`) reads each weight
+/// row once for up to eight inputs. It is only worth having because every
+/// output is still the bits decode's one-input GEMV writes for that input, so
+/// it is held to that bit for bit: one input, partial and full input blocks,
+/// two blocks, a group count with a scalar remainder, strided rows, and a
+/// constant-folded shape against the constant-folded one-input pipeline.
+@Suite struct Int4SharedRowsTests {
+    private struct LCG {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return state >> 33
+        }
+        mutating func unit() -> Float { Float(next() % 20_001) / 10_000 - 1 }
+    }
+
+    private static func bf16(_ value: Float) -> UInt16 {
+        UInt16(truncatingIfNeeded: value.bitPattern >> 16)
+    }
+
+    private static func buffer<T>(_ ctx: MetalContext, _ values: [T]) throws -> MTLBuffer {
+        try #require(
+            values.withUnsafeBytes { raw in
+                raw.baseAddress.flatMap {
+                    ctx.device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared)
+                }
+            })
+    }
+
+    private static func zeroed(_ ctx: MetalContext, bytes: Int) throws -> MTLBuffer {
+        let made = try #require(ctx.device.makeBuffer(length: bytes, options: .storageModeShared))
+        memset(made.contents(), 0, bytes)
+        return made
+    }
+
+    /// (m, n, inputs): 320 is five groups of 64, one full block of four and a
+    /// remainder group; 16 inputs are two blocks of eight.
+    @Test(arguments: [(48, 256, 1), (48, 256, 5), (48, 256, 8), (40, 320, 13), (24, 512, 16)])
+    func sharedRowsMatchTheDecodeGEMVExactly(shape: (Int, Int, Int)) throws {
+        let ctx = try MetalContext()
+        let (m, n, inputs) = shape
+        try Self.check(ctx, try DequantInt4GEMV(context: ctx), m: m, n: n, inputs: inputs)
+    }
+
+    /// Rows further apart than one input or one output, as a chunk's scratch
+    /// can lay them out.
+    @Test func stridedRowsMatchTheDecodeGEMVExactly() throws {
+        let ctx = try MetalContext()
+        try Self.check(
+            ctx, try DequantInt4GEMV(context: ctx), m: 40, n: 256, inputs: 11, xPad: 64, yPad: 6)
+    }
+
+    /// A shape the class constant-folds, as it does Qwen 3.6's decode shapes:
+    /// the folded rows pipeline against the folded one-input pipeline.
+    @Test func constantFoldedShapeMatchesTheDecodeGEMVExactly() throws {
+        let ctx = try MetalContext()
+        let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: [(m: 64, n: 512)])
+        try Self.check(ctx, gemv, m: 64, n: 512, inputs: 9)
+    }
+
+    private static func check(
+        _ ctx: MetalContext, _ gemv: DequantInt4GEMV, m: Int, n: Int, inputs: Int,
+        xPad: Int = 0, yPad: Int = 0
+    ) throws {
+        var rng = LCG(state: UInt64(m * 131 + n * 7 + inputs))
+        let groups = m * n / Quantization.groupSize
+        let weights = try buffer(ctx, (0..<(m * n / 2)).map { _ in UInt8(rng.next() & 0xFF) })
+        let scales = try buffer(ctx, (0..<groups).map { _ in bf16(0.01 + abs(rng.unit()) * 0.05) })
+        let biases = try buffer(ctx, (0..<groups).map { _ in bf16(rng.unit() * 0.1) })
+        let xStride = n + xPad
+        let yStride = m + yPad
+        let x = try buffer(ctx, (0..<(inputs * xStride)).map { _ in Float16(rng.unit()) })
+        let half = MemoryLayout<Float16>.stride
+        let bytes = inputs * yStride * half
+        let perInput = try zeroed(ctx, bytes: bytes)
+        let shared = try zeroed(ctx, bytes: bytes)
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        for row in 0..<inputs {
+            try gemv.encode(
+                commandBuffer: cb, weights: weights, scales: scales, biases: biases,
+                x: x, xOffset: row * xStride * half, y: perInput, yOffset: row * yStride * half,
+                m: UInt32(m), n: UInt32(n))
+        }
+        let encoded = try gemv.encodeSharedRows(
+            commandBuffer: cb, weights: weights, scales: scales, biases: biases,
+            x: x, y: shared,
+            rows: GEMVRows(
+                xOffset: 0, xRowStride: xStride * half, yOffset: 0, yRowStride: yStride * half,
+                count: inputs),
+            m: UInt32(m), n: UInt32(n))
+        #expect(encoded)
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(cb.error == nil)
+        #expect(memcmp(perInput.contents(), shared.contents(), bytes) == 0, "m=\(m) n=\(n)")
+        let untouched = try zeroed(ctx, bytes: bytes)
+        #expect(memcmp(untouched.contents(), shared.contents(), bytes) != 0)
+    }
+
+    /// Rows the kernel's half4 loads cannot take are refused, not misread.
+    @Test func misalignedRowsAreRefused() throws {
+        let ctx = try MetalContext()
+        let gemv = try DequantInt4GEMV(context: ctx)
+        let scratch = try zeroed(ctx, bytes: 4_096)
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        let encoded = try gemv.encodeSharedRows(
+            commandBuffer: cb, weights: scratch, scales: scratch, biases: scratch,
+            x: scratch, y: scratch,
+            rows: GEMVRows(xOffset: 0, xRowStride: 6, yOffset: 0, yRowStride: 16, count: 2),
+            m: 8, n: 64)
+        #expect(!encoded)
+    }
+}

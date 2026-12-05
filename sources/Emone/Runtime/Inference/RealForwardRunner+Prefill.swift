@@ -658,6 +658,14 @@ extension RealForwardRunner {
                 m: UInt32(rows), n: UInt32(columns))
             return
         }
+        if weightBits == 4, Self.takesVerifyRows(tokenCount),
+            try encodeVerifyRowsProjection(
+                commandBuffer: commandBuffer, weights: weights, x: x, y: y,
+                rows: rows, columns: columns, tokenCount: tokenCount,
+                xStrideElements: xStrideElements, yStrideElements: yStrideElements)
+        {
+            return
+        }
         if tokenCount >= (profile.prefillSmallChunkQMM ? 3 : 32),
             xStrideElements == columns, yStrideElements == rows,
             try encodeSimdgroupProjection(
@@ -693,29 +701,17 @@ extension RealForwardRunner {
             if weightBits == 4 {
                 try int4.encodeTwoRows(
                     commandBuffer: commandBuffer,
-                    weights: weights.buffer,
-                    weightsOffset: Int(weights.offset),
-                    scales: weights.buffer,
-                    scalesOffset: Int(weights.scaleOffset),
-                    biases: weights.buffer,
-                    biasesOffset: Int(weights.biasOffset),
-                    x: x,
-                    y: y,
-                    m: UInt32(rows),
-                    n: UInt32(columns))
+                    weights: weights.buffer, weightsOffset: Int(weights.offset),
+                    scales: weights.buffer, scalesOffset: Int(weights.scaleOffset),
+                    biases: weights.buffer, biasesOffset: Int(weights.biasOffset),
+                    x: x, y: y, m: UInt32(rows), n: UInt32(columns))
             } else {
                 try requireAffine().encodeTwoRows(
                     commandBuffer: commandBuffer,
-                    weights: weights.buffer,
-                    weightsOffset: Int(weights.offset),
-                    scales: weights.buffer,
-                    scalesOffset: Int(weights.scaleOffset),
-                    biases: weights.buffer,
-                    biasesOffset: Int(weights.biasOffset),
-                    x: x,
-                    y: y,
-                    m: UInt32(rows),
-                    n: UInt32(columns))
+                    weights: weights.buffer, weightsOffset: Int(weights.offset),
+                    scales: weights.buffer, scalesOffset: Int(weights.scaleOffset),
+                    biases: weights.buffer, biasesOffset: Int(weights.biasOffset),
+                    x: x, y: y, m: UInt32(rows), n: UInt32(columns))
             }
             return
         }
@@ -746,6 +742,28 @@ extension RealForwardRunner {
             m: UInt32(rows), n: UInt32(columns))
     }
 
+    /// A 4-bit projection of a verify-sized chunk (`verifyRows`) on decode's
+    /// GEMV with each weight row read once for every row of the chunk. False,
+    /// encoding nothing, when the rows are not laid out for it.
+    private func encodeVerifyRowsProjection(
+        commandBuffer: MTLCommandBuffer, weights: TensorView, x: MTLBuffer, y: MTLBuffer,
+        rows: Int, columns: Int, tokenCount: Int,
+        xStrideElements: Int, yStrideElements: Int
+    ) throws -> Bool {
+        let halfBytes = MemoryLayout<Float16>.stride
+        return try int4.encodeSharedRows(
+            commandBuffer: commandBuffer,
+            weights: weights.buffer, weightsOffset: Int(weights.offset),
+            scales: weights.buffer, scalesOffset: Int(weights.scaleOffset),
+            biases: weights.buffer, biasesOffset: Int(weights.biasOffset),
+            x: x, y: y,
+            rows: GEMVRows(
+                xOffset: 0, xRowStride: xStrideElements * halfBytes,
+                yOffset: 0, yRowStride: yStrideElements * halfBytes,
+                count: tokenCount),
+            m: UInt32(rows), n: UInt32(columns))
+    }
+
     /// The shared-expert block for a chunk: three GEMMs over every token when
     /// `prefillWideMPP` and the GPU allow it, else the per-token decode path.
     func encodePrefillSharedExpertBlock(
@@ -757,6 +775,20 @@ extension RealForwardRunner {
     ) throws {
         let lora = L.flatMap {
             loraFFNHooks(layer: $0, scratch: scratch, tokenCount: t, hiddenSize: D)
+        }
+        // A verify-sized chunk on decode's kernels (`verifyRows`); a LoRA
+        // delta needs the batched path's seams, so it never takes this one.
+        if lora == nil, Self.takesVerifyRows(t),
+            try prefillSharedExpert.encodeBlockRows(
+                commandBuffer: commandBuffer, x: scratch.routedX, y: scratch.h1,
+                gate: sharedProj.gate, up: sharedProj.up, down: sharedProj.down,
+                scratchGate: scratch.sharedGateScratch,
+                scratchUp: scratch.sharedUpScratch,
+                scratchAct: scratch.sharedActScratch,
+                queryCount: t, d: D, intermediate: cfg.intermediateSize,
+                xStrideElements: D, yStrideElements: D)
+        {
+            return
         }
         if prefillBatchedSharedExpert,
             try prefillSharedExpert.encodeBlockBatched(
@@ -1347,8 +1379,24 @@ extension RealForwardRunner {
         var prefillTileEnd = prefillLayerStart
         let perExpertScale: (buffer: any MTLBuffer, offset: Int) =
             (try requireOnesPerExpertScale(), 0)
+        // A verify-sized chunk routes on decode's router, row by row, so each
+        // row picks the experts decode would (`verifyRows`).
+        let routedViaRows =
+            try Self.takesVerifyRows(t)
+            && moe.encodeRouterRows(
+                commandBuffer: cb,
+                weights: routerView.buffer, weightsOffset: Int(routerView.offset),
+                scales: routerView.buffer, scalesOffset: Int(routerView.scaleOffset),
+                biases: routerView.buffer, biasesOffset: Int(routerView.biasOffset),
+                hidden: scratch.routedX, hiddenStrideElements: D,
+                effectiveScale: effectiveScaleBuffers[L],
+                perExpertScale: perExpertScale.buffer,
+                perExpertScaleOffset: perExpertScale.offset,
+                outIndices: scratch.routeIDs, outWeights: scratch.routeWeights,
+                rows: t, numExperts: UInt32(cfg.numExperts), d: UInt32(D),
+                topK: UInt32(cfg.topKExperts))
         let routedViaLogits =
-            try prefillRouterLogits
+            try !routedViaRows && prefillRouterLogits
             && prefillRouter.encodeFromLogits(
                 commandBuffer: cb,
                 weights: routerView.buffer, weightsOffset: Int(routerView.offset),
@@ -1362,7 +1410,7 @@ extension RealForwardRunner {
                 outIndices: scratch.routeIDs, outWeights: scratch.routeWeights,
                 queryCount: t, numExperts: cfg.numExperts, d: D,
                 topK: cfg.topKExperts, hiddenStrideElements: D)
-        if !routedViaLogits {
+        if !routedViaLogits && !routedViaRows {
             try prefillRouter.encodeBlock(
                 commandBuffer: cb,
                 weights: routerView.buffer,

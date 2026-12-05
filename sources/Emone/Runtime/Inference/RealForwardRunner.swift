@@ -1200,6 +1200,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     static let prefillCoalescedRows =
         ProcessInfo.processInfo.environment["EMONE_PREFILL_COALESCE"] != "0"
 
+    /// EMONE_VERIFY_ROWS=1: a prefill chunk of 2 to `verifyRowsMax` rows --
+    /// a speculative verify pass -- runs its 4-bit dense projections, router
+    /// and shared expert on decode's kernels with each weight read once for
+    /// all the rows (`DequantInt4GEMV.encodeSharedRows`,
+    /// `MoE.encodeRouterRows`, `PrefillSharedExpert.encodeBlockRows`), instead
+    /// of the tiled QMM (`prefillSmallChunkQMM`), the two-row GEMV and the
+    /// eight-tokens-per-threadgroup prefill router. Each row of those stages
+    /// is then the bits decode computes for that token, where the tiled paths
+    /// sum in another order. Opt-in until measured.
+    static let verifyRows =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
+    static let verifyRowsMax = 16
+
+    /// Whether a chunk of `tokenCount` rows takes the `verifyRows` stages.
+    static func takesVerifyRows(_ tokenCount: Int) -> Bool {
+        verifyRows && (2...verifyRowsMax).contains(tokenCount)
+    }
+
     /// Diagnostic only: commit, wait and time each stage of a prefill layer
     /// separately (`prefill_split_*` roles). The waits serialize the stages,
     /// so the wall clock of a split run is not a performance number.

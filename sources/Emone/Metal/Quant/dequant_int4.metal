@@ -230,6 +230,119 @@ kernel void dequant_int4_gemv_simd(
                                 rows_per_tg, tg_idx, sg_idx, lane);
 }
 
+// `dequant_int4_gemv_simd` over up to kInt4RowsBlock inputs with each weight
+// row read once: a verify pass's few rows cost about one decode GEMV's
+// weight traffic instead of one per row, or the tiled QMM's padding.
+//
+// Every input's arithmetic is the decode body's, step for step: the same
+// per-lane 8-element fma chain for `dot`, the same left-to-right `sum`, the
+// same two fmas into its own accumulator, the same scalar remainder and the
+// same simd_sum. Only the weight word, scale and bias loads (and the nibble
+// to float conversions, which are exact) are shared between inputs, so each
+// output is the same bits as `dequant_int4_gemv_simd` on that input alone
+// (`GEMVRowsTests.int4SharedRowsMatchTheDecodeGEMVExactly`).
+//
+// Grid: x = ceil(M / 8) threadgroups of eight simdgroups (one output row
+// each), y = ceil(count / kInt4RowsBlock) input blocks.
+constant constexpr uint kInt4RowsBlock = 8;
+
+kernel void dequant_int4_gemv_rows_simd(
+    device const uint8_t* W       [[buffer(0)]],
+    device const bfloat*  scales  [[buffer(1)]],
+    device const bfloat*  biases  [[buffer(2)]],
+    device const half*    x       [[buffer(3)]],
+    device half*          y       [[buffer(4)]],
+    constant uint&        M       [[buffer(5)]],
+    constant uint&        N       [[buffer(6)]],
+    constant uint&        count   [[buffer(7)]],
+    constant uint&        xStride [[buffer(8)]],
+    constant uint&        yStride [[buffer(9)]],
+    uint2                 tg      [[threadgroup_position_in_grid]],
+    uint                  sg_idx  [[simdgroup_index_in_threadgroup]],
+    uint                  lane    [[thread_index_in_simdgroup]]
+) {
+    constexpr uint rows_per_tg = 8;
+    const uint MM = int4_fc_m(M);
+    const uint NN = int4_fc_n(N);
+    const uint row = tg.x * rows_per_tg + sg_idx;
+    if (row >= MM) return;
+    const uint first = tg.y * kInt4RowsBlock;
+    if (first >= count) return;
+    const uint inputs = min(kInt4RowsBlock, count - first);
+    device const half* x0 = x + first * xStride;
+    const uint n_groups  = NN / kGroupSize;
+    const uint row_bytes = NN / 2;
+    device const uint8_t* W_row = W      + uint(row) * row_bytes;
+    device const bfloat*  s_row = scales + uint(row) * n_groups;
+    device const bfloat*  b_row = biases + uint(row) * n_groups;
+
+    float acc[kInt4RowsBlock];
+    for (uint j = 0; j < kInt4RowsBlock; ++j) {
+        acc[j] = 0.0f;
+    }
+    const uint full_blocks = n_groups / 4;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        // The ushort-pair load of the decode body: sub-tensor offsets are
+        // only 2-byte aligned.
+        device const ushort* wp = (device const ushort*)(W_row + byte_base);
+        const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint g  = blk * 4u + (lane >> 3);
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint elem = byte_base * 2u;
+        const uint b0 =  w4        & 0xFFu;
+        const uint b1 = (w4 >> 8)  & 0xFFu;
+        const uint b2 = (w4 >> 16) & 0xFFu;
+        const uint b3 = (w4 >> 24) & 0xFFu;
+        const float q0 = float(b0 & 0x0Fu), q1 = float(b0 >> 4);
+        const float q2 = float(b1 & 0x0Fu), q3 = float(b1 >> 4);
+        const float q4 = float(b2 & 0x0Fu), q5 = float(b2 >> 4);
+        const float q6 = float(b3 & 0x0Fu), q7 = float(b3 >> 4);
+        for (uint j = 0; j < kInt4RowsBlock; ++j) {
+            if (j >= inputs) break;
+            device const half* xj = x0 + j * xStride;
+            const half4 xa = *((device const half4*)(xj + elem));
+            const half4 xb = *((device const half4*)(xj + elem + 4u));
+            const float e0 = float(xa.x), e1 = float(xa.y), e2 = float(xa.z), e3 = float(xa.w);
+            const float e4 = float(xb.x), e5 = float(xb.y), e6 = float(xb.z), e7 = float(xb.w);
+            float dot = 0.0f;
+            dot = fma(q0, e0, dot); dot = fma(q1, e1, dot);
+            dot = fma(q2, e2, dot); dot = fma(q3, e3, dot);
+            dot = fma(q4, e4, dot); dot = fma(q5, e5, dot);
+            dot = fma(q6, e6, dot); dot = fma(q7, e7, dot);
+            const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+            acc[j] = fma(s, dot, acc[j]);
+            acc[j] = fma(b, sum, acc[j]);
+        }
+    }
+    for (uint g = full_blocks * 4u; g < n_groups; ++g) {
+        const float s = float(s_row[g]);
+        const float b = float(b_row[g]);
+        const uint8_t byte = W_row[g * (kGroupSize / 2) + lane];
+        const float lo = float(uint(byte & 0x0Fu));
+        const float hi = float(uint(byte >> 4));
+        for (uint j = 0; j < kInt4RowsBlock; ++j) {
+            if (j >= inputs) break;
+            device const half* xj = x0 + j * xStride;
+            const float v0 = float(xj[g * kGroupSize + lane * 2u]);
+            const float v1 = float(xj[g * kGroupSize + lane * 2u + 1u]);
+            float dot = fma(lo, v0, 0.0f);
+            dot = fma(hi, v1, dot);
+            const float sum = v0 + v1;
+            acc[j] = fma(s, dot, acc[j]);
+            acc[j] = fma(b, sum, acc[j]);
+        }
+    }
+    for (uint j = 0; j < kInt4RowsBlock; ++j) {
+        if (j >= inputs) break;
+        const float total = simd_sum(acc[j]);
+        if (lane == 0) {
+            y[(first + j) * yStride + row] = half(total);
+        }
+    }
+}
+
 // Two-row variant for native-MTP verification. A SIMD dequantizes each output
 // weight row once and accumulates both activation rows before writing [2, M].
 kernel void dequant_int4_gemv2_simd(

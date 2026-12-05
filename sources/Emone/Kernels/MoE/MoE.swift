@@ -89,6 +89,15 @@ final class MoE {
     /// the serial kernel.
     private let routerSelectKNSimdPSO: MTLComputePipelineState?
     private let routerTopKSimd: Bool
+    /// `encodeRouterRows`: `router_gemv_r4` and the simd selector over a
+    /// verify pass's rows, generic and specialized like the one-row pair.
+    private let routerGemvRowsPSO: MTLComputePipelineState
+    private let routerGemvRowsSpecializedPSO: MTLComputePipelineState
+    private let routerSelectKNSimdRowsPSO: MTLComputePipelineState?
+    /// `[maxRouterRows, maxRouterExperts]` float logits for `encodeRouterRows`.
+    private let routerRowsLogits: MTLBuffer
+    /// Rows one `encodeRouterRows` call may carry.
+    static let maxRouterRows = 16
     private let residencyClassifyPSO: MTLComputePipelineState
     private let resolveResidentPSO: MTLComputePipelineState
     /// Row-batched phase 1 / phase 2 (`encodeRoutedRows`); nil for a family
@@ -199,6 +208,16 @@ final class MoE {
             constants: routerConstants)
         self.routerSelectKNPSO = try context.pipeline("router_topk_select_kn")
         self.routerSelectKNSimdPSO = try? context.pipeline("router_topk_select_kn_simd")
+        self.routerGemvRowsPSO = try context.pipeline(
+            "router_gemv_r4_rows",
+            constants: [
+                MetalFunctionConstant(index: 44, value: .uint32(UInt32(routerWeightBits)))
+            ],
+            maxTotalThreadsPerThreadgroup: 512)
+        self.routerGemvRowsSpecializedPSO = try context.pipeline(
+            "router_gemv_r4_rows", constants: routerConstants,
+            maxTotalThreadsPerThreadgroup: 512)
+        self.routerSelectKNSimdRowsPSO = try? context.pipeline("router_topk_select_kn_simd_rows")
         self.residencyClassifyPSO = try context.pipeline("moe_classify_expert_residency")
         self.resolveResidentPSO = try context.pipeline("moe_resolve_resident_experts")
         // The 4-bit routed decode phase 1 runs on the 16-row kernel that reads
@@ -263,6 +282,10 @@ final class MoE {
             let logits = context.device.makeBuffer(
                 length: Int(Self.maxRouterExperts) * MemoryLayout<Float>.stride,
                 options: .storageModeShared),
+            let rowsLogits = context.device.makeBuffer(
+                length: Self.maxRouterRows * Int(Self.maxRouterExperts)
+                    * MemoryLayout<Float>.stride,
+                options: .storageModePrivate),
             let readyStatus = context.device.makeBuffer(
                 length: MemoryLayout<UInt32>.stride,
                 options: .storageModeShared),
@@ -271,6 +294,7 @@ final class MoE {
             throw MetalError.noDevice
         }
         self.routerLogits = logits
+        self.routerRowsLogits = rowsLogits
         readyStatus.contents().storeBytes(of: UInt32(1), as: UInt32.self)
         self.alwaysReadyIOStatus = readyStatus
         self.routedArgEncoder = phase1Function.makeArgumentEncoder(bufferIndex: 0)
@@ -381,6 +405,70 @@ final class MoE {
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         selector.releaseEncoder()
+    }
+
+    /// `encodeRouter` for `rows` hidden rows at once, as a verify pass needs:
+    /// each row's logits and picks are the bits decode's one-row router writes
+    /// for that hidden (`router_gemv_r4_rows` and
+    /// `router_topk_select_kn_simd_rows` run the same bodies per row), with
+    /// row r's picks at `outIndices[r * topK ...]` / `outWeights[r * topK ...]`.
+    /// Returns false, encoding nothing, where decode would not run the simd
+    /// selector -- the rows path has no serial-selector counterpart -- or the
+    /// rows do not fit the scratch.
+    func encodeRouterRows(
+        commandBuffer: MTLCommandBuffer,
+        weights: MTLBuffer, weightsOffset: Int = 0,
+        scales: MTLBuffer, scalesOffset: Int = 0,
+        biases: MTLBuffer, biasesOffset: Int = 0,
+        hidden: MTLBuffer, hiddenStrideElements: Int,
+        effectiveScale: MTLBuffer, effectiveScaleOffset: Int = 0,
+        perExpertScale: MTLBuffer, perExpertScaleOffset: Int = 0,
+        outIndices: MTLBuffer, outWeights: MTLBuffer,
+        rows: Int, numExperts: UInt32, d: UInt32, topK: UInt32
+    ) throws -> Bool {
+        guard let selectRows = routerSelectKNSimdRowsPSO, routerSelectKNSimdPSO != nil,
+            routerTopKSimd, numExperts <= 1024, numExperts <= Self.maxRouterExperts,
+            (1...Self.maxRouterRows).contains(rows), hiddenStrideElements >= Int(d),
+            topK == UInt32(maxStreamedExperts), d.isMultiple(of: UInt32(Quantization.groupSize))
+        else { return false }
+        var expertCount = numExperts
+        var dimension = d
+        var stride = UInt32(hiddenStrideElements)
+        var k = topK
+        let useSpecialized = numExperts == realDecodeNumExperts && d == realDecodeD
+        guard let encoder = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        encoder.setComputePipelineState(
+            useSpecialized ? routerGemvRowsSpecializedPSO : routerGemvRowsPSO)
+        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+        encoder.setBuffer(scales, offset: scalesOffset, index: 1)
+        encoder.setBuffer(biases, offset: biasesOffset, index: 2)
+        encoder.setBuffer(hidden, offset: 0, index: 3)
+        encoder.setBuffer(effectiveScale, offset: effectiveScaleOffset, index: 4)
+        encoder.setBuffer(routerRowsLogits, offset: 0, index: 5)
+        encoder.setBytes(&expertCount, length: MemoryLayout<UInt32>.stride, index: 6)
+        encoder.setBytes(&dimension, length: MemoryLayout<UInt32>.stride, index: 7)
+        encoder.setBytes(&stride, length: MemoryLayout<UInt32>.stride, index: 8)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (Int(numExperts) + 3) / 4, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        encoder.releaseEncoder()
+        guard let selector = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        selector.setComputePipelineState(selectRows)
+        selector.setBuffer(routerRowsLogits, offset: 0, index: 0)
+        selector.setBuffer(perExpertScale, offset: perExpertScaleOffset, index: 1)
+        selector.setBuffer(outIndices, offset: 0, index: 2)
+        selector.setBuffer(outWeights, offset: 0, index: 3)
+        selector.setBytes(&expertCount, length: MemoryLayout<UInt32>.stride, index: 4)
+        selector.setBytes(&k, length: MemoryLayout<UInt32>.stride, index: 5)
+        selector.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        selector.releaseEncoder()
+        return true
     }
 
     func makeRoutedArgumentBuffer(

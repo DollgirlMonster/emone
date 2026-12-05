@@ -291,6 +291,29 @@ kernel void router_gemv_r4(
                             out_logits, num_experts, D, 4, tg_idx, sg_idx, lane);
 }
 
+// `router_gemv_r4` over several hidden rows in one dispatch, for a verify
+// pass (`MoE.encodeRouterRows`): grid y is the row, and each row runs the same
+// body on its own hidden row and its own logits row, so every logit is the
+// bits the one-row decode dispatch computes for that hidden.
+kernel void router_gemv_r4_rows(
+    device const uint8_t* W [[buffer(0)]],
+    device const bfloat* scales [[buffer(1)]],
+    device const bfloat* biases [[buffer(2)]],
+    device const half* hidden [[buffer(3)]],
+    device const bfloat* effective_scale [[buffer(4)]],
+    device float* out_logits [[buffer(5)]],
+    constant uint& num_experts [[buffer(6)]],
+    constant uint& D [[buffer(7)]],
+    constant uint& hidden_stride [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint NE = router_fc_num_experts(num_experts);
+    router_gemv_body(W, scales, biases, hidden + tg.y * hidden_stride, effective_scale,
+                     out_logits + tg.y * NE, num_experts, D, 4, tg.x, sg_idx, lane);
+}
+
 kernel void router_topk_select_k8(
     device const float* logits [[buffer(0)]],
     device const bfloat* per_expert_scale [[buffer(1)]],
@@ -355,17 +378,17 @@ kernel void router_topk_select_k8(
 // weights are bit-identical too.
 constant constexpr uint kRouterSimdMaxPerLane = 32u;   // NE <= 1024
 
-kernel void router_topk_select_kn_simd(
-    device const float* logits [[buffer(0)]],
-    device const bfloat* per_expert_scale [[buffer(1)]],
-    device uint* out_indices [[buffer(2)]],
-    device half* out_weights [[buffer(3)]],
-    constant uint& num_experts [[buffer(4)]],
-    constant uint& top_k [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]]
+// The selection itself, shared by the one-row kernel and the per-row one
+// (`router_topk_select_kn_simd_rows`) so both compile the same steps.
+static inline void router_topk_select_kn_simd_body(
+    device const float* logits,
+    device const bfloat* per_expert_scale,
+    device uint* out_indices,
+    device half* out_weights,
+    uint NE,
+    uint K,
+    uint lane
 ) {
-    const uint NE = router_fc_num_experts(num_experts);
-    const uint K = min(top_k, kMaxStreamedExperts);
     const uint per_lane = (NE + 31u) / 32u;
     float v[kRouterSimdMaxPerLane];
     for (uint j = 0; j < kRouterSimdMaxPerLane; ++j) {
@@ -411,6 +434,39 @@ kernel void router_topk_select_kn_simd(
         out_indices[i] = expert_idx;
         out_weights[i] = half(weight * float(per_expert_scale[expert_idx]));
     }
+}
+
+kernel void router_topk_select_kn_simd(
+    device const float* logits [[buffer(0)]],
+    device const bfloat* per_expert_scale [[buffer(1)]],
+    device uint* out_indices [[buffer(2)]],
+    device half* out_weights [[buffer(3)]],
+    constant uint& num_experts [[buffer(4)]],
+    constant uint& top_k [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    router_topk_select_kn_simd_body(
+        logits, per_expert_scale, out_indices, out_weights,
+        router_fc_num_experts(num_experts), min(top_k, kMaxStreamedExperts), lane);
+}
+
+// `router_topk_select_kn_simd` for several rows of logits, one simdgroup
+// (threadgroup) per row: row r reads logits[r * NE ...] and writes its top_k
+// picks at out[r * top_k ...], the layout of a prefill chunk's routes.
+kernel void router_topk_select_kn_simd_rows(
+    device const float* logits [[buffer(0)]],
+    device const bfloat* per_expert_scale [[buffer(1)]],
+    device uint* out_indices [[buffer(2)]],
+    device half* out_weights [[buffer(3)]],
+    constant uint& num_experts [[buffer(4)]],
+    constant uint& top_k [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint NE = router_fc_num_experts(num_experts);
+    router_topk_select_kn_simd_body(
+        logits + row * NE, per_expert_scale, out_indices + row * top_k,
+        out_weights + row * top_k, NE, min(top_k, kMaxStreamedExperts), lane);
 }
 
 // Top-k router select for k != 8. The k8 kernel above is left exactly as it
