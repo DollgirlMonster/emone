@@ -15,9 +15,10 @@ import Testing
     private static let topK = 8
     private static let groupSize = 64
 
-    /// One expert blob: gate, up ([f, d/2] nibbles + [f, d/64] bf16 scale and
-    /// bias each), then down ([d, f/2] + [d, f/64] scale and bias).
-    private static func offsets() -> (MoEExpertOffsets, Int) {
+    /// One expert blob (also `RoutedRowsWideTests`): gate, up ([f, d/2]
+    /// nibbles + [f, d/64] bf16 scale and bias each), then down ([d, f/2] +
+    /// [d, f/64] scale and bias).
+    static func offsets() -> (MoEExpertOffsets, Int) {
         var cursor = 0
         func take(_ bytes: Int) -> UInt32 {
             defer { cursor += (bytes + 15) / 16 * 16 }
@@ -41,7 +42,7 @@ import Testing
         )
     }
 
-    private struct Generator: RandomNumberGenerator {
+    struct Generator: RandomNumberGenerator {
         var state: UInt64
         mutating func next() -> UInt64 {
             state &+= 0x9E37_79B9_7F4A_7C15
@@ -55,7 +56,7 @@ import Testing
     private static func bf16(_ value: Float) -> UInt16 { UInt16(value.bitPattern >> 16) }
 
     /// Fills an expert blob: random nibbles, small random scales and biases.
-    private static func fillExpert(
+    static func fillExpert(
         _ base: UnsafeMutableRawPointer, offsets o: MoEExpertOffsets, rng: inout Generator
     ) {
         func nibbles(_ at: UInt32, _ count: Int) {

@@ -1715,3 +1715,283 @@ kernel void moe_phase1_p1_subset_dev(
         routed, routed_offsets, x, acts, active_slots, active_count,
         moe_fc_d(D), moe_fc_f(F), moe_fc_top_k(top_k), 16u, tg_idx, sg_idx, lane);
 }
+
+// ---------------------------------------------------------------------------
+// Row-batched routed kernels for a verify block, several outputs per
+// simdgroup (EMONE_VERIFY_ROWS).
+//
+// `moe_phase1_p1_rows_dev` gives every gate/up output row of a (row, expert)
+// pair its own simdgroup, and `moe_phase2_down_reduce_k8_rows` a whole
+// 256-thread group to every output element. Both are short loops (D/256 and
+// F/256 steps a lane) carrying a fixed cost each: the pair's pointers, the
+// activation loads and conversions, the per-group activation sum, and in
+// phase 2 a threadgroup barrier per element. These take NF gate/up rows, or
+// ND down rows, per simdgroup and share that work between them.
+//
+// The arithmetic per output is the single-output helpers', operation for
+// operation: the same lane -> element map, the same per-lane fma chain in
+// block order (`moe_int4_gate_up_rows_simd_dev_vec_u16load`,
+// `moe_int4_gemv_row_simd_dev_vec`), the same simd_sum, activation and
+// routing-weight product, and the residual plus rank-0..7 partials added in
+// order. Only the activation values feeding each chain are loaded once
+// instead of once per output, so every output is the bits the per-output
+// kernels write (RoutedRowsWideTests).
+// ---------------------------------------------------------------------------
+
+template <uint NF>
+static inline void moe_int4_gate_up_rows_simd_dev_vec_u16load_multi(
+    device const uint8_t* gateW,
+    device const bfloat* gateS,
+    device const bfloat* gateB,
+    device const uint8_t* upW,
+    device const bfloat* upS,
+    device const bfloat* upB,
+    device const half* x,
+    uint row0,
+    uint N,
+    uint lane,
+    thread float* g_out,
+    thread float* u_out
+) {
+    const uint n_groups = N / kMoEGroupSize;
+    const uint row_bytes = N / 2;
+    float g_acc[NF];
+    float u_acc[NF];
+    for (uint r = 0; r < NF; ++r) { g_acc[r] = 0.0f; u_acc[r] = 0.0f; }
+    const uint full_blocks = n_groups / 4;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        const uint g = blk * 4u + (lane >> 3);
+        const uint elem = byte_base * 2u;
+        const half4 xa = *((device const half4*)(x + elem));
+        const half4 xb = *((device const half4*)(x + elem + 4u));
+        const float e0 = float(xa.x), e1 = float(xa.y);
+        const float e2 = float(xa.z), e3 = float(xa.w);
+        const float e4 = float(xb.x), e5 = float(xb.y);
+        const float e6 = float(xb.z), e7 = float(xb.w);
+        const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+        for (uint r = 0; r < NF; ++r) {
+            const uint row = row0 + r;
+            device const ushort* gp = (device const ushort*)(gateW + row * row_bytes + byte_base);
+            device const ushort* up = (device const ushort*)(upW + row * row_bytes + byte_base);
+            const uint gw4 = uint(gp[0]) | (uint(gp[1]) << 16);
+            const uint uw4 = uint(up[0]) | (uint(up[1]) << 16);
+            const float gs = float(gateS[row * n_groups + g]);
+            const float gb = float(gateB[row * n_groups + g]);
+            const float us = float(upS[row * n_groups + g]);
+            const float ub = float(upB[row * n_groups + g]);
+
+            const uint gb0 = gw4 & 0xFFu;
+            const uint gb1 = (gw4 >> 8) & 0xFFu;
+            const uint gb2 = (gw4 >> 16) & 0xFFu;
+            const uint gb3 = (gw4 >> 24) & 0xFFu;
+            float g_dot = 0.0f;
+            g_dot = fma(float(gb0 & 0x0Fu), e0, g_dot); g_dot = fma(float(gb0 >> 4), e1, g_dot);
+            g_dot = fma(float(gb1 & 0x0Fu), e2, g_dot); g_dot = fma(float(gb1 >> 4), e3, g_dot);
+            g_dot = fma(float(gb2 & 0x0Fu), e4, g_dot); g_dot = fma(float(gb2 >> 4), e5, g_dot);
+            g_dot = fma(float(gb3 & 0x0Fu), e6, g_dot); g_dot = fma(float(gb3 >> 4), e7, g_dot);
+
+            const uint ub0 = uw4 & 0xFFu;
+            const uint ub1 = (uw4 >> 8) & 0xFFu;
+            const uint ub2 = (uw4 >> 16) & 0xFFu;
+            const uint ub3 = (uw4 >> 24) & 0xFFu;
+            float u_dot = 0.0f;
+            u_dot = fma(float(ub0 & 0x0Fu), e0, u_dot); u_dot = fma(float(ub0 >> 4), e1, u_dot);
+            u_dot = fma(float(ub1 & 0x0Fu), e2, u_dot); u_dot = fma(float(ub1 >> 4), e3, u_dot);
+            u_dot = fma(float(ub2 & 0x0Fu), e4, u_dot); u_dot = fma(float(ub2 >> 4), e5, u_dot);
+            u_dot = fma(float(ub3 & 0x0Fu), e6, u_dot); u_dot = fma(float(ub3 >> 4), e7, u_dot);
+
+            g_acc[r] = fma(gs, g_dot, g_acc[r]);
+            g_acc[r] = fma(gb, sum, g_acc[r]);
+            u_acc[r] = fma(us, u_dot, u_acc[r]);
+            u_acc[r] = fma(ub, sum, u_acc[r]);
+        }
+    }
+    for (uint g = full_blocks * 4u; g < n_groups; ++g) {
+        const float x0 = float(x[g * kMoEGroupSize + lane * 2u]);
+        const float x1 = float(x[g * kMoEGroupSize + lane * 2u + 1u]);
+        const float sum = x0 + x1;
+        for (uint r = 0; r < NF; ++r) {
+            const uint row = row0 + r;
+            const float gs = float(gateS[row * n_groups + g]);
+            const float gb = float(gateB[row * n_groups + g]);
+            const float us = float(upS[row * n_groups + g]);
+            const float ub = float(upB[row * n_groups + g]);
+            const uint8_t gbv = gateW[row * row_bytes + g * (kMoEGroupSize / 2) + lane];
+            const uint8_t ubv = upW[row * row_bytes + g * (kMoEGroupSize / 2) + lane];
+            float g_dot = fma(float(uint(gbv & 0x0Fu)), x0, 0.0f);
+            g_dot = fma(float(uint(gbv >> 4)), x1, g_dot);
+            float u_dot = fma(float(uint(ubv & 0x0Fu)), x0, 0.0f);
+            u_dot = fma(float(uint(ubv >> 4)), x1, u_dot);
+            g_acc[r] = fma(gs, g_dot, g_acc[r]);
+            g_acc[r] = fma(gb, sum, g_acc[r]);
+            u_acc[r] = fma(us, u_dot, u_acc[r]);
+            u_acc[r] = fma(ub, sum, u_acc[r]);
+        }
+    }
+    for (uint r = 0; r < NF; ++r) {
+        g_out[r] = simd_sum(g_acc[r]);
+        u_out[r] = simd_sum(u_acc[r]);
+    }
+}
+
+template <uint NR>
+static inline void moe_int4_gemv_rows_simd_dev_vec_multi(
+    device const uint8_t* W,
+    device const bfloat* S,
+    device const bfloat* B,
+    device const half* x,
+    uint row0,
+    uint N,
+    uint lane,
+    thread float* out
+) {
+    const uint n_groups = N / kMoEGroupSize;
+    const uint row_bytes = N / 2;
+    float acc[NR];
+    for (uint r = 0; r < NR; ++r) { acc[r] = 0.0f; }
+    const uint full_blocks = n_groups / 4;
+    for (uint blk = 0; blk < full_blocks; ++blk) {
+        const uint byte_base = blk * 128u + lane * 4u;
+        const uint g = blk * 4u + (lane >> 3);
+        const uint elem = byte_base * 2u;
+        const half4 xa = *((device const half4*)(x + elem));
+        const half4 xb = *((device const half4*)(x + elem + 4u));
+        const float e0 = float(xa.x), e1 = float(xa.y);
+        const float e2 = float(xa.z), e3 = float(xa.w);
+        const float e4 = float(xb.x), e5 = float(xb.y);
+        const float e6 = float(xb.z), e7 = float(xb.w);
+        const float sum = e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7;
+        for (uint r = 0; r < NR; ++r) {
+            const uint row = row0 + r;
+            device const ushort* wp = (device const ushort*)(W + row * row_bytes + byte_base);
+            const uint w4 = uint(wp[0]) | (uint(wp[1]) << 16);
+            const float s = float(S[row * n_groups + g]);
+            const float b = float(B[row * n_groups + g]);
+            const uint b0 = w4 & 0xFFu;
+            const uint b1 = (w4 >> 8) & 0xFFu;
+            const uint b2 = (w4 >> 16) & 0xFFu;
+            const uint b3 = (w4 >> 24) & 0xFFu;
+            float dot = 0.0f;
+            dot = fma(float(b0 & 0x0Fu), e0, dot); dot = fma(float(b0 >> 4), e1, dot);
+            dot = fma(float(b1 & 0x0Fu), e2, dot); dot = fma(float(b1 >> 4), e3, dot);
+            dot = fma(float(b2 & 0x0Fu), e4, dot); dot = fma(float(b2 >> 4), e5, dot);
+            dot = fma(float(b3 & 0x0Fu), e6, dot); dot = fma(float(b3 >> 4), e7, dot);
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, sum, acc[r]);
+        }
+    }
+    for (uint g = full_blocks * 4u; g < n_groups; ++g) {
+        const float x0 = float(x[g * kMoEGroupSize + lane * 2u]);
+        const float x1 = float(x[g * kMoEGroupSize + lane * 2u + 1u]);
+        for (uint r = 0; r < NR; ++r) {
+            const uint row = row0 + r;
+            const float s = float(S[row * n_groups + g]);
+            const float b = float(B[row * n_groups + g]);
+            const uint8_t byte = W[row * row_bytes + g * (kMoEGroupSize / 2) + lane];
+            float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
+            dot = fma(float(uint(byte >> 4)), x1, dot);
+            acc[r] = fma(s, dot, acc[r]);
+            acc[r] = fma(b, x0 + x1, acc[r]);
+        }
+    }
+    for (uint r = 0; r < NR; ++r) { out[r] = simd_sum(acc[r]); }
+}
+
+constant constexpr uint kMoERowsWideNF = 4;   // gate/up rows per simdgroup
+constant constexpr uint kMoERowsWideND = 8;   // down rows per threadgroup
+
+// Phase 1: simdgroup s of threadgroup x computes gate/up rows
+// [ (x*sgs + s)*NF, +NF ) of row tg.y's eight experts, flattened as
+// expert*F + f (F % NF == 0, so the NF rows share one expert).
+kernel void moe_phase1_p1_rows_dev_wide(
+    device const RoutedBlobRows& routed [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* x [[buffer(2)]],
+    device half* acts [[buffer(3)]],
+    constant uint& D [[buffer(4)]],
+    constant uint& F [[buffer(5)]],
+    constant uint& top_k [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint sg_count [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint NF = kMoERowsWideNF;
+    const uint DD = moe_fc_d(D);
+    const uint FF = moe_fc_f(F);
+    const uint K = moe_fc_top_k(top_k);
+    const uint row = tg.y;
+    const uint rowg0 = (tg.x * sg_count + sg_idx) * NF;
+    if (rowg0 >= K * FF) return;
+    const uint pair = row * K + rowg0 / FF;
+    const uint f0 = rowg0 % FF;
+
+    device const uint8_t* base = routed.blob[pair];
+    const ExpertOffsets re = routed_offsets;
+    float g[NF];
+    float u[NF];
+    moe_int4_gate_up_rows_simd_dev_vec_u16load_multi<NF>(
+        base + re.gate_W_off,
+        (device const bfloat*)(base + re.gate_s_off),
+        (device const bfloat*)(base + re.gate_b_off),
+        base + re.up_W_off,
+        (device const bfloat*)(base + re.up_s_off),
+        (device const bfloat*)(base + re.up_b_off),
+        x + row * DD, f0, DD, lane, g, u);
+    if (lane == 0) {
+        for (uint r = 0; r < NF; ++r) {
+            acts[pair * FF + f0 + r] = half(moe_hidden_activation(g[r]) * u[r]);
+        }
+    }
+}
+
+// Phase 2: threadgroup (x, row) computes y[row, x*ND .. x*ND+ND); simdgroup k
+// takes rank k's down rows for all ND outputs (D % ND == 0).
+kernel void moe_phase2_down_reduce_k8_rows_wide(
+    device const RoutedBlobRows& routed [[buffer(0)]],
+    constant ExpertOffsets& routed_offsets [[buffer(1)]],
+    device const half* acts [[buffer(2)]],
+    device const half* routing_w [[buffer(3)]],
+    device const half* residual [[buffer(4)]],
+    device half* y [[buffer(5)]],
+    constant uint& D [[buffer(6)]],
+    constant uint& F [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint ND = kMoERowsWideND;
+    threadgroup float partial[8 * ND];
+    const uint DD = moe_fc_d(D);
+    const uint FF = moe_fc_f(F);
+    const uint d0 = tg.x * ND;
+    const uint row = tg.y;
+    if (d0 >= DD) return;
+    const uint pair = row * 8u + sg_idx;
+
+    device const uint8_t* base = routed.blob[pair];
+    const ExpertOffsets re = routed_offsets;
+    device const uint8_t* dW = base + re.down_W_off;
+    device const bfloat* dS = (device const bfloat*)(base + re.down_s_off);
+    device const bfloat* dB = (device const bfloat*)(base + re.down_b_off);
+    device const half* act_slot = acts + pair * FF;
+
+    float value[ND];
+    moe_int4_gemv_rows_simd_dev_vec_multi<ND>(dW, dS, dB, act_slot, d0, FF, lane, value);
+    if (lane == 0) {
+        const float w = float(routing_w[pair]);
+        for (uint i = 0; i < ND; ++i) { partial[sg_idx * ND + i] = w * value[i]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_idx == 0 && lane < ND) {
+        const uint d = d0 + lane;
+        float acc = float(residual[row * DD + d]);
+        acc += partial[0u * ND + lane]; acc += partial[1u * ND + lane];
+        acc += partial[2u * ND + lane]; acc += partial[3u * ND + lane];
+        acc += partial[4u * ND + lane]; acc += partial[5u * ND + lane];
+        acc += partial[6u * ND + lane]; acc += partial[7u * ND + lane];
+        y[row * DD + d] = half(acc);
+    }
+}

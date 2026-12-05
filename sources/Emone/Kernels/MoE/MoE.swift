@@ -106,6 +106,17 @@ final class MoE {
     private let rowsPhase2PSO: MTLComputePipelineState?
     private let rowsPhase1SpecializedPSO: MTLComputePipelineState?
     private let rowsPhase2SpecializedPSO: MTLComputePipelineState?
+    /// The same stages with several outputs per simdgroup
+    /// (`moe_phase1_p1_rows_dev_wide`, `moe_phase2_down_reduce_k8_rows_wide`),
+    /// for a verify block; same per-row arithmetic.
+    private let rowsWidePhase1PSO: MTLComputePipelineState?
+    private let rowsWidePhase2PSO: MTLComputePipelineState?
+    private let rowsWidePhase1SpecializedPSO: MTLComputePipelineState?
+    private let rowsWidePhase2SpecializedPSO: MTLComputePipelineState?
+    /// Gate/up rows per simdgroup and down rows per threadgroup of the wide
+    /// kernels; `kMoERowsWideNF` / `kMoERowsWideND` in moe.metal.
+    static let rowsWideGateUpRows = 4
+    static let rowsWideDownRows = 8
     /// Rows one `encodeRoutedRows` call may carry: the kernels' argument
     /// struct holds 512 pointers.
     static let maxRoutedRows = 64
@@ -271,11 +282,23 @@ final class MoE {
             self.rowsPhase1SpecializedPSO = try context.pipeline(rowsName, constants: moeConstants)
             self.rowsPhase2SpecializedPSO = try context.pipeline(
                 "moe_phase2_down_reduce_k8_rows", constants: moeConstants)
+            self.rowsWidePhase1PSO = try context.pipeline(
+                "moe_phase1_p1_rows_dev_wide", constants: generic)
+            self.rowsWidePhase2PSO = try context.pipeline(
+                "moe_phase2_down_reduce_k8_rows_wide", constants: generic)
+            self.rowsWidePhase1SpecializedPSO = try context.pipeline(
+                "moe_phase1_p1_rows_dev_wide", constants: moeConstants)
+            self.rowsWidePhase2SpecializedPSO = try context.pipeline(
+                "moe_phase2_down_reduce_k8_rows_wide", constants: moeConstants)
         } else {
             self.rowsPhase1PSO = nil
             self.rowsPhase2PSO = nil
             self.rowsPhase1SpecializedPSO = nil
             self.rowsPhase2SpecializedPSO = nil
+            self.rowsWidePhase1PSO = nil
+            self.rowsWidePhase2PSO = nil
+            self.rowsWidePhase1SpecializedPSO = nil
+            self.rowsWidePhase2SpecializedPSO = nil
         }
 
         guard
@@ -588,6 +611,10 @@ final class MoE {
     /// past `maxRoutedRows` runs as several calls over disjoint blocks. Each
     /// call's arguments start at `routedArgOffset`; give each block its own
     /// argument and activation range, or the blocks serialize on them.
+    ///
+    /// `wide` runs the same arithmetic with several outputs per simdgroup
+    /// (four gate/up rows; eight down rows per threadgroup), sharing the
+    /// activation loads between them; the bytes written are the same.
     func encodeRoutedRows(
         commandBuffer: MTLCommandBuffer,
         routedArgBuffer: MTLBuffer,
@@ -599,11 +626,23 @@ final class MoE {
         residual: MTLBuffer, residualOffset: Int = 0,
         y: MTLBuffer, yOffset: Int = 0,
         rows: Int, d: UInt32, f: UInt32,
-        allResident: [MTLBuffer]
+        allResident: [MTLBuffer],
+        wide: Bool = false
     ) throws {
         let specialized = useRealDecodeConstants(d: d, f: f)
-        guard let phase1 = specialized ? rowsPhase1SpecializedPSO : rowsPhase1PSO,
-            let phase2 = specialized ? rowsPhase2SpecializedPSO : rowsPhase2PSO
+        // The wide kernels need whole blocks of outputs per simdgroup.
+        let wide =
+            wide && Int(f) % Self.rowsWideGateUpRows == 0
+            && Int(d) % Self.rowsWideDownRows == 0
+        let phase1PSO =
+            wide
+            ? (specialized ? rowsWidePhase1SpecializedPSO : rowsWidePhase1PSO)
+            : (specialized ? rowsPhase1SpecializedPSO : rowsPhase1PSO)
+        let phase2PSO =
+            wide
+            ? (specialized ? rowsWidePhase2SpecializedPSO : rowsWidePhase2PSO)
+            : (specialized ? rowsPhase2SpecializedPSO : rowsPhase2PSO)
+        guard let phase1 = phase1PSO, let phase2 = phase2PSO
         else { throw MetalError.commandEncoderFailed }
         let half = MemoryLayout<Float16>.stride
         precondition(
@@ -631,9 +670,17 @@ final class MoE {
         first.setBytes(&dimension, length: MemoryLayout<UInt32>.stride, index: 4)
         first.setBytes(&intermediate, length: MemoryLayout<UInt32>.stride, index: 5)
         first.setBytes(&expertCount, length: MemoryLayout<UInt32>.stride, index: 6)
-        first.dispatchThreadgroups(
-            MTLSize(width: (8 * Int(f) + 15) / 16, height: rows, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+        if wide {
+            // Eight simdgroups of `rowsWideGateUpRows` gate/up rows each.
+            let perGroup = 8 * Self.rowsWideGateUpRows
+            first.dispatchThreadgroups(
+                MTLSize(width: (8 * Int(f) + perGroup - 1) / perGroup, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        } else {
+            first.dispatchThreadgroups(
+                MTLSize(width: (8 * Int(f) + 15) / 16, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+        }
         first.releaseEncoder()
         guard let second = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
@@ -649,7 +696,8 @@ final class MoE {
         second.setBytes(&dimension, length: MemoryLayout<UInt32>.stride, index: 6)
         second.setBytes(&intermediate, length: MemoryLayout<UInt32>.stride, index: 7)
         second.dispatchThreadgroups(
-            MTLSize(width: Int(d), height: rows, depth: 1),
+            MTLSize(
+                width: wide ? Int(d) / Self.rowsWideDownRows : Int(d), height: rows, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         second.releaseEncoder()
     }

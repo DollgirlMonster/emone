@@ -154,7 +154,8 @@ extension RealForwardRunner {
                     routingWeightsOffset: block.start * k * half,
                     residual: scratch.h1, residualOffset: block.start * rowBytes,
                     y: scratch.h2, yOffset: block.start * rowBytes,
-                    rows: block.count, d: d, f: f, allResident: slots)
+                    rows: block.count, d: d, f: f, allResident: slots,
+                    wide: Self.takesVerifyRows(t) && !Self.verifyRowsMoENarrow)
             }
         }
         try prefillSplitPoint(&cb, role: "prefill_split_routed_rows")

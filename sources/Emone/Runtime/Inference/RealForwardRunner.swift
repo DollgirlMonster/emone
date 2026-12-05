@@ -1224,6 +1224,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// Both are decode's arithmetic; this is for timing the two.
     static let verifyRowsAttentionPerRow =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_ATTN"] == "per-row"
+    /// `EMONE_VERIFY_ROWS_MOE=narrow`: a verify block's routed experts run
+    /// one output per simdgroup (`MoE.encodeRoutedRows` as the resident short
+    /// prefill does) instead of the wide kernels. Same bytes; for timing.
+    static let verifyRowsMoENarrow =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_MOE"] == "narrow"
 
     /// Whether a chunk of `tokenCount` rows takes the `verifyRows` stages.
     static func takesVerifyRows(_ tokenCount: Int) -> Bool {
