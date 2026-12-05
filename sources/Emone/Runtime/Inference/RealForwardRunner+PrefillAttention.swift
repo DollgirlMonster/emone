@@ -464,16 +464,41 @@ extension RealForwardRunner {
         try prefillSplitPoint(&cb, role: "prefill_split_attn_o_proj")
     }
 
-    /// A verify block's full attention on decode's kernel, one row at a time:
-    /// row r attends over the first `startPosition + r + 1` keys of the cache
-    /// the block has just written, exactly as the decode step for that token
-    /// would (`Attention.encodeFull`, same split geometry for that length).
-    /// The causal prefill kernels tile and sum in another order.
+    /// A verify block's full attention with decode's arithmetic: row r attends
+    /// over the first `startPosition + r + 1` keys of the cache the block has
+    /// just written, exactly as the decode step for that token would
+    /// (`Attention.encodeFull`, same split geometry for that length). The
+    /// causal prefill kernels tile and sum in another order.
+    ///
+    /// The whole block goes in one pass-1 and one pass-2 dispatch
+    /// (`Attention.encodeFullRows`); where that cannot reproduce decode's pass
+    /// 1, or under `EMONE_VERIFY_ROWS_ATTN=per-row`, each row runs
+    /// `encodeFull` on its own, which costs about 0.3 ms per row per layer.
     func encodeVerifyRowsAttention(
         _ cb: MTLCommandBuffer, kv: KVCacheManager, layer L: Int, slot: Int,
         q: MTLBuffer, out: MTLBuffer, startPosition: Int, rows: Int,
         headDim: Int, numKVHeads: Int, qDim: Int
     ) throws {
+        let lastLength = startPosition + rows
+        let keys = kv.keyView(layer: L, slot: slot, validTokenCount: lastLength)
+        let values = kv.valueView(layer: L, slot: slot, validTokenCount: lastLength)
+        if !Self.verifyRowsAttentionPerRow,
+            try attention.encodeFullRows(
+                commandBuffer: cb,
+                q: q, qRowStrideElements: qDim,
+                k: keys.buffer, kOffset: keys.offset,
+                v: values.buffer, vOffset: values.offset,
+                out: out, outRowStrideElements: qDim,
+                headDim: UInt32(headDim),
+                numQHeads: UInt32(cfg.numHeads),
+                numKVHeads: UInt32(numKVHeads),
+                firstSeqLen: UInt32(startPosition + 1),
+                rows: rows,
+                scale: Float(cfg.attentionScale),
+                kvFormat: keys)
+        {
+            return
+        }
         let rowBytes = qDim * MemoryLayout<Float16>.stride
         for row in 0..<rows {
             let seqLen = startPosition + row + 1

@@ -1211,10 +1211,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// sum in another order. Opt-in until measured. Projections at least
     /// 2048 x 2048 run four output rows per simdgroup and smaller ones one
     /// (`DequantInt4GEMV.sharedRowsKernel(m:n:)`); `EMONE_VERIFY_ROWS_GEMV=1`
-    /// or `=4` forces one kernel for all of them.
+    /// or `=4` forces one kernel for all of them. The GDN conv and recurrence
+    /// and full attention take decode's arithmetic too
+    /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`), so the
+    /// block's last row is the bits R decode steps produce
+    /// (`EMONE_FASTPATH_EXACT=1` checks it end to end).
     static let verifyRows =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
     static let verifyRowsMax = 16
+    /// `EMONE_VERIFY_ROWS_ATTN=per-row`: a verify block's full attention runs
+    /// `Attention.encodeFull` once per row instead of one pass for the block.
+    /// Both are decode's arithmetic; this is for timing the two.
+    static let verifyRowsAttentionPerRow =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_ATTN"] == "per-row"
 
     /// Whether a chunk of `tokenCount` rows takes the `verifyRows` stages.
     static func takesVerifyRows(_ tokenCount: Int) -> Bool {

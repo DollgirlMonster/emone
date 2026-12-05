@@ -195,6 +195,10 @@ final class Attention {
     /// argument, and `use_keep` is what actually turns the mask off.
     private let emptyKeepMask: MTLBuffer
     private var splitInFlight: Bool
+    /// Verify-block partials (`encodeFullRows`), [rows, heads, chunks] and the
+    /// same again x head_dim, grown on first use to the largest block seen.
+    private var rowsScratch: (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer, units: Int)?
+    private var rowsPipelines: [String: MTLComputePipelineState] = [:]
 
     /// Number of K/V chunks for a range of `effLen` positions — the split
     /// factor used by the production split path.
@@ -327,6 +331,250 @@ final class Attention {
             preferGQASWA: false,
             kvFormat: kvFormat,
             keepMask: keepMask)
+    }
+
+    /// Largest verify block `encodeFullRows` takes; bounds its geometry table.
+    static let maxBlockRows = 64
+
+    /// Full attention over a verify block (`EMONE_VERIFY_ROWS`): `rows`
+    /// consecutive decode tokens, queries `qRowStrideElements` apart, row r
+    /// attending to keys `[0, firstSeqLen + r)`. Every row gets the bits
+    /// `encodeFull` writes for that token, with that token's own split
+    /// geometry, from one pass-1 and one pass-2 dispatch for the whole block
+    /// (`attention_decode_partial_rows`).
+    ///
+    /// Returns false, having encoded nothing, where decode's pass 1 is one this
+    /// does not reproduce -- the simd pass 1 past `longDecodeMinKeys`, or a
+    /// pass-1 threadgroup narrower than 256 -- or the shape is out of range.
+    /// The caller then runs `encodeFull` per row, which is exact by definition.
+    func encodeFullRows(
+        commandBuffer: MTLCommandBuffer,
+        q: MTLBuffer, qOffset: Int = 0, qRowStrideElements: Int,
+        k: MTLBuffer, kOffset: Int = 0,
+        v: MTLBuffer, vOffset: Int = 0,
+        out: MTLBuffer, outOffset: Int = 0, outRowStrideElements: Int,
+        headDim: UInt32,
+        numQHeads: UInt32,
+        numKVHeads: UInt32,
+        firstSeqLen: UInt32,
+        rows: Int,
+        scale: Float? = nil,
+        kvFormat: KVView? = nil
+    ) throws -> Bool {
+        guard rows >= 1, rows <= Self.maxBlockRows, firstSeqLen > 0,
+            headDim > 0, headDim % 32 == 0, Int(headDim) <= Self.maxHeadDim,
+            numKVHeads > 0, numQHeads % numKVHeads == 0,
+            Int(numQHeads) <= Self.maxQHeads
+        else { return false }
+        guard let geometry = verifyRowsGeometry(
+            headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+            firstSeqLen: firstSeqLen, rows: rows)
+        else { return false }
+        let ncMax = geometry.map { Int($0.z) }.max() ?? 1
+        let units = rows * Int(numQHeads) * ncMax
+        let scratch = try verifyRowsScratch(units: units, headDim: Int(headDim))
+        let partialPSO = try verifyRowsPipeline(
+            "attention_decode_partial_rows",
+            headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads)
+
+        guard let p1 = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        p1.setComputePipelineState(partialPSO)
+        p1.setBuffer(q, offset: qOffset, index: 0)
+        p1.setBuffer(k, offset: kOffset, index: 1)
+        p1.setBuffer(v, offset: vOffset, index: 2)
+        p1.setBuffer(scratch.m, offset: 0, index: 3)
+        p1.setBuffer(scratch.d, offset: 0, index: 4)
+        p1.setBuffer(scratch.o, offset: 0, index: 5)
+        var hd = headDim
+        var nq = numQHeads
+        var nkv = numKVHeads
+        p1.setBytes(&hd, length: MemoryLayout<UInt32>.size, index: 6)
+        p1.setBytes(&nq, length: MemoryLayout<UInt32>.size, index: 7)
+        p1.setBytes(&nkv, length: MemoryLayout<UInt32>.size, index: 8)
+        geometry.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { p1.setBytes(base, length: raw.count, index: 9) }
+        }
+        var rowCount = UInt32(rows)
+        var maxChunks = UInt32(ncMax)
+        var sc = scale ?? Self.defaultScale(headDim: headDim)
+        p1.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 10)
+        p1.setBytes(&maxChunks, length: MemoryLayout<UInt32>.size, index: 11)
+        p1.setBytes(&sc, length: MemoryLayout<Float>.size, index: 12)
+        var kvBits = UInt32(kvFormat?.precision.rawValue ?? 16)
+        var kvStride = UInt32(kvFormat?.stride ?? 0)
+        var kvValueBytes = UInt32(kvFormat?.valueBytes ?? 0)
+        var kvGroupSize = UInt32(kvFormat?.groupSize ?? KVCacheManager.quantizationGroupSize)
+        p1.setBytes(&kvBits, length: MemoryLayout<UInt32>.size, index: 13)
+        p1.setBytes(&kvStride, length: MemoryLayout<UInt32>.size, index: 14)
+        p1.setBytes(&kvValueBytes, length: MemoryLayout<UInt32>.size, index: 15)
+        p1.setBytes(&kvGroupSize, length: MemoryLayout<UInt32>.size, index: 16)
+        var qStride = UInt32(qRowStrideElements)
+        p1.setBytes(&qStride, length: MemoryLayout<UInt32>.size, index: 17)
+        // One simdgroup per (row, head, chunk).
+        let width = max(
+            32, min(Self.threadsPerGroup, partialPSO.maxTotalThreadsPerThreadgroup) / 32 * 32)
+        let unitsPerGroup = width / 32
+        p1.dispatchThreadgroups(
+            MTLSize(width: (units + unitsPerGroup - 1) / unitsPerGroup, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        p1.releaseEncoder()
+
+        // Pass 2 with decode's combine specialization for each row's chunk
+        // count: rows that would take different pipelines go in their own
+        // dispatch (at most two runs: short contexts change the count).
+        var first = 0
+        while first < rows {
+            let key = combineChunksConstant(
+                headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                numChunks: Int(geometry[first].z))
+            var end = first + 1
+            while end < rows,
+                combineChunksConstant(
+                    headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                    numChunks: Int(geometry[end].z)) == key
+            {
+                end += 1
+            }
+            try encodeVerifyRowsCombine(
+                commandBuffer: commandBuffer, scratch: scratch, geometry: geometry,
+                out: out, outOffset: outOffset, outRowStrideElements: outRowStrideElements,
+                headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                ncMax: ncMax, rows: first..<end, specialization: key)
+            first = end
+        }
+        return true
+    }
+
+    /// Each row's decode split geometry as (seq_len, chunk_len, num_chunks, 0),
+    /// or nil when some row's decode pass 1 is not the serial 256-wide kernel.
+    private func verifyRowsGeometry(
+        headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+        firstSeqLen: UInt32, rows: Int
+    ) -> [SIMD4<UInt32>]? {
+        var geometry: [SIMD4<UInt32>] = []
+        geometry.reserveCapacity(rows)
+        for row in 0..<rows {
+            let seqLen = firstSeqLen + UInt32(row)
+            let split = Self.splitGeometry(
+                numQHeads: numQHeads, numKVHeads: numKVHeads,
+                seqLen: seqLen, kvStart: 0, preferGQASWA: false,
+                longDecode: longDecodeOn)
+            // encodeSplit's simd pass-1 condition for a dense full layer.
+            let longDense = longDecodeOn && split.effectiveLength >= Self.longDecodeMinKeys
+            if longDense, headDim <= 256, simdPartialEnabled { return nil }
+            let decodePass1 = partialPipeline(
+                headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                numChunks: split.numChunks, useGQAPartial: false)
+            guard
+                min(Self.threadsPerGroup, decodePass1.maxTotalThreadsPerThreadgroup)
+                    == Self.threadsPerGroup
+            else { return nil }
+            geometry.append(
+                SIMD4(seqLen, UInt32(split.chunkLength), UInt32(split.numChunks), 0))
+        }
+        return geometry
+    }
+
+    /// The chunk-count specialization `combinePipeline` gives decode's pass 2
+    /// for this shape: nil for the generic pipeline, 0 for head/shape constants
+    /// only, 16 for the 16-chunk variant.
+    private func combineChunksConstant(
+        headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32, numChunks: Int
+    ) -> UInt32? {
+        let specialized =
+            (headDim == 256 && numQHeads == 16 && numKVHeads == 8)
+            || (headDim == 512 && numQHeads == 16 && numKVHeads == 2)
+        guard specialized else { return nil }
+        return numChunks == 16 ? 16 : 0
+    }
+
+    private func encodeVerifyRowsCombine(
+        commandBuffer: MTLCommandBuffer,
+        scratch: (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer, units: Int),
+        geometry: [SIMD4<UInt32>],
+        out: MTLBuffer, outOffset: Int, outRowStrideElements: Int,
+        headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+        ncMax: Int, rows: Range<Int>, specialization: UInt32?
+    ) throws {
+        let pso = try verifyRowsPipeline(
+            "attention_decode_combine_rows",
+            headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+            specialized: specialization != nil,
+            numChunks: specialization == 16 ? 16 : nil)
+        guard let p2 = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        p2.setComputePipelineState(pso)
+        p2.setBuffer(scratch.m, offset: 0, index: 0)
+        p2.setBuffer(scratch.d, offset: 0, index: 1)
+        p2.setBuffer(scratch.o, offset: 0, index: 2)
+        p2.setBuffer(out, offset: outOffset, index: 3)
+        var hd = headDim
+        p2.setBytes(&hd, length: MemoryLayout<UInt32>.size, index: 4)
+        geometry.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { p2.setBytes(base, length: raw.count, index: 5) }
+        }
+        var maxChunks = UInt32(ncMax)
+        var nq = numQHeads
+        var outStride = UInt32(outRowStrideElements)
+        var firstRow = UInt32(rows.lowerBound)
+        p2.setBytes(&maxChunks, length: MemoryLayout<UInt32>.size, index: 6)
+        p2.setBytes(&nq, length: MemoryLayout<UInt32>.size, index: 7)
+        p2.setBytes(&outStride, length: MemoryLayout<UInt32>.size, index: 8)
+        p2.setBytes(&firstRow, length: MemoryLayout<UInt32>.size, index: 9)
+        let width = min(Self.threadsPerGroup, pso.maxTotalThreadsPerThreadgroup)
+        p2.dispatchThreadgroups(
+            MTLSize(width: Int(numQHeads), height: rows.count, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        p2.releaseEncoder()
+    }
+
+    /// `specialized` folds head_dim and the head counts as constants, as decode's
+    /// specialized pipelines do; `numChunks` folds the chunk count as well.
+    private func verifyRowsPipeline(
+        _ name: String,
+        headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+        specialized: Bool = true, numChunks: UInt32? = nil
+    ) throws -> MTLComputePipelineState {
+        let shape = specialized ? "\(headDim)/\(numQHeads)/\(numKVHeads)" : "-"
+        let key = "\(name)/\(shape)/\(numChunks.map { String($0) } ?? "-")"
+        if let pso = rowsPipelines[key] { return pso }
+        let pso: MTLComputePipelineState
+        if specialized {
+            pso = try Self.specializedPipeline(
+                ctx, name, headDim: headDim, numQHeads: numQHeads,
+                numKVHeads: numKVHeads, numChunks: numChunks)
+        } else {
+            pso = try ctx.pipeline(name)
+        }
+        rowsPipelines[key] = pso
+        return pso
+    }
+
+    private func verifyRowsScratch(
+        units: Int, headDim: Int
+    ) throws -> (m: MTLBuffer, d: MTLBuffer, o: MTLBuffer, units: Int) {
+        if let scratch = rowsScratch, scratch.units >= units, scratch.o.length
+            >= units * headDim * MemoryLayout<Float>.size
+        {
+            return scratch
+        }
+        guard
+            let m = ctx.device.makeBuffer(
+                length: units * MemoryLayout<Float>.size, options: .storageModePrivate),
+            let d = ctx.device.makeBuffer(
+                length: units * MemoryLayout<Float>.size, options: .storageModePrivate),
+            let o = ctx.device.makeBuffer(
+                length: units * headDim * MemoryLayout<Float>.size,
+                options: .storageModePrivate)
+        else {
+            throw MetalError.bufferAllocationFailed("attention verify-rows scratch")
+        }
+        let scratch = (m: m, d: d, o: o, units: units)
+        rowsScratch = scratch
+        return scratch
     }
 
     /// Two-pass split-KV (Flash-Decoding) dispatch shared by SWA and full
