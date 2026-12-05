@@ -673,9 +673,15 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 context: context,
                 weightBits: model.embeddingWeightBits)
         self.rms = try RMSNorm(context: context)
+        // The 4-bit head is the largest GEMV a token runs; folded like the
+        // projections (`foldHeadShape`), for decode and the verify block alike.
+        let headShapes: [(m: Int, n: Int)] =
+            model.lmHeadWeightBits == 4 && Self.foldHeadShape
+            ? [(m: cfg.vocabSize, n: cfg.hiddenSize)]
+            : []
         self.int4 = try DequantInt4GEMV(
             context: context,
-            additionalShapes: cfg.decodeInt4GEMVShapes)
+            additionalShapes: cfg.decodeInt4GEMVShapes + headShapes)
         // One affine dispatcher per width the model's *roles* actually use.
         // Most families need one (their roles share the attention slot); the
         // dense Qwen 3.5 installs need two at once, because their full-attention
@@ -803,7 +809,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.prefillFinalRowHead = try PrefillFinalRowHeadInt4(
             context: context,
             maxD: cfg.hiddenSize,
-            weightBits: model.lmHeadWeightBits)
+            weightBits: model.lmHeadWeightBits,
+            additionalShapes: headShapes)
 
         // Qwen 3.6 kernels, keyed off the data flags so architectures that
         // never dispatch them pay no PSO compile cost.
@@ -1223,6 +1230,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     static let verifyRows =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
     static let verifyRowsMax = 16
+    /// The 4-bit LM head's (vocab, hidden) GEMV compiled constant-folded, as
+    /// the decode projections are (`ArchConfig.decodeInt4GEMVShapes`; a
+    /// folded 4096 x 2048 measured 141 GB/s against the generic 102). The
+    /// logits head (the server's, and the verify block's) gets the folded
+    /// one-input, two-row and shared-rows pipelines; each output is held to
+    /// the generic pipeline's bits (`Int4SharedRowsTests`), and
+    /// `EmoneBench head_rows` times both. `EMONE_HEAD_FOLD=0` keeps the
+    /// generic pipelines.
+    static let foldHeadShape =
+        ProcessInfo.processInfo.environment["EMONE_HEAD_FOLD"] != "0"
     /// `EMONE_VERIFY_ROWS_ATTN=per-row`: a verify block's full attention runs
     /// `Attention.encodeFull` once per row instead of one pass for the block.
     /// Both are decode's arithmetic; this is for timing the two.

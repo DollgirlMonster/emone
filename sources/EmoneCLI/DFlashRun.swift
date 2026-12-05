@@ -215,6 +215,21 @@ public enum DFlashRunCommand {
         }
     }
 
+    /// FNV-1a over the tokens' little-endian bytes: a run's plain greedy
+    /// output, printed per prompt so two runs (two builds, or a switch on and
+    /// off) can be checked for the same tokens.
+    static func tokenHash(_ tokens: [Int32]) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for token in tokens {
+            var bits = UInt32(bitPattern: token)
+            for _ in 0..<4 {
+                hash = (hash ^ UInt64(bits & 0xFF)) &* 0x0000_0100_0000_01b3
+                bits >>= 8
+            }
+        }
+        return hash
+    }
+
     /// The first index where `a` and `b` differ, counting a missing token as
     /// a difference; nil when they are the same.
     static func firstDifference(_ a: [Int32], _ b: [Int32]) -> Int? {
@@ -344,11 +359,12 @@ public enum DFlashRunCommand {
                 say("# prompt \(index) skipped: \(ids.count) tokens is too long")
                 continue
             }
-            let (tally, firstMismatch, n) = try await runPrompt(
+            let (tally, firstMismatch, n, plainHash) = try await runPrompt(
                 ids, options: o, loaded: loaded, drafter: drafter, online: &online)
             total.merge(tally)
             let match = firstMismatch.map { "differ_at=\($0)" } ?? "identical"
-            say("\(index)\t\(ids.count)\t\(n)\t\(tally.line)\t\(match)")
+            let hash = String(plainHash, radix: 16)
+            say("\(index)\t\(ids.count)\t\(n)\t\(tally.line)\t\(match)\tplain_fnv=\(hash)")
         }
         say("SUMMARY\t" + total.line)
         if let online { say("# online cost (ms after the draft by rows): \(online.summary)") }
@@ -388,12 +404,13 @@ public enum DFlashRunCommand {
         }
     }
 
-    /// One prompt's two runs, plain greedy decode then speculative, and
-    /// where (if anywhere) the speculative tokens first differ.
+    /// One prompt's two runs, plain greedy decode then speculative: the
+    /// tally, where (if anywhere) the speculative tokens first differ, the
+    /// plain token count and the plain tokens' `tokenHash`.
     static func runPrompt(
         _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded,
         drafter: DFlashDrafter, online: inout OnlineCost?
-    ) async throws -> (Tally, Int?, Int) {
+    ) async throws -> (Tally, Int?, Int, UInt64) {
         let runner = loaded.runner
         var tally = Tally()
 
@@ -501,6 +518,6 @@ public enum DFlashRunCommand {
         tally.specTokens = out.count
         let firstMismatch = firstDifference(out, plain)
         if firstMismatch != nil { tally.mismatches = 1 }
-        return (tally, firstMismatch, plain.count)
+        return (tally, firstMismatch, plain.count, tokenHash(plain))
     }
 }

@@ -11,7 +11,8 @@ import Testing
 /// output rows per simdgroup): one input, partial and full input blocks, two
 /// blocks, a group count with a scalar remainder, output counts that leave
 /// the four-row kernel a partial simdgroup or idle ones, strided rows, and a
-/// constant-folded shape against the constant-folded one-input pipeline.
+/// constant-folded shape against the constant-folded one-input pipeline, and
+/// the folded head shape against the generic one.
 @Suite struct Int4SharedRowsTests {
 
     private struct LCG {
@@ -82,9 +83,67 @@ import Testing
         try Self.check(ctx, gemv, kernel: kernel, m: 64, n: 512, inputs: 9)
     }
 
+    /// The LM head's shape class (n = 2048, eight full blocks, m not a
+    /// multiple of 32) folded, as the runner folds the head
+    /// (`RealForwardRunner.foldHeadShape`): the folded rows pipelines against
+    /// the folded one-input pipeline, which the verify block needs, and
+    /// against the generic one, which the head ran before it was folded. So
+    /// folding moves neither decode's head numerics nor the verify block's.
+    @Test(arguments: DequantInt4GEMV.SharedRowsKernel.allCases)
+    func foldedHeadShapeMatchesTheGenericGEMVExactly(
+        kernel: DequantInt4GEMV.SharedRowsKernel
+    ) throws {
+        let ctx = try MetalContext()
+        let (m, n) = (1_002, 2_048)
+        let folded = try DequantInt4GEMV(context: ctx, additionalShapes: [(m: m, n: n)])
+        let generic = try DequantInt4GEMV(context: ctx)
+        for inputs in [1, 4, 8] {
+            try Self.check(ctx, folded, kernel: kernel, m: m, n: n, inputs: inputs)
+            try Self.check(
+                ctx, folded, kernel: kernel, m: m, n: n, inputs: inputs, reference: generic)
+        }
+    }
+
+    /// The head's two-row pipeline (an MTP verify's `encodeLogitsPair`) is
+    /// folded with it: folded and generic write the same bits.
+    @Test func foldedHeadShapeTwoRowsMatchTheGenericTwoRows() throws {
+        let ctx = try MetalContext()
+        let (m, n) = (1_002, 2_048)
+        var rng = LCG(state: 2_048_002)
+        let groups = m * n / Quantization.groupSize
+        let weights = try Self.buffer(
+            ctx, (0..<(m * n / 2)).map { _ in UInt8(rng.next() & 0xFF) })
+        let scales = try Self.buffer(
+            ctx, (0..<groups).map { _ in Self.bf16(0.01 + abs(rng.unit()) * 0.05) })
+        let biases = try Self.buffer(
+            ctx, (0..<groups).map { _ in Self.bf16(rng.unit() * 0.1) })
+        let x = try Self.buffer(ctx, (0..<(2 * n)).map { _ in Float16(rng.unit()) })
+        let bytes = 2 * m * MemoryLayout<Float16>.stride
+        let outputs = try [Self.zeroed(ctx, bytes: bytes), Self.zeroed(ctx, bytes: bytes)]
+        let gemvs = try [
+            DequantInt4GEMV(context: ctx, additionalShapes: [(m: m, n: n)]),
+            DequantInt4GEMV(context: ctx),
+        ]
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        for (gemv, y) in zip(gemvs, outputs) {
+            try gemv.encodeTwoRows(
+                commandBuffer: cb, weights: weights, scales: scales, biases: biases,
+                x: x, y: y, m: UInt32(m), n: UInt32(n))
+        }
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(cb.error == nil)
+        #expect(memcmp(outputs[0].contents(), outputs[1].contents(), bytes) == 0)
+        let untouched = try Self.zeroed(ctx, bytes: bytes)
+        #expect(memcmp(untouched.contents(), outputs[0].contents(), bytes) != 0)
+    }
+
+    /// `gemv`'s shared rows against one-input dispatches of `reference`
+    /// (by default `gemv` itself), bit for bit.
     private static func check(
         _ ctx: MetalContext, _ gemv: DequantInt4GEMV, kernel: DequantInt4GEMV.SharedRowsKernel,
-        m: Int, n: Int, inputs: Int, xPad: Int = 0, yPad: Int = 0
+        m: Int, n: Int, inputs: Int, xPad: Int = 0, yPad: Int = 0,
+        reference: DequantInt4GEMV? = nil
     ) throws {
         var rng = LCG(state: UInt64(m * 131 + n * 7 + inputs))
         let groups = m * n / Quantization.groupSize
@@ -100,7 +159,7 @@ import Testing
         let shared = try zeroed(ctx, bytes: bytes)
         let cb = try #require(ctx.queue.makeCommandBuffer())
         for row in 0..<inputs {
-            try gemv.encode(
+            try (reference ?? gemv).encode(
                 commandBuffer: cb, weights: weights, scales: scales, biases: biases,
                 x: x, xOffset: row * xStride * half, y: perInput, yOffset: row * yStride * half,
                 m: UInt32(m), n: UInt32(n))

@@ -459,4 +459,13 @@ import Testing
         #expect(DFlashRunCommand.firstDifference([1, 2], [1, 2, 3]) == 2)
         #expect(DFlashRunCommand.firstDifference([], []) == nil)
     }
+
+    /// FNV-1a 64 over each token's four little-endian bytes, order-sensitive.
+    @Test func hashesThePlainTokens() {
+        #expect(DFlashRunCommand.tokenHash([]) == 0xcbf2_9ce4_8422_2325)
+        #expect(DFlashRunCommand.tokenHash([1]) == 0xad2a_ca77_4798_5764)
+        #expect(DFlashRunCommand.tokenHash([1, 2]) == 0xc9c2_8939_c996_68c6)
+        #expect(DFlashRunCommand.tokenHash([2, 1]) == 0x46c2_da3b_e7c3_1176)
+        #expect(DFlashRunCommand.tokenHash([-1]) == 0x994f_7665_3e2a_3951)
+    }
 }

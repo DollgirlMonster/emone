@@ -9,11 +9,19 @@ final class PrefillFinalRowHeadInt4 {
     private let normedPair: MTLBuffer
     private let maxD: Int
 
-    init(context: MetalContext, maxD: Int = 2816, weightBits: Int = 4) throws {
+    /// `additionalShapes`: GEMV shapes to compile constant-folded, as
+    /// `DequantInt4GEMV` takes them (the runner passes the head's).
+    init(
+        context: MetalContext, maxD: Int = 2816, weightBits: Int = 4,
+        additionalShapes: [(m: Int, n: Int)] = []
+    ) throws {
         precondition(maxD > 0, "maxD must be positive")
         precondition([4, 8].contains(weightBits))
         self.rms = try RMSNorm(context: context)
-        self.int4 = weightBits == 4 ? try DequantInt4GEMV(context: context) : nil
+        self.int4 =
+            weightBits == 4
+            ? try DequantInt4GEMV(context: context, additionalShapes: additionalShapes)
+            : nil
         self.affine =
             weightBits == 4
             ? nil
