@@ -225,6 +225,20 @@ final class Attention {
     static let longDecodeMinKeys = 4_096
     static let longDecodeChunkKeys = 1_024
 
+    /// `EMONE_ATTN_DECODE_SIMD=1`: dense full attention takes the simdgroup
+    /// pass 1 at every length, not only past `longDecodeMinKeys` or under a
+    /// selection, with the same chunks. The serial pass 1 spends a two-barrier
+    /// block reduction on every key; at 1k keys it is ~1.4 ms of each verify
+    /// row on Qwen 3.6 (M1 Max). The verify block follows decode
+    /// (`attention_decode_partial_simd_rows`). Off by default: it sums keys in
+    /// another order than the serial pass 1, so decode's bits move.
+    static let decodeSimdEnabled =
+        ProcessInfo.processInfo.environment["EMONE_ATTN_DECODE_SIMD"] == "1"
+    /// Set from `ModelProfile.decodeSimd` by the runner; nil reads the
+    /// environment here.
+    var decodeSimdOverride: Bool?
+    private var decodeSimdOn: Bool { decodeSimdOverride ?? Self.decodeSimdEnabled }
+
     static func splitGeometry(
         numQHeads: UInt32,
         numKVHeads: UInt32,
@@ -340,13 +354,15 @@ final class Attention {
     /// consecutive decode tokens, queries `qRowStrideElements` apart, row r
     /// attending to keys `[0, firstSeqLen + r)`. Every row gets the bits
     /// `encodeFull` writes for that token, with that token's own split
-    /// geometry, from one pass-1 and one pass-2 dispatch for the whole block
-    /// (`attention_decode_partial_rows`).
+    /// geometry and pass 1, from one pass-1 and one pass-2 dispatch for the
+    /// whole block (`attention_decode_partial_rows` for the serial pass 1,
+    /// `attention_decode_partial_simd_rows` for the simdgroup one).
     ///
     /// Returns false, having encoded nothing, where decode's pass 1 is one this
-    /// does not reproduce -- the simd pass 1 past `longDecodeMinKeys`, or a
-    /// pass-1 threadgroup narrower than 256 -- or the shape is out of range.
-    /// The caller then runs `encodeFull` per row, which is exact by definition.
+    /// does not reproduce -- rows on both sides of a pass-1 switch, a serial
+    /// pass-1 threadgroup narrower than 256, a simdgroup one of another width
+    /// than this kernel's -- or the shape is out of range. The caller then
+    /// runs `encodeFull` per row, which is exact by definition.
     func encodeFullRows(
         commandBuffer: MTLCommandBuffer,
         q: MTLBuffer, qOffset: Int = 0, qRowStrideElements: Int,
@@ -367,16 +383,25 @@ final class Attention {
             Int(numQHeads) <= Self.maxQHeads
         else { return false }
         guard
-            let geometry = verifyRowsGeometry(
+            let plan = verifyRowsGeometry(
                 headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
                 firstSeqLen: firstSeqLen, rows: rows)
         else { return false }
+        let geometry = plan.geometry
         let ncMax = geometry.map { Int($0.z) }.max() ?? 1
         let units = rows * Int(numQHeads) * ncMax
-        let scratch = try verifyRowsScratch(units: units, headDim: Int(headDim))
         let partialPSO = try verifyRowsPipeline(
-            "attention_decode_partial_rows",
+            plan.simdWidth == nil
+                ? "attention_decode_partial_rows" : "attention_decode_partial_simd_rows",
             headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads)
+        // The simdgroup pass 1 deals keys out by simdgroup count, so its
+        // threadgroups must be as wide as decode's.
+        if let width = plan.simdWidth,
+            min(Self.threadsPerGroup, partialPSO.maxTotalThreadsPerThreadgroup) != width
+        {
+            return false
+        }
+        let scratch = try verifyRowsScratch(units: units, headDim: Int(headDim))
 
         guard let p1 = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
@@ -413,13 +438,21 @@ final class Attention {
         p1.setBytes(&kvGroupSize, length: MemoryLayout<UInt32>.size, index: 16)
         var qStride = UInt32(qRowStrideElements)
         p1.setBytes(&qStride, length: MemoryLayout<UInt32>.size, index: 17)
-        // One simdgroup per (row, head, chunk).
-        let width = max(
-            32, min(Self.threadsPerGroup, partialPSO.maxTotalThreadsPerThreadgroup) / 32 * 32)
-        let unitsPerGroup = width / 32
-        p1.dispatchThreadgroups(
-            MTLSize(width: (units + unitsPerGroup - 1) / unitsPerGroup, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        if let width = plan.simdWidth {
+            // One threadgroup per (row, head, chunk).
+            p1.setBuffer(emptyKeepMask, offset: 0, index: 18)
+            p1.dispatchThreadgroups(
+                MTLSize(width: units, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        } else {
+            // One simdgroup per (row, head, chunk).
+            let width = max(
+                32, min(Self.threadsPerGroup, partialPSO.maxTotalThreadsPerThreadgroup) / 32 * 32)
+            let unitsPerGroup = width / 32
+            p1.dispatchThreadgroups(
+                MTLSize(width: (units + unitsPerGroup - 1) / unitsPerGroup, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        }
         p1.releaseEncoder()
 
         // Pass 2 with decode's combine specialization for each row's chunk
@@ -449,13 +482,16 @@ final class Attention {
     }
 
     /// Each row's decode split geometry as (seq_len, chunk_len, num_chunks, 0),
-    /// or nil when some row's decode pass 1 is not the serial 256-wide kernel.
+    /// and which pass 1 decode runs for every row: the serial one
+    /// (`simdWidth` nil) or the simdgroup one at that threadgroup width. Nil
+    /// when the rows' pass 1 differ, or a serial one is narrower than 256.
     private func verifyRowsGeometry(
         headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
         firstSeqLen: UInt32, rows: Int
-    ) -> [SIMD4<UInt32>]? {
+    ) -> (geometry: [SIMD4<UInt32>], simdWidth: Int?)? {
         var geometry: [SIMD4<UInt32>] = []
         geometry.reserveCapacity(rows)
+        var widths: Set<Int?> = []
         for row in 0..<rows {
             let seqLen = firstSeqLen + UInt32(row)
             let split = Self.splitGeometry(
@@ -464,18 +500,27 @@ final class Attention {
                 longDecode: longDecodeOn)
             // encodeSplit's simd pass-1 condition for a dense full layer.
             let longDense = longDecodeOn && split.effectiveLength >= Self.longDecodeMinKeys
-            if longDense, headDim <= 256, simdPartialEnabled { return nil }
-            let decodePass1 = partialPipeline(
-                headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
-                numChunks: split.numChunks, useGQAPartial: false)
-            guard
-                min(Self.threadsPerGroup, decodePass1.maxTotalThreadsPerThreadgroup)
-                    == Self.threadsPerGroup
-            else { return nil }
+            if longDense || decodeSimdOn, headDim <= 256, simdPartialEnabled,
+                let simd = simdPartialPipeline(
+                    headDim: headDim, numQHeads: numQHeads,
+                    numKVHeads: numKVHeads, numChunks: split.numChunks)
+            {
+                widths.insert(min(Self.threadsPerGroup, simd.maxTotalThreadsPerThreadgroup))
+            } else {
+                let decodePass1 = partialPipeline(
+                    headDim: headDim, numQHeads: numQHeads, numKVHeads: numKVHeads,
+                    numChunks: split.numChunks, useGQAPartial: false)
+                guard
+                    min(Self.threadsPerGroup, decodePass1.maxTotalThreadsPerThreadgroup)
+                        == Self.threadsPerGroup
+                else { return nil }
+                widths.insert(nil)
+            }
             geometry.append(
                 SIMD4(seqLen, UInt32(split.chunkLength), UInt32(split.numChunks), 0))
         }
-        return geometry
+        guard widths.count == 1, let width = widths.first else { return nil }
+        return (geometry, width)
     }
 
     /// The chunk-count specialization `combinePipeline` gives decode's pass 2
@@ -645,7 +690,8 @@ final class Attention {
             numChunks: nChunks,
             useGQAPartial: useSWAGQAPartial,
             ringCapacity: ringCapacity)
-        if keepMask != nil || longDense, !useSWAGQAPartial, ringCapacity == 0, headDim % 32 == 0,
+        if keepMask != nil || longDense || (decodeSimdOn && !preferGQASWA),
+            !useSWAGQAPartial, ringCapacity == 0, headDim % 32 == 0,
             headDim <= 256,
             simdPartialEnabled,
             let simd = simdPartialPipeline(

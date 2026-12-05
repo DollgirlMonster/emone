@@ -722,6 +722,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.attention = try Attention(context: context)
         self.attention.simdPartialOverride = profile.attentionSimdPartial
         self.attention.longDecodeOverride = profile.decodeLong
+        self.attention.decodeSimdOverride = profile.decodeSimd
         self.kvQuantizer =
             runtimeConfiguration.kvCachePrecision.isQuantized
             ? try KVCacheQuantizer(context: context) : nil

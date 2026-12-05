@@ -97,6 +97,10 @@ public struct ModelProfile: Sendable, Equatable {
     /// with context. Same rule as the prefill switches;
     /// `EMONE_ATTN_DECODE_LONG` overrides.
     public var decodeLong: Bool
+    /// Dense full-attention decode on the simdgroup pass 1 at every length
+    /// (`Attention.decodeSimdEnabled`), the verify block with it. Off: it
+    /// moves decode's bits. `EMONE_ATTN_DECODE_SIMD` overrides.
+    public var decodeSimd = false
     /// Prefill chunks of 3 to 31 tokens on the tiled simdgroup QMM (with
     /// `prefillDenseQMM`) instead of one GEMV per token. Below 32 tokens the
     /// per-token path costs a dispatch per row, so a 15-token chunk was slower
@@ -493,6 +497,7 @@ public struct ModelProfile: Sendable, Equatable {
         if let v = env["EMONE_PREFILL_QSA_PACKED"] { profile.prefillQSAPacked = v == "1" }
         if let v = env["EMONE_PREFILL_ROUTER_LOGITS"] { profile.prefillRouterLogits = v == "1" }
         if let v = env["EMONE_ATTN_DECODE_LONG"] { profile.decodeLong = v == "1" }
+        if let v = env["EMONE_ATTN_DECODE_SIMD"] { profile.decodeSimd = v == "1" }
         profile.prefillSmallChunkQMM = smallChunkQMM.contains(profile.key)
         if let v = env["EMONE_PREFILL_SMALL_QMM"] { profile.prefillSmallChunkQMM = v == "1" }
         profile.prefillFlashKeySplit = flashKeySplitRows.contains(profile.key)
@@ -540,6 +545,7 @@ public struct ModelProfile: Sendable, Equatable {
             + "routed_qmm=\(prefillRoutedQMM) dense_qmm=\(prefillDenseQMM) "
             + "dense_flash=\(prefillDenseFlash) qsa_packed=\(prefillQSAPacked) "
             + "router_logits=\(prefillRouterLogits) decode_long=\(decodeLong) "
+            + "decode_simd=\(decodeSimd) "
             + "small_qmm=\(prefillSmallChunkQMM) flash_split=\(prefillFlashKeySplit)"
     }
 }

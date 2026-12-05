@@ -641,57 +641,47 @@ void attention_decode_combine_rows(
 // (m, d, o) partial layout, so attention_decode_combine is unchanged. The
 // summation order differs from the serial kernel (keys interleave across
 // simdgroups), so this is selected only when a sparse selection is in play --
-// past the dense window -- and the short-prompt goldens keep the old kernel.
-// Requires head_dim % 32 == 0 and head_dim <= 512.
+// past the dense window -- or a switch asks for it (EMONE_ATTN_DECODE_LONG
+// past 4,096 keys, EMONE_ATTN_DECODE_SIMD at every length), and the
+// short-prompt goldens keep the old kernel. Requires head_dim % 32 == 0 and
+// head_dim <= 512.
 // ============================================================================
 // head_dim <= 256 for this kernel: the merge buffer is what bounds
 // threadgroup memory (8 x 256 floats = 8 KB) and so threadgroups per core.
 constant constexpr uint kAttnSimdMaxHeadDim = 256u;
 constant constexpr uint kAttnSimdMaxDimsPerLane = kAttnSimdMaxHeadDim / 32u;
 
-[[kernel, max_total_threads_per_threadgroup(kAttnThreads)]]
-void attention_decode_partial_simd(
-    device const half*  Q             [[buffer(0)]],
-    device const uchar* K             [[buffer(1)]],
-    device const uchar* V             [[buffer(2)]],
-    device       float* m_out         [[buffer(3)]],
-    device       float* d_out         [[buffer(4)]],
-    device       float* o_out         [[buffer(5)]],
-    constant     uint&  head_dim      [[buffer(6)]],
-    constant     uint&  num_q_heads   [[buffer(7)]],
-    constant     uint&  num_kv_heads  [[buffer(8)]],
-    constant     uint&  seq_len       [[buffer(9)]],
-    constant     uint&  kv_start      [[buffer(10)]],
-    constant     uint&  chunk_len     [[buffer(11)]],
-    constant     uint&  num_chunks    [[buffer(12)]],
-    constant     float& scale         [[buffer(13)]],
-    constant     uint&  kv_bits       [[buffer(14)]],
-    constant     uint&  kv_stride     [[buffer(15)]],
-    constant     uint&  kv_value_bytes [[buffer(16)]],
-    constant     uint&  kv_group_size [[buffer(17)]],
-    device const uchar* keep          [[buffer(18)]],
-    constant     uint&  use_keep      [[buffer(19)]],
-    uint tg_id           [[threadgroup_position_in_grid]],
-    uint lid             [[thread_position_in_threadgroup]],
-    uint lsize           [[threads_per_threadgroup]],
-    uint lane            [[thread_index_in_simdgroup]],
-    uint sg              [[simdgroup_index_in_threadgroup]],
-    uint simdgroups      [[simdgroups_per_threadgroup]]
+// The simdgroup pass 1 for one (head, chunk) over keys [p_start, p_end):
+// the body of attention_decode_partial_simd, and of
+// attention_decode_partial_simd_rows, which runs it for every row of a verify
+// block, so each row comes out as decode writes it. `m_dst`, `d_dst` and
+// `o_dst` are this (head, chunk)'s partial slots.
+static inline void attn_simd_partial_body(
+    device const half*  Q_row,
+    device const uchar* K,
+    device const uchar* V,
+    device       float* m_dst,
+    device       float* d_dst,
+    device       float* o_dst,
+    const uint HD,
+    const uint NKV,
+    const uint kv_head,
+    const uint p_start,
+    const uint p_end,
+    const float sc,
+    const uint kv_bits,
+    const uint kv_stride,
+    const uint kv_value_bytes,
+    const uint kv_group_size,
+    device const uchar* keep,
+    const uint use_keep,
+    const uint lane,
+    const uint sg,
+    const uint simdgroups,
+    threadgroup float* m_sg,
+    threadgroup float* d_sg,
+    threadgroup float* o_sg
 ) {
-    threadgroup float m_sg[kAttnMaxSimdGroups];
-    threadgroup float d_sg[kAttnMaxSimdGroups];
-    threadgroup float o_sg[kAttnMaxSimdGroups * kAttnSimdMaxHeadDim];
-    const uint HD = attn_fc_head_dim(head_dim);
-    const uint NQ = attn_fc_num_q_heads(num_q_heads);
-    const uint NKV = attn_fc_num_kv_heads(num_kv_heads);
-    const uint NC = attn_fc_num_chunks(num_chunks);
-    const uint q_head = tg_id / NC;
-    const uint chunk  = tg_id % NC;
-    const uint p_start = kv_start + chunk * chunk_len;
-    uint p_end = p_start + chunk_len;
-    if (p_end > seq_len) { p_end = seq_len; }
-    const uint kv_head = q_head / (NQ / NKV);
-    device const half* Q_row = Q + uint(q_head) * HD;
     const uint dpl = HD / 32u;                 // dims per lane
     const uint d0 = lane * dpl;                // this lane's first dim
     float q_reg[kAttnSimdMaxDimsPerLane];
@@ -702,7 +692,6 @@ void attention_decode_partial_simd(
     }
     const uint row_elems = NKV * HD;
     const uint flat0 = kv_head * HD + d0;
-    const float sc = attn_fc_scale(scale);
     float m_run = -INFINITY;
     float d_run = 0.0f;
     // int8 rows with this lane's dims inside one quant group: one scale and
@@ -773,12 +762,10 @@ void attention_decode_partial_simd(
     // Merge the simdgroup states into this (head, chunk) partial.
     float m_g = -INFINITY;
     for (uint c = 0; c < simdgroups; ++c) m_g = max(m_g, m_sg[c]);
-    const uint base = uint(q_head) * NC + chunk;
-    device float* o_row = o_out + base * HD;
     if (m_g == -INFINITY) {
-        if (lane == 0) { m_out[base] = -INFINITY; d_out[base] = 0.0f; }
+        if (lane == 0) { *m_dst = -INFINITY; *d_dst = 0.0f; }
         for (uint j = 0; j < kAttnSimdMaxDimsPerLane; ++j) {
-            if (j < dpl) o_row[d0 + j] = 0.0f;
+            if (j < dpl) o_dst[d0 + j] = 0.0f;
         }
         return;
     }
@@ -792,8 +779,120 @@ void attention_decode_partial_simd(
         if (j < dpl) {
             float acc = 0.0f;
             for (uint c = 0; c < simdgroups; ++c) acc += o_sg[c * HD + d0 + j] * w[c];
-            o_row[d0 + j] = acc;
+            o_dst[d0 + j] = acc;
         }
     }
-    if (lane == 0) { m_out[base] = m_g; d_out[base] = d_g; }
+    if (lane == 0) { *m_dst = m_g; *d_dst = d_g; }
+}
+
+[[kernel, max_total_threads_per_threadgroup(kAttnThreads)]]
+void attention_decode_partial_simd(
+    device const half*  Q             [[buffer(0)]],
+    device const uchar* K             [[buffer(1)]],
+    device const uchar* V             [[buffer(2)]],
+    device       float* m_out         [[buffer(3)]],
+    device       float* d_out         [[buffer(4)]],
+    device       float* o_out         [[buffer(5)]],
+    constant     uint&  head_dim      [[buffer(6)]],
+    constant     uint&  num_q_heads   [[buffer(7)]],
+    constant     uint&  num_kv_heads  [[buffer(8)]],
+    constant     uint&  seq_len       [[buffer(9)]],
+    constant     uint&  kv_start      [[buffer(10)]],
+    constant     uint&  chunk_len     [[buffer(11)]],
+    constant     uint&  num_chunks    [[buffer(12)]],
+    constant     float& scale         [[buffer(13)]],
+    constant     uint&  kv_bits       [[buffer(14)]],
+    constant     uint&  kv_stride     [[buffer(15)]],
+    constant     uint&  kv_value_bytes [[buffer(16)]],
+    constant     uint&  kv_group_size [[buffer(17)]],
+    device const uchar* keep          [[buffer(18)]],
+    constant     uint&  use_keep      [[buffer(19)]],
+    uint tg_id           [[threadgroup_position_in_grid]],
+    uint lid             [[thread_position_in_threadgroup]],
+    uint lsize           [[threads_per_threadgroup]],
+    uint lane            [[thread_index_in_simdgroup]],
+    uint sg              [[simdgroup_index_in_threadgroup]],
+    uint simdgroups      [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float m_sg[kAttnMaxSimdGroups];
+    threadgroup float d_sg[kAttnMaxSimdGroups];
+    threadgroup float o_sg[kAttnMaxSimdGroups * kAttnSimdMaxHeadDim];
+    const uint HD = attn_fc_head_dim(head_dim);
+    const uint NQ = attn_fc_num_q_heads(num_q_heads);
+    const uint NKV = attn_fc_num_kv_heads(num_kv_heads);
+    const uint NC = attn_fc_num_chunks(num_chunks);
+    const uint q_head = tg_id / NC;
+    const uint chunk  = tg_id % NC;
+    const uint p_start = kv_start + chunk * chunk_len;
+    uint p_end = p_start + chunk_len;
+    if (p_end > seq_len) { p_end = seq_len; }
+    const uint kv_head = q_head / (NQ / NKV);
+    const uint base = uint(q_head) * NC + chunk;
+    attn_simd_partial_body(
+        Q + uint(q_head) * HD, K, V,
+        m_out + base, d_out + base, o_out + base * HD,
+        HD, NKV, kv_head, p_start, p_end, attn_fc_scale(scale),
+        kv_bits, kv_stride, kv_value_bytes, kv_group_size,
+        keep, use_keep, lane, sg, simdgroups, m_sg, d_sg, o_sg);
+}
+
+// The simdgroup pass 1 over a verify block (EMONE_VERIFY_ROWS with decode on
+// the simdgroup pass 1): one threadgroup per (row, head, chunk), each running
+// attn_simd_partial_body for that row with that row's own decode geometry
+// (`row_geometry`, as for attention_decode_partial_rows), on as many
+// simdgroups as decode's pass 1 has -- the keys a simdgroup takes depend on
+// that count, and the host checks the two widths match. Partials are laid out
+// [row][head][nc_max] for attention_decode_combine_rows.
+[[kernel, max_total_threads_per_threadgroup(kAttnThreads)]]
+void attention_decode_partial_simd_rows(
+    device const half*  Q              [[buffer(0)]],   // [rows, q_row_stride]
+    device const uchar* K              [[buffer(1)]],
+    device const uchar* V              [[buffer(2)]],
+    device       float* m_out          [[buffer(3)]],   // [rows, num_q_heads, nc_max]
+    device       float* d_out          [[buffer(4)]],   // [rows, num_q_heads, nc_max]
+    device       float* o_out          [[buffer(5)]],   // [rows, num_q_heads, nc_max, head_dim]
+    constant     uint&  head_dim       [[buffer(6)]],
+    constant     uint&  num_q_heads    [[buffer(7)]],
+    constant     uint&  num_kv_heads   [[buffer(8)]],
+    constant     uint4* row_geometry   [[buffer(9)]],   // per row: seq_len, chunk_len, num_chunks
+    constant     uint&  rows           [[buffer(10)]],
+    constant     uint&  nc_max         [[buffer(11)]],
+    constant     float& scale          [[buffer(12)]],
+    constant     uint&  kv_bits        [[buffer(13)]],
+    constant     uint&  kv_stride      [[buffer(14)]],
+    constant     uint&  kv_value_bytes [[buffer(15)]],
+    constant     uint&  kv_group_size  [[buffer(16)]],
+    constant     uint&  q_row_stride   [[buffer(17)]],  // Q elements between rows
+    device const uchar* keep           [[buffer(18)]],  // unused (use_keep 0)
+    uint tg_id           [[threadgroup_position_in_grid]],
+    uint lane            [[thread_index_in_simdgroup]],
+    uint sg              [[simdgroup_index_in_threadgroup]],
+    uint simdgroups      [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float m_sg[kAttnMaxSimdGroups];
+    threadgroup float d_sg[kAttnMaxSimdGroups];
+    threadgroup float o_sg[kAttnMaxSimdGroups * kAttnSimdMaxHeadDim];
+    const uint HD = attn_fc_head_dim(head_dim);
+    const uint NQ = attn_fc_num_q_heads(num_q_heads);
+    const uint NKV = attn_fc_num_kv_heads(num_kv_heads);
+    const uint NCM = nc_max;
+    const uint per_row = NQ * NCM;
+    const uint row = tg_id / per_row;
+    if (row >= rows) { return; }
+    const uint rest = tg_id - row * per_row;
+    const uint q_head = rest / NCM;
+    const uint chunk = rest - q_head * NCM;
+    const uint4 geometry = row_geometry[row];
+    if (chunk >= geometry.z) { return; }
+    const uint p_start = chunk * geometry.y;
+    uint p_end = p_start + geometry.y;
+    if (p_end > geometry.x) { p_end = geometry.x; }
+    const uint kv_head = q_head / (NQ / NKV);
+    const uint base = (row * NQ + uint(q_head)) * NCM + chunk;
+    attn_simd_partial_body(
+        Q + row * q_row_stride + uint(q_head) * HD, K, V,
+        m_out + base, d_out + base, o_out + base * HD,
+        HD, NKV, kv_head, p_start, p_end, attn_fc_scale(scale),
+        kv_bits, kv_stride, kv_value_bytes, kv_group_size,
+        keep, 0u, lane, sg, simdgroups, m_sg, d_sg, o_sg);
 }
