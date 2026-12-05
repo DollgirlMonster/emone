@@ -7,10 +7,13 @@ import Testing
 /// `DequantInt4GEMV.encodeSharedRows` (`EMONE_VERIFY_ROWS`) reads each weight
 /// row once for up to eight inputs. It is only worth having because every
 /// output is still the bits decode's one-input GEMV writes for that input, so
-/// it is held to that bit for bit: one input, partial and full input blocks,
-/// two blocks, a group count with a scalar remainder, strided rows, and a
+/// it is held to that bit for bit, on both of its kernels (one and four
+/// output rows per simdgroup): one input, partial and full input blocks, two
+/// blocks, a group count with a scalar remainder, output counts that leave
+/// the four-row kernel a partial simdgroup or idle ones, strided rows, and a
 /// constant-folded shape against the constant-folded one-input pipeline.
 @Suite struct Int4SharedRowsTests {
+
     private struct LCG {
         var state: UInt64
         mutating func next() -> UInt64 {
@@ -40,33 +43,48 @@ import Testing
     }
 
     /// (m, n, inputs): 320 is five groups of 64, one full block of four and a
-    /// remainder group; 16 inputs are two blocks of eight.
-    @Test(arguments: [(48, 256, 1), (48, 256, 5), (48, 256, 8), (40, 320, 13), (24, 512, 16)])
-    func sharedRowsMatchTheDecodeGEMVExactly(shape: (Int, Int, Int)) throws {
+    /// remainder group; 16 inputs are two blocks of eight. For the four-row
+    /// kernel 42 and 38 end on a simdgroup of two rows, and 24 leaves two of
+    /// a threadgroup's eight simdgroups with no rows.
+    @Test(
+        arguments: DequantInt4GEMV.SharedRowsKernel.allCases,
+        [
+            (48, 256, 1), (48, 256, 5), (48, 256, 8), (40, 320, 13), (24, 512, 16),
+            (42, 256, 3), (38, 320, 9),
+        ])
+    func sharedRowsMatchTheDecodeGEMVExactly(
+        kernel: DequantInt4GEMV.SharedRowsKernel, shape: (Int, Int, Int)
+    ) throws {
         let ctx = try MetalContext()
         let (m, n, inputs) = shape
-        try Self.check(ctx, try DequantInt4GEMV(context: ctx), m: m, n: n, inputs: inputs)
+        try Self.check(
+            ctx, try DequantInt4GEMV(context: ctx), kernel: kernel, m: m, n: n, inputs: inputs)
     }
 
     /// Rows further apart than one input or one output, as a chunk's scratch
     /// can lay them out.
-    @Test func stridedRowsMatchTheDecodeGEMVExactly() throws {
+    @Test(arguments: DequantInt4GEMV.SharedRowsKernel.allCases)
+    func stridedRowsMatchTheDecodeGEMVExactly(kernel: DequantInt4GEMV.SharedRowsKernel) throws {
         let ctx = try MetalContext()
         try Self.check(
-            ctx, try DequantInt4GEMV(context: ctx), m: 40, n: 256, inputs: 11, xPad: 64, yPad: 6)
+            ctx, try DequantInt4GEMV(context: ctx), kernel: kernel, m: 40, n: 256, inputs: 11,
+            xPad: 64, yPad: 6)
     }
 
     /// A shape the class constant-folds, as it does Qwen 3.6's decode shapes:
     /// the folded rows pipeline against the folded one-input pipeline.
-    @Test func constantFoldedShapeMatchesTheDecodeGEMVExactly() throws {
+    @Test(arguments: DequantInt4GEMV.SharedRowsKernel.allCases)
+    func constantFoldedShapeMatchesTheDecodeGEMVExactly(
+        kernel: DequantInt4GEMV.SharedRowsKernel
+    ) throws {
         let ctx = try MetalContext()
         let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: [(m: 64, n: 512)])
-        try Self.check(ctx, gemv, m: 64, n: 512, inputs: 9)
+        try Self.check(ctx, gemv, kernel: kernel, m: 64, n: 512, inputs: 9)
     }
 
     private static func check(
-        _ ctx: MetalContext, _ gemv: DequantInt4GEMV, m: Int, n: Int, inputs: Int,
-        xPad: Int = 0, yPad: Int = 0
+        _ ctx: MetalContext, _ gemv: DequantInt4GEMV, kernel: DequantInt4GEMV.SharedRowsKernel,
+        m: Int, n: Int, inputs: Int, xPad: Int = 0, yPad: Int = 0
     ) throws {
         var rng = LCG(state: UInt64(m * 131 + n * 7 + inputs))
         let groups = m * n / Quantization.groupSize
@@ -93,27 +111,30 @@ import Testing
             rows: GEMVRows(
                 xOffset: 0, xRowStride: xStride * half, yOffset: 0, yRowStride: yStride * half,
                 count: inputs),
-            m: UInt32(m), n: UInt32(n))
+            m: UInt32(m), n: UInt32(n), kernel: kernel)
         #expect(encoded)
         cb.commit()
         cb.waitUntilCompleted()
         #expect(cb.error == nil)
-        #expect(memcmp(perInput.contents(), shared.contents(), bytes) == 0, "m=\(m) n=\(n)")
+        #expect(
+            memcmp(perInput.contents(), shared.contents(), bytes) == 0,
+            "\(kernel) m=\(m) n=\(n) inputs=\(inputs)")
         let untouched = try zeroed(ctx, bytes: bytes)
         #expect(memcmp(untouched.contents(), shared.contents(), bytes) != 0)
     }
 
-    /// Rows the kernel's half4 loads cannot take are refused, not misread.
-    @Test func misalignedRowsAreRefused() throws {
+    /// Rows the kernels' half4 loads cannot take are refused, not misread.
+    @Test(arguments: DequantInt4GEMV.SharedRowsKernel.allCases)
+    func misalignedRowsAreRefused(kernel: DequantInt4GEMV.SharedRowsKernel) throws {
         let ctx = try MetalContext()
         let gemv = try DequantInt4GEMV(context: ctx)
-        let scratch = try zeroed(ctx, bytes: 4_096)
+        let scratch = try Self.zeroed(ctx, bytes: 4_096)
         let cb = try #require(ctx.queue.makeCommandBuffer())
         let encoded = try gemv.encodeSharedRows(
             commandBuffer: cb, weights: scratch, scales: scratch, biases: scratch,
             x: scratch, y: scratch,
             rows: GEMVRows(xOffset: 0, xRowStride: 6, yOffset: 0, yRowStride: 16, count: 2),
-            m: 8, n: 64)
+            m: 8, n: 64, kernel: kernel)
         #expect(!encoded)
     }
 }

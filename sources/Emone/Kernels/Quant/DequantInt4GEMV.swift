@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 /// MLX-affine INT4 matrix-vector multiplication.
@@ -33,8 +34,30 @@ final class DequantInt4GEMV {
     /// and specialized on the same shapes, like `manyXPipeline`.
     private let sharedRowsPipeline: MTLComputePipelineState
     private let specializedSharedRowsPipelines: [Shape: MTLComputePipelineState]
+    /// The same with four output rows per simdgroup
+    /// (`dequant_int4_gemv_rows4_simd`), each input's x loaded once for four
+    /// weight rows.
+    private let sharedRows4Pipeline: MTLComputePipelineState
+    private let specializedSharedRows4Pipelines: [Shape: MTLComputePipelineState]
     /// Inputs per weight read (`kInt4RowsBlock` in dequant_int4.metal).
     static let sharedRowsBlock = 8
+    /// Output rows per threadgroup of `dequant_int4_gemv_rows4_simd`: eight
+    /// simdgroups of `kInt4RowsPerSimd` (4) rows.
+    static let sharedRows4PerThreadgroup = 32
+
+    /// Which kernel `encodeSharedRows` runs. Both give every output the bits
+    /// of the one-input decode GEMV; they differ only in how many weight rows
+    /// one simdgroup carries.
+    enum SharedRowsKernel: String, CaseIterable, Sendable {
+        case oneRow = "1"
+        case fourRows = "4"
+    }
+
+    /// EMONE_VERIFY_ROWS_GEMV=1 selects the one-row kernel, for A/B timing;
+    /// the four-row kernel is the default.
+    static let sharedRowsKernel =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_GEMV"]
+        .flatMap(SharedRowsKernel.init(rawValue:)) ?? .fourRows
 
     /// `additionalShapes` compiles extra constant-folded variants for
     /// Qwen 3.6's decode shapes. Measured: an unspecialized
@@ -59,6 +82,10 @@ final class DequantInt4GEMV {
             "dequant_int4_gemv_rows_simd",
             constants: [],
             maxTotalThreadsPerThreadgroup: 512)
+        self.sharedRows4Pipeline = try context.pipeline(
+            "dequant_int4_gemv_rows4_simd",
+            constants: [],
+            maxTotalThreadsPerThreadgroup: 512)
 
         let shapes =
             Self.realDecodeShapes
@@ -67,14 +94,18 @@ final class DequantInt4GEMV {
         var specializedTwoRowPipelines: [Shape: MTLComputePipelineState] = [:]
         var specializedManyXPipelines: [Shape: MTLComputePipelineState] = [:]
         var specializedSharedRowsPipelines: [Shape: MTLComputePipelineState] = [:]
+        var specializedSharedRows4Pipelines: [Shape: MTLComputePipelineState] = [:]
         for shape in shapes {
+            let folded = [
+                MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
+                MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
+                MetalFunctionConstant(index: 22, value: .bool(true)),
+            ]
             specializedSharedRowsPipelines[shape] = try context.pipeline(
-                "dequant_int4_gemv_rows_simd",
-                constants: [
-                    MetalFunctionConstant(index: 20, value: .uint32(shape.m)),
-                    MetalFunctionConstant(index: 21, value: .uint32(shape.n)),
-                    MetalFunctionConstant(index: 22, value: .bool(true)),
-                ],
+                "dequant_int4_gemv_rows_simd", constants: folded,
+                maxTotalThreadsPerThreadgroup: 512)
+            specializedSharedRows4Pipelines[shape] = try context.pipeline(
+                "dequant_int4_gemv_rows4_simd", constants: folded,
                 maxTotalThreadsPerThreadgroup: 512)
             specializedManyXPipelines[shape] = try context.pipeline(
                 "dequant_int4_gemv_simd_many_x",
@@ -105,6 +136,7 @@ final class DequantInt4GEMV {
         self.specializedTwoRowPipelines = specializedTwoRowPipelines
         self.specializedManyXPipelines = specializedManyXPipelines
         self.specializedSharedRowsPipelines = specializedSharedRowsPipelines
+        self.specializedSharedRows4Pipelines = specializedSharedRows4Pipelines
     }
 
     func encode(
@@ -209,7 +241,8 @@ final class DequantInt4GEMV {
 
     /// Several independent inputs through one projection with each weight
     /// row read once per `sharedRowsBlock` inputs, every output the same bits
-    /// as `encode` on that input alone (see `dequant_int4_gemv_rows_simd`).
+    /// as `encode` on that input alone (see `dequant_int4_gemv_rows_simd`
+    /// and `dequant_int4_gemv_rows4_simd`; `kernel` picks one).
     /// Returns false, encoding nothing, when the rows are not laid out for
     /// the kernel's half4 loads; the caller then takes another path.
     func encodeSharedRows(
@@ -218,7 +251,7 @@ final class DequantInt4GEMV {
         scales: MTLBuffer, scalesOffset: Int = 0,
         biases: MTLBuffer, biasesOffset: Int = 0,
         x: MTLBuffer, y: MTLBuffer, rows: GEMVRows,
-        m: UInt32, n: UInt32
+        m: UInt32, n: UInt32, kernel: SharedRowsKernel = DequantInt4GEMV.sharedRowsKernel
     ) throws -> Bool {
         let half = MemoryLayout<Float16>.stride
         guard rows.count > 0, n % UInt32(Quantization.groupSize) == 0, weightsOffset % 2 == 0,
@@ -228,8 +261,12 @@ final class DequantInt4GEMV {
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
+        let shape = Shape(m: m, n: n)
+        let fourRows = kernel == .fourRows
         encoder.setComputePipelineState(
-            specializedSharedRowsPipelines[Shape(m: m, n: n)] ?? sharedRowsPipeline)
+            fourRows
+                ? specializedSharedRows4Pipelines[shape] ?? sharedRows4Pipeline
+                : specializedSharedRowsPipelines[shape] ?? sharedRowsPipeline)
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
         encoder.setBuffer(scales, offset: scalesOffset, index: 1)
         encoder.setBuffer(biases, offset: biasesOffset, index: 2)
@@ -244,9 +281,11 @@ final class DequantInt4GEMV {
         encoder.setBytes(&params.2, length: 4, index: 7)
         encoder.setBytes(&params.3, length: 4, index: 8)
         encoder.setBytes(&params.4, length: 4, index: 9)
+        let outputRowsPerThreadgroup =
+            fourRows ? Self.sharedRows4PerThreadgroup : Self.rowsPerThreadgroup
         encoder.dispatchThreadgroups(
             MTLSize(
-                width: (Int(m) + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+                width: (Int(m) + outputRowsPerThreadgroup - 1) / outputRowsPerThreadgroup,
                 height: (rows.count + Self.sharedRowsBlock - 1) / Self.sharedRowsBlock,
                 depth: 1),
             threadsPerThreadgroup: MTLSize(
