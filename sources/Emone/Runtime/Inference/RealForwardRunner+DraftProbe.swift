@@ -58,6 +58,11 @@ extension RealForwardRunner {
     /// The target's LM head over each row as given (no norm is applied: the
     /// caller passes rows already normed), returning each row's argmax id.
     public func probeHeadArgmax(_ rows: [[Float]]) throws -> [Int32] {
+        try probeHeadTop(rows).map(\.id)
+    }
+
+    /// `probeHeadArgmax`, with the softmax probability of each argmax.
+    public func probeHeadTop(_ rows: [[Float]]) throws -> [(id: Int32, prob: Float)] {
         guard !rows.isEmpty else { return [] }
         let d = cfg.hiddenSize
         let vocab = cfg.vocabSize
@@ -69,7 +74,7 @@ extension RealForwardRunner {
             let y = ctx.device.makeBuffer(
                 length: batch * vocab * half, options: .storageModeShared)
         else { throw ModelError.residentBufferWrapFailed }
-        var picks: [Int32] = []
+        var picks: [(id: Int32, prob: Float)] = []
         picks.reserveCapacity(rows.count)
         var first = 0
         while first < rows.count {
@@ -107,7 +112,9 @@ extension RealForwardRunner {
                         best = v
                     }
                 }
-                picks.append(Int32(best))
+                var total: Float = 0
+                for v in 0..<vocab { total += exp(Float(ys[row * vocab + v]) - bestValue) }
+                picks.append((Int32(best), 1 / total))
             }
             first += count
         }

@@ -27,10 +27,17 @@ public enum DFlashAcceptCommand {
     public static let usage = """
         usage: EmoneCLI dflash-accept --model <install> --drafter <dir> --prompts <file>
                  [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
-                 [--verify-rows 4,8,16]
+                 [--verify-rows 4,8,16] [--policies block:8,trunc:6,evict]
+                 [--cost 1:15,4:30,16:98 --decode-ms 15 [--draft-ms 3]]
           --verify-rows: block sizes to walk (each a verify pass of that many rows,
-          drafting rows-1 tokens, as the reference's block_size); default the
-          drafter's own block.
+          drafting rows-1 tokens, as the reference's block_size); the same as
+          block:<k> in --policies. Default: the drafter's own block.
+          --policies: block:<k>, trunc:<k> (draft the full block, verify the first
+          k-1 drafts), evict (verify the prefix with the most expected tokens per
+          ms, from the drafter's probabilities and --cost; needs --cost and
+          --decode-ms).
+          --cost: measured verify ms by rows; with --decode-ms each walk also
+          reports ms per token and the speedup over plain decode.
           --prompts: prompts separated by lines of exactly `---`; each is wrapped
           in the chat template as one user message unless --raw.
           Needs EMONE_PREFILL_ANE=off (the readout cannot follow ANE prefill).
@@ -44,7 +51,10 @@ public enum DFlashAcceptCommand {
         var raw = false
         var thinking = "off"
         var chunk: Int?
-        var verifyRows: [Int] = []
+        var policies: [DFlashPolicy] = []
+        var cost: VerifyCostTable?
+        var decodeMs: Double?
+        var draftMs = 0.0
     }
 
     static func parse(_ argv: [String]) -> Options? {
@@ -72,13 +82,29 @@ public enum DFlashAcceptCommand {
                 guard !rows.isEmpty, rows.allSatisfy({ (2...64).contains($0) }) else {
                     return nil
                 }
-                options.verifyRows = rows
+                options.policies += rows.map { .block($0) }
+            case "--policies":
+                guard let list = DFlashPolicy.parseList(value) else { return nil }
+                options.policies += list
+            case "--cost":
+                guard let table = VerifyCostTable(value) else { return nil }
+                options.cost = table
+            case "--decode-ms":
+                guard let v = Double(value), v > 0 else { return nil }; options.decodeMs = v
+            case "--draft-ms":
+                guard let v = Double(value), v >= 0 else { return nil }; options.draftMs = v
             default: return nil
             }
             index += 2
         }
         guard !options.model.isEmpty, !options.drafter.isEmpty, !options.prompts.isEmpty
         else { return nil }
+        // EVICT chooses by cost, and a cost table means nothing without the
+        // decode step it is compared with.
+        if options.policies.contains(.evict), options.cost == nil || options.decodeMs == nil {
+            return nil
+        }
+        if (options.cost == nil) != (options.decodeMs == nil) { return nil }
         return options
     }
 
@@ -207,9 +233,10 @@ public enum DFlashAcceptCommand {
         say(
             "# model \(o.model); \(prompts.count) prompts; max-new \(o.maxNew); "
                 + "thinking \(o.thinking)")
-        say("prompt\trows\tP\tN\tagree\tpasses\ttau\taccept_hist")
-        let rowsList = o.verifyRows.isEmpty ? [drafter.config.blockSize] : o.verifyRows
-        var all: [Int: [Int]] = [:]
+        say("prompt\tpolicy\tP\tN\tagree\tpasses\ttau\tms_per_tok\tspeedup\taccept_hist")
+        let policies = o.policies.isEmpty ? [.block(c.blockSize)] : o.policies
+        var all: [String: Walk] = [:]
+        var calibration = DraftCalibration()
         for (index, prompt) in prompts.enumerated() {
             let ids: [Int32]
             if o.raw {
@@ -224,26 +251,67 @@ public enum DFlashAcceptCommand {
                 say("# prompt \(index) skipped: \(ids.count) tokens is too long")
                 continue
             }
-            let produced = try await measurePrompt(
-                ids, options: o, rowsList: rowsList, loaded: loaded, drafter: drafter,
+            let walks = try await measurePrompt(
+                ids, options: o, policies: policies, loaded: loaded, drafter: drafter,
                 index: index, say: say)
-            for (rows, steps) in produced { all[rows, default: []] += steps }
+            for (policy, walk) in walks {
+                all[policy, default: Walk()].merge(walk)
+                calibration.merge(walk.calibration)
+            }
         }
         guard !all.isEmpty else { return 1 }
-        for rows in rowsList {
-            let steps = all[rows] ?? []
-            let tau = Double(steps.reduce(0, +)) / Double(max(1, steps.count))
-            say(
-                "SUMMARY\trows=\(rows)\tpasses=\(steps.count)\ttau=\(f2(tau))"
-                    + "\ttokens=\(steps.reduce(0, +))")
+        for policy in policies {
+            let walk = all[policy.description] ?? Walk()
+            say("SUMMARY\tpolicy=\(policy)\t" + walk.summary(options: o))
         }
+        say("CALIB\tprob_bin\tchecked\tmean_prob\taccept_rate")
+        calibration.lines.forEach(say)
         return 0
     }
 
+    /// One policy's walk: tokens committed and rows verified per pass, and the
+    /// drafter's calibration over the drafts it checked.
+    struct Walk {
+        var produced: [Int] = []
+        var rows: [Int] = []
+        var calibration = DraftCalibration()
+
+        mutating func merge(_ other: Walk) {
+            produced += other.produced
+            rows += other.rows
+            calibration.merge(other.calibration)
+        }
+
+        var tau: Double { Double(produced.reduce(0, +)) / Double(max(1, produced.count)) }
+
+        /// Milliseconds per committed token, when the options carry a cost.
+        func msPerToken(options o: Options) -> Double? {
+            guard let cost = o.cost, let decodeMs = o.decodeMs else { return nil }
+            // Every pass drafts; a pass that verifies one row is a plain decode.
+            let total = rows.reduce(0.0) { sum, r in
+                sum + o.draftMs + (r == 1 ? decodeMs : cost.ms(rows: r))
+            }
+            return total / Double(max(1, produced.reduce(0, +)))
+        }
+
+        func summary(options o: Options) -> String {
+            let f2 = DFlashAcceptCommand.f2
+            let tokens = produced.reduce(0, +)
+            let meanRows = Double(rows.reduce(0, +)) / Double(max(1, rows.count))
+            var line =
+                "passes=\(produced.count)\ttau=\(f2(tau))\ttokens=\(tokens)"
+                + "\tmean_rows=\(f2(meanRows))"
+            if let ms = msPerToken(options: o), let decodeMs = o.decodeMs {
+                line += "\tms_per_tok=\(f2(ms))\tspeedup=\(f2(decodeMs / ms))"
+            }
+            return line
+        }
+    }
+
     static func measurePrompt(
-        _ promptIDs: [Int32], options o: Options, rowsList: [Int], loaded: Loaded,
+        _ promptIDs: [Int32], options o: Options, policies: [DFlashPolicy], loaded: Loaded,
         drafter: DFlashDrafterCPU, index: Int, say: (String) -> Void
-    ) async throws -> [Int: [Int]] {
+    ) async throws -> [String: Walk] {
         let runner = loaded.runner
         let c = drafter.config
         // 1. The greedy truth.
@@ -263,7 +331,13 @@ public enum DFlashAcceptCommand {
         }
         let truth = promptIDs + generated
         let p = promptIDs.count
-        guard generated.count > (rowsList.max() ?? c.blockSize) else {
+        // Every walk stops where the longest block would run out of truth, so
+        // the policies are compared over the same tokens.
+        let horizon = policies.reduce(c.blockSize) { most, policy in
+            if case .block(let k) = policy { return max(most, k) }
+            return most
+        }
+        guard generated.count > horizon else {
             say("# prompt \(index): only \(generated.count) tokens generated; skipped")
             return [:]
         }
@@ -295,31 +369,63 @@ public enum DFlashAcceptCommand {
         let picks = try runner.probeHeadArgmax(Array(readout.final[(p - 1)..<(truth.count - 1)]))
         let agree = zip(picks, truth[p...]).filter { $0 == $1 }.count
 
-        // 3. The DFlash walk, once per block size.
+        // 3. The DFlash walk, once per policy.
         let maskRow = try runner.probeEmbeddingRows([c.maskTokenID])[0]
         let tokenRows = try runner.probeEmbeddingRows(Array(truth[p...]))
-        var results: [Int: [Int]] = [:]
-        for rows in rowsList {
+        // The drafter's calibration is read from the first full-block walk only,
+        // so no draft is counted twice.
+        let calibrated = policies.first { $0.draftsFullBlock }
+        var results: [String: Walk] = [:]
+        for policy in policies {
             drafter.reset()
             drafter.appendContext(Array(features[0..<p]))
+            var passRows: [Int] = []
+            var calibration = DraftCalibration()
             let started = now()
+            let blockRows: Int
+            if case .block(let k) = policy { blockRows = k } else { blockRows = c.blockSize }
             let produced = try DFlashAcceptCommand.simulate(
-                truth: truth, promptCount: p, block: rows,
+                truth: truth, promptCount: p, block: horizon,
                 draft: { start in
                     let block =
-                        [tokenRows[start - p]] + Array(repeating: maskRow, count: rows - 1)
-                    return try runner.probeHeadArgmax(drafter.draft(block))
+                        [tokenRows[start - p]] + Array(repeating: maskRow, count: blockRows - 1)
+                    let top = try runner.probeHeadTop(drafter.draft(block))
+                    if policy == calibrated {
+                        for (i, pick) in top.enumerated() {
+                            let matched = pick.id == truth[start + 1 + i]
+                            calibration.record(prob: pick.prob, matched: matched)
+                            if !matched { break }
+                        }
+                    }
+                    let rows: Int
+                    switch policy {
+                    case .block(let k): rows = k
+                    case .trunc(let k): rows = min(k, c.blockSize)
+                    case .evict:
+                        guard let cost = o.cost, let decodeMs = o.decodeMs else {
+                            throw DecisionReadoutError.unsupported("evict needs --cost")
+                        }
+                        rows = DFlashPolicy.evictRows(
+                            probs: top.map(\.prob), maxRows: c.blockSize, cost: cost,
+                            decodeMs: decodeMs)
+                    }
+                    passRows.append(rows)
+                    return Array(top.prefix(rows - 1).map(\.id))
                 },
                 commit: { range in drafter.appendContext(Array(features[range])) })
             let seconds = Double(now() - started) / 1e9
-            var histogram = [Int](repeating: 0, count: rows + 1)
-            for step in produced { histogram[step] += 1 }
-            let tau = Double(produced.reduce(0, +)) / Double(max(1, produced.count))
+            let walk = Walk(produced: produced, rows: passRows, calibration: calibration)
+            var histogram = [Int](repeating: 0, count: c.blockSize + 1)
+            for step in walk.produced where step < histogram.count { histogram[step] += 1 }
             let hist = histogram.dropFirst().map(String.init).joined(separator: ",")
+            let ms = walk.msPerToken(options: o).map(f2) ?? "-"
+            let speedup =
+                walk.msPerToken(options: o).flatMap { m in o.decodeMs.map { f2($0 / m) } } ?? "-"
             say(
-                "\(index)\t\(rows)\t\(p)\t\(generated.count)\t\(agree)/\(picks.count)\t"
-                    + "\(produced.count)\t\(f2(tau))\t\(hist)\t(cpu drafter \(f2(seconds)) s)")
-            results[rows] = produced
+                "\(index)\t\(policy)\t\(p)\t\(generated.count)\t\(agree)/\(picks.count)\t"
+                    + "\(walk.produced.count)\t\(f2(walk.tau))\t\(ms)\t\(speedup)\t\(hist)"
+                    + "\t(cpu drafter \(f2(seconds)) s)")
+            results[policy.description] = walk
         }
         return results
     }

@@ -16,11 +16,26 @@ final class DFlashAcceptCommandTests: XCTestCase {
         XCTAssertEqual(o?.maxNew, 128)
         XCTAssertEqual(o?.raw, true)
         XCTAssertEqual(o?.thinking, "on")
-        XCTAssertEqual(o?.verifyRows, [], "default: the drafter's own block")
+        XCTAssertEqual(o?.policies, [], "default: the drafter's own block")
         XCTAssertEqual(
             DFlashAcceptCommand.parse([
                 "--model", "m", "--drafter", "d", "--prompts", "p", "--verify-rows", "4,8,16",
-            ])?.verifyRows, [4, 8, 16])
+            ])?.policies, [.block(4), .block(8), .block(16)])
+        let costed = DFlashAcceptCommand.parse([
+            "--model", "m", "--drafter", "d", "--prompts", "p", "--policies", "trunc:6,evict",
+            "--cost", "16:98,1:15", "--decode-ms", "15", "--draft-ms", "3",
+        ])
+        XCTAssertEqual(costed?.policies, [.trunc(6), .evict])
+        XCTAssertEqual(costed?.cost?.points.map { $0.rows }, [1, 16])
+        XCTAssertEqual(costed?.draftMs, 3)
+        XCTAssertNil(
+            DFlashAcceptCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--policies", "evict",
+            ]), "evict chooses by cost, so it needs one")
+        XCTAssertNil(
+            DFlashAcceptCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:15,16:98",
+            ]), "a cost table is compared with a decode step")
         XCTAssertNil(
             DFlashAcceptCommand.parse([
                 "--model", "m", "--drafter", "d", "--prompts", "p", "--verify-rows", "1",
@@ -61,6 +76,74 @@ final class DFlashAcceptCommandTests: XCTestCase {
         // start 16: 0 -> 1 (16 + 4 <= 20); start 17: 17 + 4 > 20, stop.
         XCTAssertEqual(produced, [4, 1, 2, 4, 1])
         XCTAssertEqual(committed, [5..<9, 9..<10, 10..<12, 12..<16, 16..<17])
+    }
+
+    // MARK: - Policies
+
+    func testParsesPolicyLists() {
+        XCTAssertEqual(
+            DFlashPolicy.parseList("block:8,trunc:6,evict"), [.block(8), .trunc(6), .evict])
+        XCTAssertNil(DFlashPolicy.parseList("block:1"))
+        XCTAssertNil(DFlashPolicy.parseList("trunc"))
+        XCTAssertNil(DFlashPolicy.parseList("greedy:4"))
+        XCTAssertEqual(DFlashPolicy.evict.description, "evict")
+        XCTAssertFalse(DFlashPolicy.block(8).draftsFullBlock)
+        XCTAssertTrue(DFlashPolicy.trunc(8).draftsFullBlock)
+    }
+
+    func testCostTableInterpolatesAndExtends() throws {
+        let table = try XCTUnwrap(VerifyCostTable("1:15,4:30,16:90"))
+        XCTAssertEqual(table.ms(rows: 1), 15, accuracy: 1e-9)
+        XCTAssertEqual(table.ms(rows: 2), 20, accuracy: 1e-9)
+        XCTAssertEqual(table.ms(rows: 4), 30, accuracy: 1e-9)
+        XCTAssertEqual(table.ms(rows: 10), 60, accuracy: 1e-9)
+        XCTAssertEqual(table.ms(rows: 20), 110, accuracy: 1e-9, "past the end: the last slope")
+        XCTAssertNil(VerifyCostTable("4:30"), "one point is not a curve")
+        XCTAssertNil(VerifyCostTable("4:30,4:31"))
+        XCTAssertNil(VerifyCostTable("0:1,4:30"))
+    }
+
+    /// Expected tokens per pass is the bonus token plus the chance of reaching
+    /// each draft: 1 + p0 + p0 p1 + ...
+    func testExpectedProducedIsTheReachSum() {
+        let probs: [Float] = [0.5, 0.5, 0.5]
+        XCTAssertEqual(DFlashPolicy.expectedProduced(probs: probs, rows: 1), 1, accuracy: 1e-9)
+        XCTAssertEqual(DFlashPolicy.expectedProduced(probs: probs, rows: 2), 1.5, accuracy: 1e-9)
+        XCTAssertEqual(
+            DFlashPolicy.expectedProduced(probs: probs, rows: 4), 1.875, accuracy: 1e-9)
+        XCTAssertEqual(
+            DFlashPolicy.expectedProduced(probs: probs, rows: 9), 1.875, accuracy: 1e-9,
+            "no more drafts than the drafter made")
+    }
+
+    /// Confident drafts buy a long verify; doubtful ones fall back to decode.
+    func testEvictPicksTheBestRate() throws {
+        let cost = try XCTUnwrap(VerifyCostTable("1:15,2:20,16:90"))
+        let sure = [Float](repeating: 0.99, count: 15)
+        XCTAssertEqual(
+            DFlashPolicy.evictRows(probs: sure, maxRows: 16, cost: cost, decodeMs: 15), 16)
+        let unsure = [Float](repeating: 0.05, count: 15)
+        XCTAssertEqual(
+            DFlashPolicy.evictRows(probs: unsure, maxRows: 16, cost: cost, decodeMs: 15), 1)
+        // 1.9 tokens for 20 ms beats 1 for 15, and nothing longer pays.
+        let one = [Float(0.9)] + [Float](repeating: 0.01, count: 14)
+        XCTAssertEqual(
+            DFlashPolicy.evictRows(probs: one, maxRows: 16, cost: cost, decodeMs: 15), 2)
+    }
+
+    func testCalibrationBinsByProbability() {
+        var calibration = DraftCalibration()
+        calibration.record(prob: 0.95, matched: true)
+        calibration.record(prob: 0.91, matched: false)
+        calibration.record(prob: 0.15, matched: false)
+        calibration.record(prob: 1.0, matched: true)
+        XCTAssertEqual(calibration.counts[9], 3, "1.0 lands in the top bin")
+        XCTAssertEqual(calibration.hits[9], 2)
+        XCTAssertEqual(calibration.counts[1], 1)
+        XCTAssertEqual(calibration.lines.count, 2)
+        var other = DraftCalibration()
+        other.merge(calibration)
+        XCTAssertEqual(other.counts, calibration.counts)
     }
 
     // MARK: - Tiny drafter
