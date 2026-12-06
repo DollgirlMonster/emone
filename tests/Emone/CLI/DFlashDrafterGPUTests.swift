@@ -5,6 +5,13 @@ import Testing
 @testable import Emone
 @testable import EmoneCLICore
 
+/// The skinny GEMM tests' shapes (n, k, m, residual): K long enough that
+/// every slice walks several steps (and an uneven split), rows short of 16,
+/// and the residual added in place.
+private let dflashSkinnyShapes = [
+    (64, 2_048, 16, false), (96, 1_056, 5, true), (32, 64, 1, true),
+]
+
 /// The GPU DFlash drafter against the CPU reference, on a tiny synthetic
 /// drafter over the synthetic qwen toy target (64 wide, 1024 tokens, 4-bit
 /// head): the same context and block give final-normed rows that agree to
@@ -311,16 +318,15 @@ import Testing
         #expect(DFlashDrafter.configuredHeadVocab(vocab: 1_024, environment: [:]) == 1_024)
     }
 
-    /// The skinny product against a double-precision reference: K long
-    /// enough that every slice walks several steps (and an uneven split),
-    /// rows short of 16, and the residual added in place. Weights and inputs
-    /// sit on coarse grids, exact in bf16 and fp16.
-    @Test(
-        arguments: [(64, 2_048, 16, false), (96, 1_056, 5, true), (32, 64, 1, true)])
-    func skinnyGEMMMatchesTheReference(n: Int, k: Int, m: Int, residual: Bool) throws {
+    /// One skinny product on `kernel`, from inputs on coarse grids (exact in
+    /// bf16 and fp16): the weights, inputs and starting output as floats, and
+    /// the output's fp16 bits.
+    static func skinnyProduct(
+        n: Int, k: Int, m: Int, residual: Bool, kernel: DFlashSkinnyKernel
+    ) throws -> (weights: [Float], inputs: [Float], start: [Float], out: [UInt16]) {
         let ctx = try MetalContext()
         let device = ctx.device
-        let kernels = try SpeculativeKernels(device: device)
+        let kernels = try SpeculativeKernels(device: device, skinny: kernel)
         let weights = (0..<(n * k)).map { Float((($0 * 37 + 11) % 257) - 128) / 1024 }
         let inputs = (0..<(m * k)).map { Float((($0 * 53 + 5) % 129) - 64) / 64 }
         let start = (0..<(m * n)).map { Float((($0 * 29 + 3) % 33) - 16) / 8 }
@@ -343,7 +349,17 @@ import Testing
         cb.commitEncoded()
         cb.waitUntilCompleted()
         #expect(cb.error == nil)
-        let out = y.contents().bindMemory(to: Float16.self, capacity: m * n)
+        let bits = y.contents().bindMemory(to: UInt16.self, capacity: m * n)
+        return (weights, inputs, start, Array(UnsafeBufferPointer(start: bits, count: m * n)))
+    }
+
+    /// Each skinny kernel against a double-precision reference.
+    @Test(arguments: dflashSkinnyShapes.indices, DFlashSkinnyKernel.allCases)
+    func skinnyGEMMMatchesTheReference(shape: Int, kernel: DFlashSkinnyKernel) throws {
+        let (n, k, m, residual) = dflashSkinnyShapes[shape]
+        let (weights, inputs, start, bits) = try Self.skinnyProduct(
+            n: n, k: k, m: m, residual: residual, kernel: kernel)
+        let out = bits.map { Float16(bitPattern: $0) }
         var worst = 0.0
         var largest = 0.0
         for r in 0..<m {
@@ -357,6 +373,16 @@ import Testing
         #expect(largest > 0.5)
         // fp16 output: half an ulp of the largest value, with room for fp32 sums.
         #expect(worst <= largest / 1024 + 1e-3, "worst \(worst) against values up to \(largest)")
+    }
+
+    /// Reading X a step ahead moves no value: `4x8_xa` gives the runtime
+    /// kernel's bits.
+    @Test(arguments: dflashSkinnyShapes.indices)
+    func aheadSkinnyIsTheRuntimeKernelsBits(shape: Int) throws {
+        let (n, k, m, residual) = dflashSkinnyShapes[shape]
+        let prod = try Self.skinnyProduct(n: n, k: k, m: m, residual: residual, kernel: .prod)
+        let ahead = try Self.skinnyProduct(n: n, k: k, m: m, residual: residual, kernel: .ahead)
+        #expect(ahead.out == prod.out)
     }
 
     /// The drafter's load-time quantizer makes the fixture quantizer's rows

@@ -383,10 +383,16 @@ kernel void dflash_gemm_bf16_skinny(
 //           of each 8-row slice of W is one 512-byte run in lane order, so a
 //           simdgroup's load is one contiguous run and a slice's steps follow
 //           one another
+//   XMODE   how X arrives: 0 the step's halves read in the step (as the
+//           runtime kernel does); 1 the same, read a step ahead with the
+//           weights; 2 X prepped (`dflash_skinny_prep_x`: each lane's sixteen
+//           values a step as floats, in fragment order), read in the step;
+//           3 prepped, read a step ahead
 //
-// <4, 8, 0, false> is dflash_gemm_bf16_skinny's arithmetic exactly; PACKED
-// moves only where a lane's eight values come from, and FRAGS only how many
-// columns share the loop. SLICES changes how K is cut, so the rounding.
+// <4, 8, 0, false, 0> is dflash_gemm_bf16_skinny's arithmetic exactly, and so
+// is any XMODE at the same FRAGS and SLICES: PACKED and XMODE move only where
+// a lane's values come from and when, FRAGS only how many columns share the
+// loop. SLICES changes how K is cut, so the rounding.
 // ----------------------------------------------------------------------------
 template <bool PACKED>
 static inline device const uint4* dflash_skinny_weights(
@@ -401,10 +407,37 @@ static inline device const uint4* dflash_skinny_weights(
         W + ulong(n0 + 8u * f + fm) * K + 32u * c + 4u * fn);
 }
 
-template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
+/// X `[M, xStride]` fp16 in the prepped variants' layout, `[K / 32][32][16]`
+/// floats: for step c and lane, entry 4 s + 2 h + e is the B element e of the
+/// lane's fragment h at sub-step s, X[8 h + fn + e][32 c + 4 (fm & ~1) + 2 s +
+/// (fm & 1)], zero for rows past M. One thread an entry, 16 K in all.
+kernel void dflash_skinny_prep_x(
+    device const half* X       [[buffer(0)]],
+    device float*      P       [[buffer(1)]],
+    constant uint&     K       [[buffer(2)]],
+    constant uint&     M       [[buffer(3)]],
+    constant uint&     xStride [[buffer(4)]],
+    uint t [[thread_position_in_grid]]
+) {
+    if (t >= K * 16u) return;
+    const uint c = t / 512u;
+    const uint lane = (t / 16u) % 32u;
+    const uint i = t % 16u;
+    const uint s = i / 4u;
+    const uint h = (i / 2u) % 2u;
+    const uint e = i % 2u;
+    const uint qid = lane / 4u;
+    const uint fm = (qid & 4u) + (lane / 2u) % 4u;
+    const uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+    const uint row = 8u * h + fn + e;
+    const uint k = 32u * c + 4u * (fm & ~1u) + 2u * s + (fm & 1u);
+    P[t] = row < M ? float(X[row * xStride + k]) : 0.0f;
+}
+
+template <uint FRAGS, uint SLICES, uint MODE, bool PACKED, uint XMODE>
 [[kernel]] void dflash_skinny_variant(
     device const ushort* W       [[buffer(0)]],   // [N, K] bf16 bits (or packed)
-    device const half*   X       [[buffer(1)]],   // [M, xStride]
+    device const half*   X       [[buffer(1)]],   // [M, xStride], or prepped floats
     device half*         Y       [[buffer(2)]],   // [M, yStride]
     device const half*   R       [[buffer(3)]],   // residual, [M, yStride]
     constant uint&       N       [[buffer(4)]],
@@ -423,6 +456,8 @@ template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
     const uint qid = lane / 4u;
     const uint fm = (qid & 4u) + (lane / 2u) % 4u;
     const uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+    const bool raw = XMODE < 2u;
+    const bool ahead = XMODE == 1u || XMODE == 3u;
 
     const uint chunks = K / 32u;
     const uint per = (chunks + SLICES - 1u) / SLICES;
@@ -445,6 +480,8 @@ template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
             xRows[h][e] = X + (xLive[h][e] ? m * xStride : 0u) + xk;
         }
     }
+    // Prepped: step c's four float4 at xPrep + 128 c.
+    device const float4* xPrep = reinterpret_cast<device const float4*>(X) + lane * 4u;
 
     simdgroup_float8x8 acc[FRAGS][2];
     _Pragma("clang loop unroll(full)")
@@ -454,36 +491,102 @@ template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
     }
     float sink = 0.0f;
 
+    // The step's X: raw halves (XMODE 0, 1) or prepped floats (2, 3).
+    half4 xLo[2][2];
+    half4 xHi[2][2];
+    float4 xPre[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint h = 0; h < 2u; ++h) {
+        _Pragma("clang loop unroll(full)")
+        for (uint e = 0; e < 2u; ++e) {
+            xLo[h][e] = half4(0.0h);
+            xHi[h][e] = half4(0.0h);
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint s = 0; s < 4u; ++s) xPre[s] = float4(0.0f);
+
     uint4 w[FRAGS];
     if (cBegin < cEnd) {
         _Pragma("clang loop unroll(full)")
         for (uint f = 0; f < FRAGS; ++f) {
             w[f] = *dflash_skinny_weights<PACKED>(W, K, chunks, n0, f, fm, fn, lane, cBegin);
         }
+        if (ahead && raw) {
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 2u; ++h) {
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0; e < 2u; ++e) {
+                    if (xLive[h][e]) {
+                        device const half* p = xRows[h][e] + cBegin * 32u;
+                        xLo[h][e] = *reinterpret_cast<device const half4*>(p);
+                        xHi[h][e] = *reinterpret_cast<device const half4*>(p + 4u);
+                    }
+                }
+            }
+        }
+        if (ahead && !raw) {
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4u; ++s) xPre[s] = xPrep[cBegin * 128u + s];
+        }
     }
     for (uint c = cBegin; c < cEnd; ++c) {
-        const uint k0 = c * 32u;
+        const bool more = c + 1u < cEnd;
         const uint next = cBegin + (c + 1u - cBegin) * moving;
         uint4 wNext[FRAGS];
         _Pragma("clang loop unroll(full)")
         for (uint f = 0; f < FRAGS; ++f) {
-            wNext[f] = c + 1u < cEnd
+            wNext[f] = more
                 ? *dflash_skinny_weights<PACKED>(W, K, chunks, n0, f, fm, fn, lane, next)
                 : uint4(0u);
         }
+        // X a step ahead (XMODE 1, 3), or this step's now (0, 2).
+        half4 nLo[2][2];
+        half4 nHi[2][2];
+        float4 nPre[4];
+        const uint xStep = ahead ? c + 1u : c;
+        const bool xWanted = ahead ? more : true;
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2u; ++h) {
+            _Pragma("clang loop unroll(full)")
+            for (uint e = 0; e < 2u; ++e) {
+                nLo[h][e] = half4(0.0h);
+                nHi[h][e] = half4(0.0h);
+                if (raw && MODE != 1u && xWanted && xLive[h][e]) {
+                    device const half* p = xRows[h][e] + xStep * 32u;
+                    nLo[h][e] = *reinterpret_cast<device const half4*>(p);
+                    nHi[h][e] = *reinterpret_cast<device const half4*>(p + 4u);
+                }
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0; s < 4u; ++s) {
+            nPre[s] = !raw && xWanted ? xPrep[xStep * 128u + s] : float4(0.0f);
+        }
+        if (!ahead) {
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 2u; ++h) {
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0; e < 2u; ++e) {
+                    xLo[h][e] = nLo[h][e];
+                    xHi[h][e] = nHi[h][e];
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4u; ++s) xPre[s] = nPre[s];
+        }
+        // Of each raw X row's eight values the lane keeps elements xe,
+        // 2 + xe, 4 + xe and 6 + xe: element s for sub-step s.
         float4 xv[2][2];
         _Pragma("clang loop unroll(full)")
         for (uint h = 0; h < 2u; ++h) {
             _Pragma("clang loop unroll(full)")
             for (uint e = 0; e < 2u; ++e) {
-                float4 lo = float4(0.0f);
-                float4 hi = float4(0.0f);
+                float4 lo = float4(xLo[h][e]);
+                float4 hi = float4(xHi[h][e]);
                 if (MODE == 1u) {
                     lo = float4(float(lane), float(h), float(e), 1.0f);
                     hi = lo;
-                } else if (xLive[h][e]) {
-                    lo = float4(*reinterpret_cast<device const half4*>(xRows[h][e] + k0));
-                    hi = float4(*reinterpret_cast<device const half4*>(xRows[h][e] + k0 + 4u));
                 }
                 xv[h][e] = xe == 0u ? float4(lo.x, lo.z, hi.x, hi.z)
                                     : float4(lo.y, lo.w, hi.y, hi.w);
@@ -494,8 +597,8 @@ template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
             simdgroup_float8x8 b[2];
             _Pragma("clang loop unroll(full)")
             for (uint h = 0; h < 2u; ++h) {
-                b[h].thread_elements()[0] = xv[h][0][s];
-                b[h].thread_elements()[1] = xv[h][1][s];
+                b[h].thread_elements()[0] = raw ? xv[h][0][s] : xPre[s][2u * h];
+                b[h].thread_elements()[1] = raw ? xv[h][1][s] : xPre[s][2u * h + 1u];
             }
             _Pragma("clang loop unroll(full)")
             for (uint f = 0; f < FRAGS; ++f) {
@@ -514,6 +617,18 @@ template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
         }
         _Pragma("clang loop unroll(full)")
         for (uint f = 0; f < FRAGS; ++f) w[f] = wNext[f];
+        if (ahead) {
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 2u; ++h) {
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0; e < 2u; ++e) {
+                    xLo[h][e] = nLo[h][e];
+                    xHi[h][e] = nHi[h][e];
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4u; ++s) xPre[s] = nPre[s];
+        }
     }
 
     threadgroup float* mine = tiles + sg * (kSkinnyRows * FRAGS * 8u);
@@ -544,16 +659,17 @@ template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
 #define DFLASH_SKINNY_VARIANT(name, ...)                                          \
     template [[host_name(name)]] [[kernel]]                                       \
     decltype(dflash_skinny_variant<__VA_ARGS__>) dflash_skinny_variant<__VA_ARGS__>;
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x8", 4u, 8u, 0u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_nox", 4u, 8u, 1u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_now", 4u, 8u, 2u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_nomma", 4u, 8u, 3u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_packed", 4u, 8u, 0u, true)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x4", 4u, 4u, 0u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x4_packed", 4u, 4u, 0u, true)
-DFLASH_SKINNY_VARIANT("dflash_skinny_4x2", 4u, 2u, 0u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_8x4", 8u, 4u, 0u, false)
-DFLASH_SKINNY_VARIANT("dflash_skinny_8x4_packed", 8u, 4u, 0u, true)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8", 4u, 8u, 0u, false, 0u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_nox", 4u, 8u, 1u, false, 0u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_nomma", 4u, 8u, 3u, false, 0u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_xa", 4u, 8u, 0u, false, 1u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_xp", 4u, 8u, 0u, false, 2u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_xpa", 4u, 8u, 0u, false, 3u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_xpa_packed", 4u, 8u, 0u, true, 3u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x4", 4u, 4u, 0u, false, 0u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x4_xa", 4u, 4u, 0u, false, 1u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x4_xpa", 4u, 4u, 0u, false, 3u)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x2_xpa", 4u, 2u, 0u, false, 3u)
 #undef DFLASH_SKINNY_VARIANT
 
 // ----------------------------------------------------------------------------

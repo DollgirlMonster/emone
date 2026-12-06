@@ -323,6 +323,7 @@ public enum DFlashRunCommand {
         header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
         header += "head \(session.draftHeadMode.rawValue) over \(drafter.headVocab) ids, "
         header += "split-K \(drafter.splitK), concurrent \(drafter.concurrent), "
+        header += "skinny \(drafter.skinnyKernel.rawValue), "
         header += "weights \(drafter.weightFormat.rawValue) "
         header += "(\(drafter.quantizedProjections) projections 4-bit), "
         header += "verify picks \(session.verifyPicksMode.rawValue), "

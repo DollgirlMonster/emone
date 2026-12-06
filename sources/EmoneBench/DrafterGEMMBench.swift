@@ -3,13 +3,12 @@
 //  EmoneBench
 //
 //  The DFlash drafter's products at its own shapes over a block's 16 rows:
-//  the runtime's skinny kernel against variants of it (64 output columns a
-//  threadgroup, fewer K slices, weights packed so each load is contiguous),
-//  three ablations that each take one thing away to show what holds it back
-//  (`nox`: X is never read; `now`: W comes from cache, not memory; `nomma`:
-//  nothing is multiplied), the 16 x 64 tiled kernel and the 4-bit skinny
-//  kernel; then the draft head's 4-bit candidates at its widths. A variant
-//  that should give the runtime kernel's bits is checked for them, one that
+//  the runtime's skinny kernel against variants of it (fewer K slices, X read
+//  a step ahead, X prepped into each lane's fragment order, weights packed
+//  so each load is contiguous) and two ablations that each take one thing
+//  away (`nox`: X is never read; `nomma`: nothing is multiplied), with the
+//  prep's own time; then the draft head's 4-bit candidates at its widths. A
+//  variant that should give another's bits is checked for them, one that
 //  cuts K differently for how far it moves. Times are GPU time per dispatch
 //  on a serial encoder, as the drafter runs them, best of three rounds after
 //  the GPU has warmed. Loads no model.
@@ -23,9 +22,10 @@ private typealias PSO = MTLComputePipelineState
 
 private struct DrafterGEMMVariant {
     enum Weights { case bf16, packed, q4 }
-    /// What the output is checked against: the runtime kernel's bits, its
-    /// values to within rounding, or nothing (an ablation, other weights).
-    enum Check { case same, near, none }
+    /// What the output is checked against: the runtime kernel's bits, an
+    /// earlier variant's, the runtime kernel's values to within rounding, or
+    /// nothing (an ablation, other weights).
+    enum Check { case same, sameAs(String), near, none }
     let name: String
     let pipeline: PSO
     let threads: Int
@@ -33,6 +33,8 @@ private struct DrafterGEMMVariant {
     /// tiles.
     let columns: Int
     let weights: Weights
+    /// X from the prepped buffer (`dflash_skinny_prep_x`).
+    let prepped: Bool
     let check: Check
 }
 
@@ -47,6 +49,8 @@ private struct DrafterGEMMData {
     let scales: MTLBuffer
     let biases: MTLBuffer
     let x: MTLBuffer
+    /// X prepped for the prepped variants, `[k / 32][32][16]` floats.
+    let xPrep: MTLBuffer
     let y: MTLBuffer
     static let rows = 16
 
@@ -98,6 +102,7 @@ private struct DrafterGEMMData {
         x = try make(Self.rows * k * 2)
         let xs = x.contents().bindMemory(to: UInt16.self, capacity: Self.rows * k)
         for i in 0..<(Self.rows * k) { xs[i] = Float16(unit() * 2).bitPattern }
+        xPrep = try make(Self.rows * k * 4)
         y = try make(Self.rows * n * 2)
     }
 
@@ -119,7 +124,7 @@ private struct DrafterGEMMData {
             enc.setBuffer(scales, offset: 0, index: 10)
             enc.setBuffer(biases, offset: 0, index: 11)
         }
-        enc.setBuffer(x, offset: 0, index: 1)
+        enc.setBuffer(variant.prepped ? xPrep : x, offset: 0, index: 1)
         enc.setBuffer(y, offset: 0, index: 2)
         enc.setBuffer(y, offset: 0, index: 3)
         var p = (UInt32(n), UInt32(k), UInt32(Self.rows), UInt32(k), UInt32(n), UInt32(0))
@@ -135,6 +140,20 @@ private struct DrafterGEMMData {
             : MTLSize(width: n / variant.columns, height: 1, depth: 1)
         enc.dispatchThreadgroups(
             grid, threadsPerThreadgroup: MTLSize(width: variant.threads, height: 1, depth: 1))
+    }
+
+    /// One run of `dflash_skinny_prep_x`: X into `xPrep`.
+    func encodePrep(_ enc: MTLComputeCommandEncoder, _ pipeline: PSO) {
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(x, offset: 0, index: 0)
+        enc.setBuffer(xPrep, offset: 0, index: 1)
+        var p = (UInt32(k), UInt32(Self.rows), UInt32(k))
+        enc.setBytes(&p.0, length: 4, index: 2)
+        enc.setBytes(&p.1, length: 4, index: 3)
+        enc.setBytes(&p.2, length: 4, index: 4)
+        enc.dispatchThreads(
+            MTLSize(width: 16 * k, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
     /// One run of the prefill's 16 x 64 QMM over the 4-bit weights, as the
@@ -192,29 +211,28 @@ extension EmoneBench {
             return try device.makeComputePipelineState(function: function)
         }
         typealias Spec = (
-            name: String, kernel: String, threads: Int, columns: Int,
-            weights: DrafterGEMMVariant.Weights, check: DrafterGEMMVariant.Check
+            name: String, threads: Int, weights: DrafterGEMMVariant.Weights, prepped: Bool,
+            check: DrafterGEMMVariant.Check
         )
         let specs: [Spec] = [
-            ("prod", "dflash_gemm_bf16_skinny", 256, 32, .bf16, .same),
-            ("4x8", "dflash_skinny_4x8", 256, 32, .bf16, .same),
-            ("4x8_packed", "dflash_skinny_4x8_packed", 256, 32, .packed, .same),
-            ("4x4", "dflash_skinny_4x4", 128, 32, .bf16, .near),
-            ("4x4_packed", "dflash_skinny_4x4_packed", 128, 32, .packed, .near),
-            ("4x2", "dflash_skinny_4x2", 64, 32, .bf16, .near),
-            ("8x4", "dflash_skinny_8x4", 128, 64, .bf16, .near),
-            ("8x4_packed", "dflash_skinny_8x4_packed", 128, 64, .packed, .near),
-            ("nox", "dflash_skinny_4x8_nox", 256, 32, .bf16, .none),
-            ("now", "dflash_skinny_4x8_now", 256, 32, .bf16, .none),
-            ("nomma", "dflash_skinny_4x8_nomma", 256, 32, .bf16, .none),
-            ("tiled", "dflash_gemm_bf16", 128, 0, .bf16, .near),
-            ("q4", "dflash_gemm_q4_skinny", 256, 32, .q4, .none),
+            ("prod", 256, .bf16, false, .same),
+            ("4x8", 256, .bf16, false, .same),
+            ("4x8_xa", 256, .bf16, false, .same),
+            ("4x8_xp", 256, .bf16, true, .same),
+            ("4x8_xpa", 256, .bf16, true, .same),
+            ("4x8_xpa_packed", 256, .packed, true, .same),
+            ("4x4", 128, .bf16, false, .near),
+            ("4x4_xa", 128, .bf16, false, .sameAs("4x4")),
+            ("4x4_xpa", 128, .bf16, true, .sameAs("4x4")),
+            ("4x2_xpa", 64, .bf16, true, .near),
+            ("4x8_nox", 256, .bf16, false, .none),
+            ("4x8_nomma", 256, .bf16, false, .none),
         ]
         var variants: [DrafterGEMMVariant] = []
-        for spec in specs {
-            if spec.columns > 0, n % spec.columns != 0 { continue }
-            if spec.weights == .q4, k % 64 != 0 { continue }
-            guard let pipeline = try make(spec.kernel) else { continue }
+        for spec in specs where n % 32 == 0 {
+            let kernel =
+                spec.name == "prod" ? "dflash_gemm_bf16_skinny" : "dflash_skinny_\(spec.name)"
+            guard let pipeline = try make(kernel) else { continue }
             guard pipeline.maxTotalThreadsPerThreadgroup >= spec.threads else {
                 print(
                     "drafter_gemm skipped=\(spec.name) max_threads="
@@ -223,8 +241,8 @@ extension EmoneBench {
             }
             variants.append(
                 DrafterGEMMVariant(
-                    name: spec.name, pipeline: pipeline, threads: spec.threads,
-                    columns: spec.columns, weights: spec.weights, check: spec.check))
+                    name: spec.name, pipeline: pipeline, threads: spec.threads, columns: 32,
+                    weights: spec.weights, prepped: spec.prepped, check: spec.check))
         }
         return variants
     }
@@ -250,25 +268,39 @@ extension EmoneBench {
         let heads = parse(environment["EMONE_BENCH_HEAD_SHAPES"] ?? "131072x2048,65536x2048")
         let device = context.device
         let library = try MetalContext.moduleLibrary(device: device, module: "speculative")
+        guard let prepFunction = library.makeFunction(name: "dflash_skinny_prep_x") else {
+            throw BenchHarnessError.metalObjectUnavailable("dflash_skinny_prep_x")
+        }
+        let prep = try device.makeComputePipelineState(function: prepFunction)
         var times: [String: [String: Double]] = [:]
+        var prepTimes: [Int: Double] = [:]
         for (n, k) in shapes {
             let variants = try drafterVariants(library: library, device: device, n: n, k: k)
-            times["\(n)x\(k)"] = try runDrafterShape(
-                n: n, k: k, variants: variants, iterations: iterations, context: context)
+            let (best, prepSeconds) = try runDrafterShape(
+                n: n, k: k, variants: variants, prep: prep, iterations: iterations,
+                context: context)
+            times["\(n)x\(k)"] = best
+            prepTimes[k] = min(prepTimes[k] ?? .infinity, prepSeconds)
         }
-        printPassEstimates(times)
+        for (k, seconds) in prepTimes.sorted(by: { $0.key < $1.key }) {
+            print("drafter_gemm_prep k=\(k) us=\(String(format: "%.1f", seconds * 1e6))")
+        }
+        printPassEstimates(times, prepTimes: prepTimes)
         for (n, k) in heads {
             try runDrafterHead(
                 n: n, k: k, library: library, iterations: iterations, context: context)
         }
     }
 
+    /// Each variant's best time at `[n, k]`, and the prep's at `k`.
     private static func runDrafterShape(
-        n: Int, k: Int, variants: [DrafterGEMMVariant], iterations: Int, context: MetalContext
-    ) throws -> [String: Double] {
-        guard let prod = variants.first(where: { $0.name == "prod" }) else { return [:] }
+        n: Int, k: Int, variants: [DrafterGEMMVariant], prep: PSO, iterations: Int,
+        context: MetalContext
+    ) throws -> (best: [String: Double], prep: Double) {
+        guard let prod = variants.first(where: { $0.name == "prod" }) else { return ([:], 0) }
         let data = try DrafterGEMMData(device: context.device, n: n, k: k, withBF16: true)
         let queue = context.queue
+        _ = try drafterGPUSeconds(queue, iterations: 1) { data.encodePrep($0, prep) }
         _ = try drafterGPUSeconds(queue, iterations: 1) { data.encode($0, prod) }
         let reference = data.output()
         let referenceBytes = Data(bytes: data.y.contents(), count: data.outputBytes)
@@ -279,7 +311,13 @@ extension EmoneBench {
         }
         var best: [String: Double] = [:]
         var verdict: [String: String] = [:]
+        var outputs: [String: Data] = [:]
+        var prepBest = Double.infinity
         for round in 0..<drafterRounds {
+            let prepSeconds = try drafterGPUSeconds(queue, iterations: iterations) {
+                data.encodePrep($0, prep)
+            }
+            prepBest = min(prepBest, prepSeconds)
             for variant in variants {
                 if round == 0 { memset(data.y.contents(), 0, data.outputBytes) }
                 let seconds = try drafterGPUSeconds(queue, iterations: iterations) {
@@ -287,12 +325,16 @@ extension EmoneBench {
                 }
                 best[variant.name] = min(best[variant.name] ?? .infinity, seconds)
                 guard round == 0 else { continue }
+                let produced = Data(bytes: data.y.contents(), count: data.outputBytes)
+                outputs[variant.name] = produced
                 switch variant.check {
                 case .none: verdict[variant.name] = "n/a"
                 case .same:
-                    let produced = Data(bytes: data.y.contents(), count: data.outputBytes)
-                    let same = produced == referenceBytes
-                    verdict[variant.name] = same ? "identical" : "DIFFERENT"
+                    verdict[variant.name] = produced == referenceBytes ? "identical" : "DIFFERENT"
+                case .sameAs(let other):
+                    let same = outputs[other] == produced
+                    verdict[variant.name] =
+                        same ? "identical_to_\(other)" : "DIFFERENT_from_\(other)"
                 case .near:
                     let out = data.output()
                     let diff = zip(out, reference).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
@@ -318,12 +360,16 @@ extension EmoneBench {
             "drafter_gemm_best shape=\(n)x\(k) "
                 + ranked.map { "\($0.key)=\(String(format: "%.1f", $0.value * 1e6))" }
                 .joined(separator: " "))
-        return best
+        return (best, prepBest)
     }
 
     /// Each variant's block products per pass, from the shapes' times: as the
-    /// drafter runs them, and with q|k|v and gate|up each one product.
-    private static func printPassEstimates(_ times: [String: [String: Double]]) {
+    /// drafter runs them, and with q|k|v and gate|up each one product; for a
+    /// prepped variant also with a prep per distinct input (a layer's two
+    /// norms, its attention and its SwiGLU), as if each were its own dispatch.
+    private static func printPassEstimates(
+        _ times: [String: [String: Double]], prepTimes: [Int: Double]
+    ) {
         let separate: [(String, Double)] = [
             ("4096x2048", 1), ("1024x2048", 2), ("2048x4096", 1), ("6144x2048", 2),
             ("2048x6144", 1),
@@ -331,19 +377,27 @@ extension EmoneBench {
         let fused: [(String, Double)] = [
             ("6144x2048", 1), ("2048x4096", 1), ("12288x2048", 1), ("2048x6144", 1),
         ]
+        let preps = [2_048, 2_048, 4_096, 6_144].compactMap { prepTimes[$0] }
+        let prepMs = preps.count == 4 ? 6e3 * preps.reduce(0, +) : nil
         let names = Set(times.values.flatMap { $0.keys }).sorted()
         for name in names {
-            func total(_ plan: [(String, Double)]) -> String {
+            func total(_ plan: [(String, Double)]) -> Double? {
                 var sum = 0.0
                 for (shape, count) in plan {
-                    guard let seconds = times[shape]?[name] else { return "n/a" }
+                    guard let seconds = times[shape]?[name] else { return nil }
                     sum += seconds * count
                 }
-                return String(format: "%.2f", 6 * sum * 1e3)
+                return 6 * sum * 1e3
             }
-            print(
-                "drafter_gemm_pass variant=\(name) block_ms=\(total(separate)) "
-                    + "fused_block_ms=\(total(fused))")
+            func text(_ ms: Double?) -> String { ms.map { String(format: "%.2f", $0) } ?? "n/a" }
+            var line =
+                "drafter_gemm_pass variant=\(name) block_ms=\(text(total(separate))) "
+                + "fused_block_ms=\(text(total(fused)))"
+            if name.contains("xp"), let prepMs {
+                line += " with_preps_ms=\(text(total(separate).map { $0 + prepMs })) "
+                line += "fused_with_preps_ms=\(text(total(fused).map { $0 + prepMs }))"
+            }
+            print(line)
         }
     }
 
@@ -362,7 +416,7 @@ extension EmoneBench {
         }
         let skinny = DrafterGEMMVariant(
             name: "q4", pipeline: try context.device.makeComputePipelineState(function: function),
-            threads: 256, columns: 32, weights: .q4, check: .none)
+            threads: 256, columns: 32, weights: .q4, prepped: false, check: .none)
         _ = try drafterGPUSeconds(queue, iterations: 1) { data.encodeQMM16($0, qmm) }
         let reference = data.output()
         let scale = reference.reduce(0) { max($0, abs($1)) }

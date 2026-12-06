@@ -1,6 +1,29 @@
 import Foundation
 import Metal
 
+/// Which skinny kernel a block's bf16 products run on (`EMONE_DFLASH_SKINNY`),
+/// so its variants (`dflash_skinny_variant`) can be measured in a real pass.
+public enum DFlashSkinnyKernel: String, Sendable, CaseIterable {
+    /// `dflash_gemm_bf16_skinny` (the default).
+    case prod
+    /// Its arithmetic exactly, with X read a step ahead with the weights.
+    case ahead = "4x8_xa"
+    /// Four K slices a threadgroup (128 threads), X a step ahead: K is cut in
+    /// four, so the rounding moves (drafts may; the output cannot).
+    case ahead4 = "4x4_xa"
+
+    /// The kernel's function in the speculative module.
+    var function: String {
+        self == .prod ? "dflash_gemm_bf16_skinny" : "dflash_skinny_\(rawValue)"
+    }
+    /// Its threads a threadgroup (32 output columns each).
+    var threads: Int { self == .ahead4 ? 128 : 256 }
+
+    /// `EMONE_DFLASH_SKINNY`, else `prod`.
+    public static let configured =
+        Self(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_SKINNY"] ?? "") ?? .prod
+}
+
 /// The DFlash block drafter on the GPU, the same computation as the CPU
 /// reference (`DFlashDrafterCPU` in the CLI), with the checkpoint's bf16
 /// weights and fp16 activations summed in fp32.
@@ -112,9 +135,12 @@ public final class DFlashDrafter {
     public internal(set) var skinny =
         ProcessInfo.processInfo.environment["EMONE_DFLASH_GEMM"] != "tiled"
     /// Output columns one `dflash_gemm_bf16_skinny` threadgroup owns, and
-    /// its threads (eight simdgroups).
+    /// its threads (eight simdgroups; `dflash_gemm_q4_skinny` the same).
     static let skinnyColumns = 32
     static let skinnyThreads = 256
+    /// The bf16 skinny kernel the block products run on
+    /// (`EMONE_DFLASH_SKINNY`).
+    public var skinnyKernel: DFlashSkinnyKernel { kernels.skinny }
 
     /// `EMONE_DFLASH_CONCURRENT=1`: a block's layers, and a context append
     /// of at most 16 rows, on one concurrent compute encoder with a barrier
@@ -459,7 +485,7 @@ public final class DFlashDrafter {
         }
         if skinny, m <= 16, n % Self.skinnyColumns == 0, k % 32 == 0, xStride % 8 == 0,
             xOffset % 16 == 0,
-            kernels.gemmSkinny.maxTotalThreadsPerThreadgroup >= Self.skinnyThreads
+            kernels.gemmSkinny.maxTotalThreadsPerThreadgroup >= kernels.skinny.threads
         {
             try Self.encodeSkinnyGEMM(
                 cb, kernels: kernels, weight: weight, x: x, xOffset: xOffset, xStride: xStride,
@@ -534,7 +560,7 @@ public final class DFlashDrafter {
         encoder.setBytes(&p.5, length: 4, index: 9)
         encoder.dispatchThreadgroups(
             MTLSize(width: n / Self.skinnyColumns, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: Self.skinnyThreads, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: kernels.skinny.threads, height: 1, depth: 1))
         if shared == nil { encoder.releaseEncoder() }
     }
 
