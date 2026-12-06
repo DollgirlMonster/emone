@@ -540,8 +540,9 @@ kernel void dflash_head_norm_rope(
 // causal), as the reference's masks. Head width 128. A query's keys
 // interleave across eight simdgroups by key mod 8, each with its own online
 // softmax, merged at the end in simdgroup order. The three helpers below are
-// that arithmetic; both layouts call them, so a query gets the same bits in
-// either.
+// that arithmetic; both layouts call them. Fast math may still contract the
+// same sums differently in the two kernels, so a value can move by an fp16
+// ulp (a draft need not be exact).
 // ----------------------------------------------------------------------------
 static inline bool draft_visible(int kp, int qp, uint causal, uint window) {
     bool visible = !(causal != 0u && kp > qp);
@@ -645,8 +646,7 @@ kernel void dflash_block_attention(
 // constants): each key's K and V rows are read once for every query there,
 // where the per-head layout reads them once per (head, row), which is what
 // made a long context's drafting slow. Each query keeps its own softmax per
-// simdgroup on the same keys (key mod 8) and is merged the same way, so it is
-// the per-head layout's bits. Keys no row of the threadgroup can see add
+// simdgroup on the same keys (key mod 8) and is merged the same way. Keys no row of the threadgroup can see add
 // nothing, so the walk starts at the first key its first row sees, rounded
 // down to a multiple of 8 so that every key stays with its simdgroup, and
 // (causal) stops after its last row's position.

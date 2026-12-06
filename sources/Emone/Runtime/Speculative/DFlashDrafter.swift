@@ -97,7 +97,8 @@ public final class DFlashDrafter {
     static let skinnyThreads = 256
 
     /// How a block's attention is laid out on the GPU (`EMONE_DFLASH_ATTN`).
-    /// A query's arithmetic is the same in each, so they give the same bits.
+    /// A query's arithmetic is the same in each, up to how fast math contracts
+    /// it (a value can move by an fp16 ulp).
     public enum AttentionLayout: String, Sendable, CaseIterable {
         /// One threadgroup per (query head, block row): each query head
         /// reads its K/V head's keys on its own.

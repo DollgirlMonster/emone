@@ -269,8 +269,11 @@ import Testing
         #expect(worst <= largest / 1024 + 1e-3, "worst \(worst) against values up to \(largest)")
     }
 
-    /// The grouped attention layouts against the per-head one, bit for bit:
-    /// four query heads to a K/V head (the drafter's shape), two and one; a
+    /// The grouped attention layouts against the per-head one: the same
+    /// keys, softmax and merge per query, so a value may move only where fast
+    /// math contracts the same sums differently (measured on the M1 Max: 2 to
+    /// 6 values of 8K to 16K, an fp16 ulp or two). Four query heads to a K/V
+    /// head (the drafter's shape), two and one; a
     /// full block and an odd one (a short last threadgroup under `group2`);
     /// causal with a window the context outruns, so the walk starts past key
     /// 0, causal without one, and a full layer. Outputs start as NaN, so a
@@ -280,7 +283,7 @@ import Testing
             (8, 2, 40, 16, true, 24), (8, 2, 37, 5, true, 24), (8, 2, 40, 16, false, 0),
             (4, 2, 9, 3, true, 0), (4, 4, 70, 16, true, 33),
         ])
-    func groupedAttentionMatchesThePerHeadBits(
+    func groupedAttentionMatchesThePerHeadLayout(
         heads: Int, kvHeads: Int, context: Int, rows: Int, causal: Bool, window: Int
     ) throws {
         let ctx = try MetalContext()
@@ -326,10 +329,17 @@ import Testing
         let perHead = try run(.head)
         #expect(perHead.allSatisfy { !Float16(bitPattern: $0).isNaN })
         #expect(perHead.contains { Float16(bitPattern: $0) != 0 })
+        // fp16 bits in order of value, so a distance counts ulps across zero.
+        func ordered(_ bits: UInt16) -> Int {
+            bits & 0x8000 != 0 ? -Int(bits & 0x7FFF) : Int(bits)
+        }
         for layout in [DFlashDrafter.AttentionLayout.group, .group2] {
             let grouped = try run(layout)
-            let differing = zip(perHead, grouped).filter { $0 != $1 }.count
-            #expect(differing == 0, "\(layout): \(differing) of \(count) values differ")
+            let ulps = zip(perHead, grouped).map { abs(ordered($0) - ordered($1)) }
+            let differing = ulps.filter { $0 != 0 }.count
+            let worst = ulps.max() ?? 0
+            #expect(worst <= 2, "\(layout): \(differing) of \(count) differ, worst \(worst) ulps")
+            #expect(differing * 100 <= count, "\(layout): \(differing) of \(count) differ")
         }
     }
 
