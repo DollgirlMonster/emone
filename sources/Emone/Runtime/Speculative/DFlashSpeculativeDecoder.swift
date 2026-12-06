@@ -39,8 +39,44 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         /// could pay for itself, and on a long one they cost a few
         /// milliseconds.
         public var plainStart = 4
+        /// Every step a full pass of `maxRows` rows that keeps only the
+        /// target's pick after the boundary token, as a plain step would:
+        /// how many drafts a pass would keep at every position, for studying
+        /// when drafting pays (`Trace`). Slow; the tokens are still plain
+        /// greedy decode's.
+        public var oracle = false
 
         public init() {}
+    }
+
+    /// One step, for `onTrace`.
+    public struct Trace: Sendable {
+        public enum Kind: String, Sendable {
+            /// A verified pass.
+            case pass
+            /// A pass that took one row (or could not verify exactly): a
+            /// plain step after the draft.
+            case decode
+            /// A plain step without a draft.
+            case aside
+            /// `Settings.oracle`'s pass, keeping one token.
+            case oracle
+        }
+
+        public var kind: Kind
+        /// The boundary token's position.
+        public var position: Int
+        public var rows: Int
+        /// Drafts the target confirmed (a pass keeps one more token).
+        public var accepted: Int
+        public var draftMs: Double
+        /// The verify and commit, or the decode step.
+        public var stepMs: Double
+        /// The drafter's probability of each draft, in order.
+        public var draftProbs: [Float]
+        /// The target's probability of its own pick after each row it kept
+        /// (an oracle pass: after every row).
+        public var targetProbs: [Float]
     }
 
     /// What the steps so far did (since the decoder was made).
@@ -105,6 +141,10 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         didSet { online?.decodeMs = decodeMs }
     }
     public private(set) var stats = Stats()
+    /// Called after every step with what it did; set, it also reads the
+    /// target's confidence in each kept pick back on the host, so the steps
+    /// take a little longer.
+    public var onTrace: ((Trace) -> Void)?
 
     private var aside = DFlashStepAside()
     /// The position the next committed token takes.
@@ -256,6 +296,7 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         guard canDraft(at: position) else {
             return ([try await stepPastTheDrafter(after: next)], 0)
         }
+        if settings.oracle { return ([try await oracleStep(after: next)], 0) }
         if plainStartRemaining > 0 {
             plainStartRemaining -= 1
             return ([try await asideStep(after: next)], 0)
@@ -265,6 +306,7 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         }
         stats.passes += 1
         promptPasses += 1
+        let start = position
         let counts = promptPasses > 1
         let headRows: Int
         switch settings.policy {
@@ -301,6 +343,9 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
             position += 1
             history.append(next)
             pendingContext = 1
+            trace(
+                .decode, at: start, rows: 1, accepted: 0, draftNanos: draftNanos,
+                stepNanos: stepNanos, draft: top)
             return ([pick], 0)
         }
         stats.verifyPasses += 1
@@ -310,13 +355,81 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
             keepRows: accepted + 1, passRows: rows, startPosition: position)
         stats.verifyNanos += t2 - t1
         stats.commitNanos += Self.now() - t2
-        online?.record(rows: rows, ms: Self.ms(Self.now() - t1))
+        let stepNanos = Self.now() - t1
+        online?.record(rows: rows, ms: Self.ms(stepNanos))
         if counts { recordForAside(tokens: accepted + 1, since: t0) }
         position += accepted + 1
         history.append(next)
         history.append(contentsOf: drafts.prefix(accepted))
         pendingContext = accepted + 1
+        trace(
+            .pass, at: start, rows: rows, accepted: accepted, draftNanos: draftNanos,
+            stepNanos: stepNanos, draft: top)
         return (Array(drafts.prefix(accepted)) + [picks[accepted]], accepted)
+    }
+
+    /// `Settings.oracle`'s step: a pass of `maxRows` rows after `next` that
+    /// keeps one row, so the token is the target's pick after `next`.
+    private func oracleStep(after next: Int32) async throws -> Int32 {
+        let rows = settings.maxRows
+        let start = position
+        stats.passes += 1
+        stats.rows += rows
+        let t0 = Self.now()
+        let top = try drafter.appendAndDraft(
+            contextRows: pendingContext, lastToken: next, headRows: rows - 1)
+        let draftNanos = Self.now() - t0
+        stats.draftNanos += draftNanos
+        let drafts = top.map { $0.id }
+        let t1 = Self.now()
+        guard
+            let picks = try await runner.verifySpeculativeBlock(
+                tokens: [next] + drafts, startPosition: position, config: prefill)
+        else {
+            stats.inexactFallbacks += 1
+            let pick = try await runner.decodeSpeculativeStep(token: next, position: position)
+            let stepNanos = Self.now() - t1
+            stats.decodeNanos += stepNanos
+            position += 1
+            history.append(next)
+            pendingContext = 1
+            trace(
+                .decode, at: start, rows: 1, accepted: 0, draftNanos: draftNanos,
+                stepNanos: stepNanos, draft: top)
+            return pick
+        }
+        let accepted = Self.acceptedDrafts(drafts: drafts, picks: picks)
+        try await runner.commitSpeculativeBlock(
+            keepRows: 1, passRows: rows, startPosition: position)
+        let stepNanos = Self.now() - t1
+        // The commit leaves the rows' logits as the verify wrote them.
+        let confidence = onTrace == nil ? [] : runner.speculativeTopProbabilities(rows: rows)
+        stats.verifyPasses += 1
+        stats.verifyNanos += stepNanos
+        position += 1
+        history.append(next)
+        pendingContext = 1
+        onTrace?(
+            Trace(
+                kind: .oracle, position: start, rows: rows, accepted: accepted,
+                draftMs: Self.ms(draftNanos), stepMs: Self.ms(stepNanos),
+                draftProbs: top.map { $0.prob }, targetProbs: confidence))
+        return picks[0]
+    }
+
+    /// Hands `onTrace` a step that just ran, with the target's confidence in
+    /// the picks it kept (read from the logits it left).
+    private func trace(
+        _ kind: Trace.Kind, at start: Int, rows: Int, accepted: Int, draftNanos: UInt64,
+        stepNanos: UInt64, draft: [(id: Int32, prob: Float)]
+    ) {
+        guard let onTrace else { return }
+        onTrace(
+            Trace(
+                kind: kind, position: start, rows: rows, accepted: accepted,
+                draftMs: Self.ms(draftNanos), stepMs: Self.ms(stepNanos),
+                draftProbs: draft.map { $0.prob },
+                targetProbs: runner.speculativeTopProbabilities(rows: accepted + 1)))
     }
 
     /// Rows to verify for a draft whose picks have probabilities `probs`.
@@ -354,6 +467,9 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         position += 1
         history.append(token)
         pendingContext += 1
+        trace(
+            .aside, at: position - 1, rows: 1, accepted: 0, draftNanos: 0, stepNanos: nanos,
+            draft: [])
         return pick
     }
 
@@ -373,6 +489,9 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         stats.asideNanos += nanos
         position += 1
         history.append(token)
+        trace(
+            .aside, at: position - 1, rows: 1, accepted: 0, draftNanos: 0, stepNanos: nanos,
+            draft: [])
         return pick
     }
 

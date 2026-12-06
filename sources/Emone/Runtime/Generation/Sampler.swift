@@ -244,7 +244,7 @@ final class Sampler {
     private let topK64Kernel: SampleTopK64
     private let samplerPath: RuntimeSamplerPath
     let vocab: Int
-    private let logitSoftcap: Float
+    let logitSoftcap: Float
 
     /// Incremental repetition-penalty history (R25): id -> occurrence count,
     /// carried across `sample` calls within one generation. The penalty is

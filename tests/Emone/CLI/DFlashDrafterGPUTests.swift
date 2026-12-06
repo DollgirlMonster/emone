@@ -762,6 +762,14 @@ import Testing
             "--decode-ms", "17", "--plain-start", "0",
         ])
         #expect(eager?.plainStart == 0)
+        #expect(eager?.trace == nil)
+        #expect(eager?.oracle == false)
+        let traced = DFlashRunCommand.parse([
+            "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+            "--decode-ms", "auto", "--trace", "t.jsonl", "--oracle",
+        ])
+        #expect(traced?.trace == "t.jsonl")
+        #expect(traced?.oracle == true)
         #expect(
             DFlashRunCommand.parse([
                 "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",

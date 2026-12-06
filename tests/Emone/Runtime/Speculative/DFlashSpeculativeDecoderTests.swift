@@ -30,7 +30,9 @@ import Testing
         }
     }
 
-    private static func rig(drafterContext: Int, plainStart: Int = 4) async throws -> Rig {
+    private static func rig(
+        drafterContext: Int, plainStart: Int = 4, oracle: Bool = false
+    ) async throws -> Rig {
         let toy = try QwenToySynthetic.write(weightBits: 4)
         let drafterDirectory = try DFlashDrafterGPUTests.drafterDirectory(
             layerTypes: ["sliding_attention", "full_attention"])
@@ -58,6 +60,7 @@ import Testing
         settings.policy = .block(4)
         settings.maxRows = 4
         settings.plainStart = plainStart
+        settings.oracle = oracle
         let decoder = DFlashSpeculativeDecoder(
             runner: target, drafter: drafter, prefill: .defaultChunked, settings: settings,
             table: nil, decodeMs: 0, learnCosts: false)
@@ -167,6 +170,71 @@ import Testing
         #expect(decoder.drafter.contextCount >= prompt.count + 3)
         #expect(tokens == plain.tokens)
         #expect(decoder.history == prompt + tokens.dropLast())
+    }
+
+    /// A trace names every step in order, each at the position after the
+    /// last one's kept tokens, with the drafter's probabilities and the
+    /// target's confidence; the oracle drafts at every position (each block
+    /// is refused here, so each keeps its decode step) and the tokens are
+    /// still plain decode's.
+    @Test(arguments: [false, true])
+    func tracesEveryStep(oracle: Bool) async throws {
+        let rig = try await Self.rig(drafterContext: 96, plainStart: 2, oracle: oracle)
+        defer { rig.remove() }
+        let prompt: [Int32] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        var steps: [DFlashSpeculativeDecoder.Trace] = []
+        rig.decoder.onTrace = { steps.append($0) }
+        let traced = try await Self.complete(
+            rig, speculative: true, prompt: prompt, start: .reset, maxNew: 10)
+        let plain = try await Self.complete(
+            rig, speculative: false, prompt: prompt, start: .reset, maxNew: 10)
+        #expect(traced.tokens == plain.tokens)
+        #expect(!steps.isEmpty)
+        #expect(steps.first?.position == prompt.count)
+        for (step, after) in zip(steps, steps.dropFirst()) {
+            #expect(after.position == step.position + step.accepted + 1)
+        }
+        let kinds = steps.map { $0.kind }
+        if oracle {
+            #expect(kinds.allSatisfy { $0 == .decode })
+            #expect(rig.decoder.stats.passes == steps.count)
+        } else {
+            #expect(Array(kinds.prefix(2)) == [.aside, .aside])
+            #expect(kinds.dropFirst(2).allSatisfy { $0 == .decode })
+        }
+        for step in steps {
+            #expect(step.draftProbs.count == (step.kind == .aside ? 0 : 3))
+            #expect(step.targetProbs.count == 1)
+            #expect(step.targetProbs.allSatisfy { $0 > 0 && $0 <= 1 })
+        }
+    }
+
+    /// The host's confidence readout: the largest softmax probability of the
+    /// sampling vocabulary's logits, capped first when the model caps them.
+    @Test func readsTheTargetsConfidence() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let logits: [Float16] = [1, 3, -2, 3, 0.5, -.infinity]
+        let buffer = try #require(
+            device.makeBuffer(
+                bytes: logits, length: logits.count * MemoryLayout<Float16>.stride,
+                options: .storageModeShared))
+        for cap: Float in [0, 2] {
+            let capped = logits.map { raw -> Float in
+                cap > 0 ? cap * tanhf(Float(raw) / cap) : Float(raw)
+            }
+            let top = capped.max() ?? 0
+            let expected = 1 / capped.map { expf($0 - top) }.reduce(0, +)
+            let read = RealForwardRunner.topProbability(buffer, count: logits.count, softcap: cap)
+            #expect(abs(read - expected) < 1e-6)
+        }
+        let firstTwo = RealForwardRunner.topProbability(buffer, count: 2, softcap: 0)
+        #expect(abs(firstTwo - 1 / (1 + expf(-2))) < 1e-6)
+        let none: [Float16] = [.nan, -.infinity]
+        let empty = try #require(
+            device.makeBuffer(
+                bytes: none, length: none.count * MemoryLayout<Float16>.stride,
+                options: .storageModeShared))
+        #expect(RealForwardRunner.topProbability(empty, count: 2, softcap: 0) == 0)
     }
 
     @Test func declinesToResumeWhereTheDrafterCannotFollow() async throws {

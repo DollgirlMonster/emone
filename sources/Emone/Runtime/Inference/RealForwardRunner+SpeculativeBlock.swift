@@ -801,6 +801,38 @@ extension RealForwardRunner {
             Int32(bitPattern: session.picks[row].contents().load(as: UInt32.self))
         }
     }
+
+    /// For rows `0 ..< rows` of the logits the last verify block or decode
+    /// step wrote: the probability the sampler's softmax gives the row's most
+    /// likely token (the target's confidence in its own pick), worked out on
+    /// the host. For traces; nothing decides on it.
+    public func speculativeTopProbabilities(rows: Int) -> [Float] {
+        guard let session = speculativeBlock else { return [] }
+        let sampler = session.sampler
+        return (0..<min(rows, session.maxRows)).map { row in
+            Self.topProbability(
+                session.rowLogits[row], count: sampler.vocab, softcap: sampler.logitSoftcap)
+        }
+    }
+
+    /// The largest softmax probability of `count` fp16 logits, capped as the
+    /// sampler caps them when `softcap` is positive; 0 if none is finite.
+    static func topProbability(_ logits: MTLBuffer, count: Int, softcap: Float) -> Float {
+        let raw = logits.contents().bindMemory(to: Float16.self, capacity: count)
+        var values = [Float](repeating: -.infinity, count: count)
+        var top = -Float.infinity
+        for index in 0..<count {
+            var value = Float(raw[index])
+            if softcap > 0 { value = softcap * tanhf(value / softcap) }
+            guard !value.isNaN else { continue }
+            values[index] = value
+            top = max(top, value)
+        }
+        guard top.isFinite else { return 0 }
+        var sum: Float = 0
+        for value in values { sum += expf(value - top) }
+        return 1 / sum
+    }
 }
 
 // MARK: - What a block drafter borrows from the target

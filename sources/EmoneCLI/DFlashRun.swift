@@ -24,7 +24,7 @@ public enum DFlashRunCommand {
                  [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
                  [--policy evict|block:<k>] [--cost 1:17,2:25,4:36,8:61,16:109]
                  [--decode-ms 17|auto] [--online-cost] [--max-rows 16]
-                 [--step-aside on|off] [--plain-start 4]
+                 [--step-aside on|off] [--plain-start 4] [--trace <file>] [--oracle]
           --policy: evict (default) verifies the prefix with the most expected
           tokens per ms by the drafter's probabilities and --cost, one row being
           a plain decode step at --decode-ms; block:<k> always verifies k rows.
@@ -42,6 +42,14 @@ public enum DFlashRunCommand {
           8 decides. Needs a decode time (--decode-ms).
           --plain-start: plain decode steps each reply starts with before its
           first draft (0: draft from the first step).
+          --trace: one JSON line per step to <file>: its kind, position, rows,
+          drafts kept, draft and step ms, the drafter's probability of each
+          draft, and the target's probability of each pick it kept (read back
+          on the host, so traced runs are a little slower); and one line per
+          prompt with its plain decode ms per token.
+          --oracle: every step a full pass of --max-rows rows that keeps one
+          token, so a trace says how many drafts a pass would keep at every
+          position. Slow; the tokens must still match plain decode's.
           Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
           times the drafter phase by phase and the verify head apart from its
           picks; EMONE_DFLASH_HEAD=auto|rows|qmm16|qmm|exact and
@@ -73,14 +81,19 @@ public enum DFlashRunCommand {
         var maxRows = 16
         var stepAside = true
         var plainStart = DFlashSpeculativeDecoder.Settings().plainStart
+        var trace: String?
+        var oracle = false
     }
 
     static func parse(_ argv: [String]) -> Options? {
         var o = Options()
         var index = 0
         while index < argv.count {
-            if argv[index] == "--raw" || argv[index] == "--online-cost" {
-                if argv[index] == "--raw" { o.raw = true } else { o.onlineCost = true }
+            let flag = argv[index]
+            if ["--raw", "--online-cost", "--oracle"].contains(flag) {
+                if flag == "--raw" { o.raw = true }
+                if flag == "--online-cost" { o.onlineCost = true }
+                if flag == "--oracle" { o.oracle = true }
                 index += 1
                 continue
             }
@@ -119,6 +132,7 @@ public enum DFlashRunCommand {
                 guard ["on", "off"].contains(value) else { return nil }; o.stepAside = value == "on"
             case "--plain-start":
                 guard let v = Int(value), v >= 0 else { return nil }; o.plainStart = v
+            case "--trace": o.trace = value
             default: return nil
             }
             index += 2
@@ -150,6 +164,27 @@ public enum DFlashRunCommand {
     static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     static func ms(_ nanos: UInt64) -> Double { Double(nanos) / 1e6 }
     static func f2(_ value: Double) -> String { String(format: "%.2f", value) }
+    static func f3(_ value: Double) -> String { String(format: "%.3f", value) }
+
+    /// `--trace`'s file, made empty.
+    static func openTrace(_ path: String) throws -> FileHandle {
+        guard FileManager.default.createFile(atPath: path, contents: nil) else {
+            throw DFlashRunError.trace(path)
+        }
+        return try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+    }
+
+    /// One step of prompt `prompt` as a JSON line (no newline).
+    static func traceLine(prompt: Int, _ t: DFlashSpeculativeDecoder.Trace) -> String {
+        func list(_ values: [Float]) -> String {
+            "[" + values.map { String(format: "%.4f", $0) }.joined(separator: ",") + "]"
+        }
+        var line = "{\"prompt\":\(prompt),\"kind\":\"\(t.kind.rawValue)\""
+        line += ",\"pos\":\(t.position),\"rows\":\(t.rows),\"acc\":\(t.accepted)"
+        line += ",\"draft_ms\":\(f3(t.draftMs)),\"step_ms\":\(f3(t.stepMs))"
+        line += ",\"q\":\(list(t.draftProbs)),\"p\":\(list(t.targetProbs))}"
+        return line
+    }
 
     /// EVICT's costs learnt in the run (`--online-cost`), and stepping aside
     /// (`--step-aside`): the loop's own types, in the Emone module.
@@ -278,6 +313,54 @@ public enum DFlashRunCommand {
         }
     }
 
+    /// The run's first line: the drafter and every setting that moves time.
+    static func header(
+        _ o: Options, drafter: DFlashDrafter, session: SpeculativeBlockSession
+    ) -> String {
+        let c = drafter.config
+        let decodeSetting = o.autoDecode ? "auto" : (o.decodeMs.map { f2($0) } ?? "-")
+        var header = "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
+        header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
+        header += "head \(session.draftHeadMode.rawValue) over \(drafter.headVocab) ids, "
+        header += "split-K \(drafter.splitK), weights \(drafter.weightFormat.rawValue) "
+        header += "(\(drafter.quantizedProjections) projections 4-bit), "
+        header += "verify picks \(session.verifyPicksMode.rawValue), "
+        header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
+        header += "decode-ms \(decodeSetting), "
+        header += "step aside \(o.stepAside ? DFlashStepAside.Rule.configured.rawValue : "off"), "
+        header += "plain start \(o.plainStart)"
+        if o.oracle { header += ", ORACLE (one token per full pass)" }
+        if let trace = o.trace { header += ", trace \(trace)" }
+        return header
+    }
+
+    /// The lines after the summary: the costs learnt, and the verify head's
+    /// and (under split timing) the drafter's GPU time.
+    static func report(
+        decoder: DFlashSpeculativeDecoder, drafter: DFlashDrafter,
+        session: SpeculativeBlockSession, say: (String) -> Void
+    ) {
+        if let online = decoder.online {
+            say("# online cost (ms after the draft by rows): \(online.summary)")
+        }
+        let headPasses = session.verifyHeadPasses
+        let headMs = session.verifyHeadMillis / Double(max(1, headPasses))
+        say("# verify head + picks: \(f2(headMs)) GPU ms per pass over \(headPasses) passes")
+        guard DFlashDrafter.splitTiming else { return }
+        let verifyPasses = Double(max(1, headPasses))
+        let gemv = f2(session.verifyGemvMillis / verifyPasses)
+        let picks = f2(session.verifyPicksMillis / verifyPasses)
+        say("VERIFY_HEAD\tgemv=\(gemv)\tpicks=\(picks)")
+        let passes = Double(max(1, drafter.timedPasses))
+        let parts = DFlashDrafter.phases.map { name in
+            "\(name)=\(f2((drafter.phaseMillis[name] ?? 0) / passes))"
+        }
+        let sum = drafter.phaseMillis.values.reduce(0, +) / passes
+        say(
+            "DRAFT_PHASES\tpasses=\(drafter.timedPasses)\tgpu_ms_per_pass=\(f2(sum))\t"
+                + parts.joined(separator: "\t"))
+    }
+
     static func measure(_ o: Options, say: (String) -> Void) async throws -> Int32 {
         let drafterURL = URL(fileURLWithPath: o.drafter)
         let drafterConfig = try DFlashDrafterConfig.read(
@@ -295,18 +378,7 @@ public enum DFlashRunCommand {
             directory: drafterURL, runner: loaded.runner, session: session,
             maxContext: maxContext, samplingVocab: loaded.samplingVocab)
         let c = drafter.config
-        let decodeSetting = o.autoDecode ? "auto" : (o.decodeMs.map { f2($0) } ?? "-")
-        var header = "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
-        header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
-        header += "head \(session.draftHeadMode.rawValue) over \(drafter.headVocab) ids, "
-        header += "split-K \(drafter.splitK), weights \(drafter.weightFormat.rawValue) "
-        header += "(\(drafter.quantizedProjections) projections 4-bit), "
-        header += "verify picks \(session.verifyPicksMode.rawValue), "
-        header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
-        header += "decode-ms \(decodeSetting), "
-        header += "step aside \(o.stepAside ? DFlashStepAside.Rule.configured.rawValue : "off"), "
-        header += "plain start \(o.plainStart)"
-        say(header)
+        say(header(o, drafter: drafter, session: session))
         // A verify block is decode's arithmetic only on the resident expert
         // path, so every routed expert is read in before anything is timed
         // (and plain decode then runs warm too).
@@ -331,11 +403,20 @@ public enum DFlashRunCommand {
         settings.maxRows = o.maxRows
         settings.stepAside = o.stepAside
         settings.plainStart = o.plainStart
+        settings.oracle = o.oracle
         let decoder = DFlashSpeculativeDecoder(
             runner: loaded.runner, drafter: drafter, prefill: loaded.prefill,
             settings: settings, table: o.cost, decodeMs: o.decodeMs ?? 0,
             learnCosts: o.onlineCost)
+        let traceFile = try o.trace.map(openTrace)
+        defer { try? traceFile?.close() }
         for (index, prompt) in prompts.enumerated() {
+            if let traceFile {
+                decoder.onTrace = {
+                    let line = DFlashRunCommand.traceLine(prompt: index, $0)
+                    traceFile.write(Data((line + "\n").utf8))
+                }
+            }
             let ids: [Int32]
             if o.raw {
                 ids = loaded.tokenizer.encode(prompt, addBOS: true)
@@ -352,6 +433,13 @@ public enum DFlashRunCommand {
             let (tally, firstMismatch, plain) = try await runPrompt(
                 ids, options: o, loaded: loaded, decoder: decoder)
             total.merge(tally)
+            if let traceFile {
+                let decodeMs = ms(tally.plainNanos) / Double(max(1, tally.plainTokens))
+                var line = "{\"prompt\":\(index),\"kind\":\"plain\",\"P\":\(ids.count)"
+                line += ",\"N\":\(plain.count),\"decode_ms\":\(f3(decodeMs))"
+                line += ",\"identical\":\(firstMismatch == nil)}\n"
+                traceFile.write(Data(line.utf8))
+            }
             let match = firstMismatch.map { "differ_at=\($0)" } ?? "identical"
             let hash = String(tokenHash(plain), radix: 16)
             say(
@@ -359,37 +447,18 @@ public enum DFlashRunCommand {
                     + "\tplain_fnv=\(hash)\t\(idsPast(plain))")
         }
         say("SUMMARY\t" + total.line)
-        if let online = decoder.online {
-            say("# online cost (ms after the draft by rows): \(online.summary)")
-        }
-        let headPasses = session.verifyHeadPasses
-        let headMs = session.verifyHeadMillis / Double(max(1, headPasses))
-        say("# verify head + picks: \(f2(headMs)) GPU ms per pass over \(headPasses) passes")
-        if DFlashDrafter.splitTiming {
-            let passes = Double(max(1, headPasses))
-            let gemv = f2(session.verifyGemvMillis / passes)
-            let picks = f2(session.verifyPicksMillis / passes)
-            say("VERIFY_HEAD\tgemv=\(gemv)\tpicks=\(picks)")
-        }
-        if DFlashDrafter.splitTiming {
-            let passes = Double(max(1, drafter.timedPasses))
-            let parts = DFlashDrafter.phases.map { name in
-                "\(name)=\(f2((drafter.phaseMillis[name] ?? 0) / passes))"
-            }
-            let sum = drafter.phaseMillis.values.reduce(0, +) / passes
-            say(
-                "DRAFT_PHASES\tpasses=\(drafter.timedPasses)\tgpu_ms_per_pass=\(f2(sum))\t"
-                    + parts.joined(separator: "\t"))
-        }
+        report(decoder: decoder, drafter: drafter, session: session, say: say)
         return total.mismatches == 0 ? 0 : 3
     }
 
     enum DFlashRunError: Error, CustomStringConvertible {
         case noPrompts
         case notResident
+        case trace(String)
         var description: String {
             switch self {
             case .noPrompts: "no prompts"
+            case .trace(let path): "cannot write the trace to \(path)"
             case .notResident:
                 "the routed experts are not all resident after the warm (is the expert cache "
                     + "smaller than the model, or EMONE_DECODE_RESIDENT=0?), so no verify "
