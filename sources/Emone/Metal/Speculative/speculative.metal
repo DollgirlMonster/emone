@@ -370,6 +370,193 @@ kernel void dflash_gemm_bf16_skinny(
 }
 
 // ----------------------------------------------------------------------------
+// Variants of dflash_gemm_bf16_skinny, which EmoneBench's `drafter_gemm` times
+// against it at the drafter's shapes (the runtime runs none of them):
+//
+//   FRAGS   8-column fragments of output a threadgroup owns (4: 32 columns)
+//   SLICES  simdgroups a threadgroup, each over its own range of K
+//   MODE    0 the product. 1 to 3 take something away, for timing only, and
+//           their output means nothing: 1 never reads X (constants instead),
+//           2 reads W from the slice's first step at every step (so it stays
+//           in cache), 3 multiplies nothing (the loaded values are summed)
+//   PACKED  W in the packed layout (`DFlashSkinnyLayout`): each 32-wide K step
+//           of each 8-row slice of W is one 512-byte run in lane order, so a
+//           simdgroup's load is one contiguous run and a slice's steps follow
+//           one another
+//
+// <4, 8, 0, false> is dflash_gemm_bf16_skinny's arithmetic exactly; PACKED
+// moves only where a lane's eight values come from, and FRAGS only how many
+// columns share the loop. SLICES changes how K is cut, so the rounding.
+// ----------------------------------------------------------------------------
+template <bool PACKED>
+static inline device const uint4* dflash_skinny_weights(
+    device const ushort* W, uint K, uint chunks, uint n0, uint f, uint fm, uint fn,
+    uint lane, uint c
+) {
+    if (PACKED) {
+        const ulong block = ulong(n0 / 8u + f) * chunks + c;
+        return reinterpret_cast<device const uint4*>(W + (block * 32u + lane) * 8u);
+    }
+    return reinterpret_cast<device const uint4*>(
+        W + ulong(n0 + 8u * f + fm) * K + 32u * c + 4u * fn);
+}
+
+template <uint FRAGS, uint SLICES, uint MODE, bool PACKED>
+[[kernel]] void dflash_skinny_variant(
+    device const ushort* W       [[buffer(0)]],   // [N, K] bf16 bits (or packed)
+    device const half*   X       [[buffer(1)]],   // [M, xStride]
+    device half*         Y       [[buffer(2)]],   // [M, yStride]
+    device const half*   R       [[buffer(3)]],   // residual, [M, yStride]
+    constant uint&       N       [[buffer(4)]],
+    constant uint&       K       [[buffer(5)]],
+    constant uint&       M       [[buffer(6)]],
+    constant uint&       xStride [[buffer(7)]],
+    constant uint&       yStride [[buffer(8)]],
+    constant uint&       addResidual [[buffer(9)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float tiles[SLICES * kSkinnyRows * FRAGS * 8u];
+    const uint n0 = tg * (FRAGS * 8u);
+    const uint qid = lane / 4u;
+    const uint fm = (qid & 4u) + (lane / 2u) % 4u;
+    const uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+
+    const uint chunks = K / 32u;
+    const uint per = (chunks + SLICES - 1u) / SLICES;
+    const uint cBegin = min(chunks, sg * per);
+    const uint cEnd = min(chunks, cBegin + per);
+    // MODE 2 reads step cBegin's weights at every step: `moving` is 0 at run
+    // time, which the compiler cannot know, so the loads stay in the loop.
+    const uint moving = MODE == 2u ? (M > 65536u ? 1u : 0u) : 1u;
+
+    const uint xk = 4u * (fm & ~1u);
+    const uint xe = fm & 1u;
+    device const half* xRows[2][2];
+    bool xLive[2][2];
+    _Pragma("clang loop unroll(full)")
+    for (uint h = 0; h < 2u; ++h) {
+        _Pragma("clang loop unroll(full)")
+        for (uint e = 0; e < 2u; ++e) {
+            const uint m = 8u * h + fn + e;
+            xLive[h][e] = m < M;
+            xRows[h][e] = X + (xLive[h][e] ? m * xStride : 0u) + xk;
+        }
+    }
+
+    simdgroup_float8x8 acc[FRAGS][2];
+    _Pragma("clang loop unroll(full)")
+    for (uint f = 0; f < FRAGS; ++f) {
+        acc[f][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[f][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float sink = 0.0f;
+
+    uint4 w[FRAGS];
+    if (cBegin < cEnd) {
+        _Pragma("clang loop unroll(full)")
+        for (uint f = 0; f < FRAGS; ++f) {
+            w[f] = *dflash_skinny_weights<PACKED>(W, K, chunks, n0, f, fm, fn, lane, cBegin);
+        }
+    }
+    for (uint c = cBegin; c < cEnd; ++c) {
+        const uint k0 = c * 32u;
+        const uint next = cBegin + (c + 1u - cBegin) * moving;
+        uint4 wNext[FRAGS];
+        _Pragma("clang loop unroll(full)")
+        for (uint f = 0; f < FRAGS; ++f) {
+            wNext[f] = c + 1u < cEnd
+                ? *dflash_skinny_weights<PACKED>(W, K, chunks, n0, f, fm, fn, lane, next)
+                : uint4(0u);
+        }
+        float4 xv[2][2];
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2u; ++h) {
+            _Pragma("clang loop unroll(full)")
+            for (uint e = 0; e < 2u; ++e) {
+                float4 lo = float4(0.0f);
+                float4 hi = float4(0.0f);
+                if (MODE == 1u) {
+                    lo = float4(float(lane), float(h), float(e), 1.0f);
+                    hi = lo;
+                } else if (xLive[h][e]) {
+                    lo = float4(*reinterpret_cast<device const half4*>(xRows[h][e] + k0));
+                    hi = float4(*reinterpret_cast<device const half4*>(xRows[h][e] + k0 + 4u));
+                }
+                xv[h][e] = xe == 0u ? float4(lo.x, lo.z, hi.x, hi.z)
+                                    : float4(lo.y, lo.w, hi.y, hi.w);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0; s < 4u; ++s) {
+            simdgroup_float8x8 b[2];
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 2u; ++h) {
+                b[h].thread_elements()[0] = xv[h][0][s];
+                b[h].thread_elements()[1] = xv[h][1][s];
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint f = 0; f < FRAGS; ++f) {
+                const uint u = w[f][s];
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = as_type<float>(u << 16);
+                a.thread_elements()[1] = as_type<float>(u & 0xFFFF0000u);
+                if (MODE == 3u) {
+                    sink += a.thread_elements()[0] + a.thread_elements()[1]
+                        + b[0].thread_elements()[0] + b[1].thread_elements()[1];
+                } else {
+                    simdgroup_multiply_accumulate(acc[f][0], a, b[0], acc[f][0]);
+                    simdgroup_multiply_accumulate(acc[f][1], a, b[1], acc[f][1]);
+                }
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint f = 0; f < FRAGS; ++f) w[f] = wNext[f];
+    }
+
+    threadgroup float* mine = tiles + sg * (kSkinnyRows * FRAGS * 8u);
+    _Pragma("clang loop unroll(full)")
+    for (uint f = 0; f < FRAGS; ++f) {
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2u; ++h) {
+            const uint col = 8u * f + fm;
+            const uint row = 8u * h + fn;
+            float first = acc[f][h].thread_elements()[0];
+            if (MODE == 3u) first += sink;
+            mine[row * (FRAGS * 8u) + col] = first;
+            mine[(row + 1u) * (FRAGS * 8u) + col] = acc[f][h].thread_elements()[1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < kSkinnyRows * FRAGS * 8u; i += SLICES * 32u) {
+        const uint row = i / (FRAGS * 8u);
+        if (row >= M) continue;
+        float y = 0.0f;
+        for (uint t = 0; t < SLICES; ++t) y += tiles[t * (kSkinnyRows * FRAGS * 8u) + i];
+        const uint n = n0 + i % (FRAGS * 8u);
+        if (addResidual != 0u) y += float(R[row * yStride + n]);
+        Y[row * yStride + n] = half(y);
+    }
+}
+
+#define DFLASH_SKINNY_VARIANT(name, ...)                                          \
+    template [[host_name(name)]] [[kernel]]                                       \
+    decltype(dflash_skinny_variant<__VA_ARGS__>) dflash_skinny_variant<__VA_ARGS__>;
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8", 4u, 8u, 0u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_nox", 4u, 8u, 1u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_now", 4u, 8u, 2u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_nomma", 4u, 8u, 3u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x8_packed", 4u, 8u, 0u, true)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x4", 4u, 4u, 0u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x4_packed", 4u, 4u, 0u, true)
+DFLASH_SKINNY_VARIANT("dflash_skinny_4x2", 4u, 2u, 0u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_8x4", 8u, 4u, 0u, false)
+DFLASH_SKINNY_VARIANT("dflash_skinny_8x4_packed", 8u, 4u, 0u, true)
+#undef DFLASH_SKINNY_VARIANT
+
+// ----------------------------------------------------------------------------
 // The skinny product with W in 4-bit affine form (`EMONE_DFLASH_WEIGHTS=q4`),
 // made from the checkpoint's bf16 at load as the target's weights are made:
 // eight values a word, low nibble first, and a bf16 scale and bias per 64
