@@ -537,10 +537,56 @@ kernel void dflash_head_norm_rope(
 // whose K and V rows sit contiguously in the layer's cache (the block's own
 // rows written just past the context). Visible: not (causal and key after
 // the query), and within `window` when one is set (both directions when not
-// causal), as the reference's masks. Head width 128. One threadgroup of eight
-// simdgroups per (head, row); keys interleave across simdgroups, each with
-// its own online softmax, merged at the end.
+// causal), as the reference's masks. Head width 128. A query's keys
+// interleave across eight simdgroups by key mod 8, each with its own online
+// softmax, merged at the end in simdgroup order. The three helpers below are
+// that arithmetic; both layouts call them, so a query gets the same bits in
+// either.
 // ----------------------------------------------------------------------------
+static inline bool draft_visible(int kp, int qp, uint causal, uint window) {
+    bool visible = !(causal != 0u && kp > qp);
+    if (window != 0u) {
+        if (qp - kp >= int(window)) visible = false;
+        if (causal == 0u && kp - qp >= int(window)) visible = false;
+    }
+    return visible;
+}
+
+// One key into one simdgroup's online softmax for one query (lane: 4 dims).
+static inline void draft_attend(
+    thread float& m, thread float& l, thread float4& o, float4 q, float4 k, float4 v
+) {
+    const float score = simd_sum(dot(q, k));
+    const float mNew = max(m, score);
+    const float alpha = exp(m - mNew);
+    const float p = exp(score - mNew);
+    l = l * alpha + p;
+    o = o * alpha + p * v;
+    m = mNew;
+}
+
+// The eight simdgroups' softmaxes for one query: maxima tm[0..7], sums
+// tl[0..7], outputs to[s * 128 ...]; returns this lane's 4 dims.
+static inline float4 draft_attend_merge(
+    threadgroup const float* tm, threadgroup const float* tl, threadgroup const float* to,
+    uint d0
+) {
+    float best = kDraftNegative;
+    for (uint s = 0; s < 8u; ++s) best = max(best, tm[s]);
+    float total = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint s = 0; s < 8u; ++s) {
+        if (tl[s] == 0.0f) continue;
+        const float f = exp(tm[s] - best);
+        total += tl[s] * f;
+        threadgroup const float* os = to + s * 128u + d0;
+        acc += f * float4(os[0], os[1], os[2], os[3]);
+    }
+    return total > 0.0f ? acc / total : float4(0.0f);
+}
+
+// One threadgroup of eight simdgroups per (head, row): every query head reads
+// its K/V head's keys on its own (`EMONE_DFLASH_ATTN=head`).
 kernel void dflash_block_attention(
     device const half* Q        [[buffer(0)]],   // [M, heads * 128]
     device const half* Kc       [[buffer(1)]],   // [keys, kvHeads * 128]
@@ -559,7 +605,7 @@ kernel void dflash_block_attention(
 ) {
     threadgroup float tm[8];
     threadgroup float tl[8];
-    threadgroup float to[8][128];
+    threadgroup float to[8 * 128];
     const uint head = tg.x;
     const uint row = tg.y;
     const uint kvHead = head / (heads / kvHeads);
@@ -575,44 +621,140 @@ kernel void dflash_block_attention(
     float l = 0.0f;
     float4 o = float4(0.0f);
     for (uint key = sg; key < keys; key += 8u) {
-        const int kp = int(key);
-        bool visible = !(causal != 0u && kp > qp);
-        if (window != 0u) {
-            if (qp - kp >= int(window)) visible = false;
-            if (causal == 0u && kp - qp >= int(window)) visible = false;
-        }
-        if (!visible) continue;
+        if (!draft_visible(int(key), qp, causal, window)) continue;
         const float4 k = float4(
             *reinterpret_cast<device const half4*>(Kc + key * kvStride + kvHead * 128u + d0));
-        const float score = simd_sum(dot(q, k));
         const float4 v = float4(
             *reinterpret_cast<device const half4*>(Vc + key * kvStride + kvHead * 128u + d0));
-        const float mNew = max(m, score);
-        const float alpha = exp(m - mNew);
-        const float p = exp(score - mNew);
-        l = l * alpha + p;
-        o = o * alpha + p * v;
-        m = mNew;
+        draft_attend(m, l, o, q, k, v);
     }
     if (lane == 0) { tm[sg] = m; tl[sg] = l; }
-    to[sg][d0] = o.x;
-    to[sg][d0 + 1] = o.y;
-    to[sg][d0 + 2] = o.z;
-    to[sg][d0 + 3] = o.w;
+    to[sg * 128u + d0] = o.x;
+    to[sg * 128u + d0 + 1] = o.y;
+    to[sg * 128u + d0 + 2] = o.z;
+    to[sg * 128u + d0 + 3] = o.w;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0u) return;
-    float best = kDraftNegative;
-    for (uint s = 0; s < 8u; ++s) best = max(best, tm[s]);
-    float total = 0.0f;
-    float4 acc = float4(0.0f);
-    for (uint s = 0; s < 8u; ++s) {
-        if (tl[s] == 0.0f) continue;
-        const float f = exp(tm[s] - best);
-        total += tl[s] * f;
-        acc += f * float4(to[s][d0], to[s][d0 + 1], to[s][d0 + 2], to[s][d0 + 3]);
-    }
-    const float4 out = total > 0.0f ? acc / total : float4(0.0f);
+    const float4 out = draft_attend_merge(tm, tl, to, d0);
     *reinterpret_cast<device half4*>(O + row * qStride + head * 128u + d0) = half4(out);
+}
+
+// ----------------------------------------------------------------------------
+// The same attention with one threadgroup per (K/V head, kAttnRows block
+// rows) serving all kAttnGroup query heads that share the K/V head (function
+// constants): each key's K and V rows are read once for every query there,
+// where the per-head layout reads them once per (head, row), which is what
+// made a long context's drafting slow. Each query keeps its own softmax per
+// simdgroup on the same keys (key mod 8) and is merged the same way, so it is
+// the per-head layout's bits. Keys no row of the threadgroup can see add
+// nothing, so the walk starts at the first key its first row sees, rounded
+// down to a multiple of 8 so that every key stays with its simdgroup, and
+// (causal) stops after its last row's position.
+// ----------------------------------------------------------------------------
+constant uint kAttnGroup [[function_constant(1)]];
+constant uint kAttnRows [[function_constant(2)]];
+constant constexpr uint kAttnGroupMax = 4;
+constant constexpr uint kAttnRowsMax = 2;
+
+kernel void dflash_block_attention_group(
+    device const half* Q        [[buffer(0)]],   // [M, heads * 128]
+    device const half* Kc       [[buffer(1)]],   // [keys, kvHeads * 128]
+    device const half* Vc       [[buffer(2)]],
+    device half*       O        [[buffer(3)]],   // [M, heads * 128]
+    constant uint&     heads    [[buffer(4)]],
+    constant uint&     kvHeads  [[buffer(5)]],
+    constant uint&     ctx      [[buffer(6)]],
+    constant uint&     M        [[buffer(7)]],
+    constant uint&     causal   [[buffer(8)]],
+    constant uint&     window   [[buffer(9)]],   // 0: none
+    constant float&    scale    [[buffer(10)]],
+    uint2 tg   [[threadgroup_position_in_grid]],  // (K/V head, row block)
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float tm[kAttnGroupMax * 8];
+    threadgroup float tl[kAttnGroupMax * 8];
+    threadgroup float to[kAttnGroupMax * 8 * 128];
+    const uint kvHead = tg.x;
+    const uint row0 = tg.y * kAttnRows;
+    const uint d0 = lane * 4u;
+    const uint qStride = heads * 128u;
+    const uint kvStride = kvHeads * 128u;
+    const uint keys = ctx + M;
+
+    float4 q[kAttnRowsMax][kAttnGroupMax];
+    float4 o[kAttnRowsMax][kAttnGroupMax];
+    float m[kAttnRowsMax][kAttnGroupMax];
+    float l[kAttnRowsMax][kAttnGroupMax];
+    int qp[kAttnRowsMax];
+    bool live[kAttnRowsMax];
+    uint last = row0;
+    for (uint r = 0; r < kAttnRowsMax; ++r) {
+        live[r] = r < kAttnRows && row0 + r < M;
+        qp[r] = int(ctx + row0 + r);
+        if (live[r]) last = row0 + r;
+        for (uint g = 0; g < kAttnGroupMax; ++g) {
+            q[r][g] = float4(0.0f);
+            if (live[r] && g < kAttnGroup) {
+                const uint head = kvHead * kAttnGroup + g;
+                q[r][g] = float4(*reinterpret_cast<device const half4*>(
+                    Q + (row0 + r) * qStride + head * 128u + d0)) * scale;
+            }
+            o[r][g] = float4(0.0f);
+            m[r][g] = kDraftNegative;
+            l[r][g] = 0.0f;
+        }
+    }
+    uint begin = 0u;
+    if (window != 0u && qp[0] >= int(window)) begin = (uint(qp[0]) - window + 1u) & ~7u;
+    const uint end = causal != 0u ? min(keys, ctx + last + 1u) : keys;
+
+    for (uint key = begin + sg; key < end; key += 8u) {
+        bool see[kAttnRowsMax];
+        bool any = false;
+        for (uint r = 0; r < kAttnRowsMax; ++r) {
+            see[r] = live[r] && draft_visible(int(key), qp[r], causal, window);
+            any = any || see[r];
+        }
+        if (!any) continue;
+        const float4 k = float4(
+            *reinterpret_cast<device const half4*>(Kc + key * kvStride + kvHead * 128u + d0));
+        const float4 v = float4(
+            *reinterpret_cast<device const half4*>(Vc + key * kvStride + kvHead * 128u + d0));
+        for (uint r = 0; r < kAttnRowsMax; ++r) {
+            if (!see[r]) continue;
+            for (uint g = 0; g < kAttnGroupMax; ++g) {
+                if (g < kAttnGroup) draft_attend(m[r][g], l[r][g], o[r][g], q[r][g], k, v);
+            }
+        }
+    }
+
+    // One row at a time through threadgroup memory: every simdgroup's softmax
+    // for the row's heads, then simdgroup g merges head g.
+    for (uint r = 0; r < kAttnRowsMax; ++r) {
+        if (!live[r]) break;  // the same for the whole threadgroup
+        for (uint g = 0; g < kAttnGroupMax; ++g) {
+            if (g >= kAttnGroup) break;
+            threadgroup float* os = to + (g * 8u + sg) * 128u + d0;
+            os[0] = o[r][g].x;
+            os[1] = o[r][g].y;
+            os[2] = o[r][g].z;
+            os[3] = o[r][g].w;
+            if (lane == 0u) {
+                tm[g * 8u + sg] = m[r][g];
+                tl[g * 8u + sg] = l[r][g];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < kAttnGroup) {
+            const float4 out =
+                draft_attend_merge(tm + sg * 8u, tl + sg * 8u, to + sg * 8u * 128u, d0);
+            const uint head = kvHead * kAttnGroup + sg;
+            *reinterpret_cast<device half4*>(O + (row0 + r) * qStride + head * 128u + d0) =
+                half4(out);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 // ----------------------------------------------------------------------------

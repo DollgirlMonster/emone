@@ -96,6 +96,27 @@ public final class DFlashDrafter {
     static let skinnyColumns = 32
     static let skinnyThreads = 256
 
+    /// How a block's attention is laid out on the GPU (`EMONE_DFLASH_ATTN`).
+    /// A query's arithmetic is the same in each, so they give the same bits.
+    public enum AttentionLayout: String, Sendable, CaseIterable {
+        /// One threadgroup per (query head, block row): each query head
+        /// reads its K/V head's keys on its own.
+        case head
+        /// One threadgroup per (K/V head, block row) for every query head
+        /// sharing that K/V head: each key read once for them all (the
+        /// default; `head` when the heads don't group within its limits).
+        case group
+        /// The same with two block rows per threadgroup.
+        case group2
+
+        var rowsPerThreadgroup: Int { self == .group2 ? 2 : 1 }
+
+        /// `EMONE_DFLASH_ATTN`, else `group`.
+        static let configured =
+            Self(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_ATTN"] ?? "") ?? .group
+    }
+    public internal(set) var attentionLayout = AttentionLayout.configured
+
     /// `EMONE_DFLASH_SPLIT=1`: each phase of a pass (context, embed,
     /// attention projections, attention, output projection, MLP, head,
     /// top-1) on its own command buffer, waited on, its GPU time added to
@@ -253,6 +274,13 @@ public final class DFlashDrafter {
             partialFloats = max(partialFloats, splits * 16 * n)
         }
         partials = try scratch(partialFloats * 4, "partials")
+
+        // The grouped attention's pipeline is made now, not inside a pass.
+        if let group = Self.attentionGroup(heads: config.heads, kvHeads: config.kvHeads),
+            attentionLayout != .head
+        {
+            _ = try kernels.attentionGroup(group: group, rows: attentionLayout.rowsPerThreadgroup)
+        }
 
         // The mask row never changes: embed it once.
         let queue = runner.speculativeContext.queue
@@ -617,18 +645,51 @@ public final class DFlashDrafter {
     }
 
     private func encodeAttention(_ cb: MTLCommandBuffer, layer l: Int, rows: Int) throws {
+        try Self.encodeBlockAttention(
+            cb, kernels: kernels, layout: attentionLayout, q: q, keys: layers[l].keys,
+            values: layers[l].values, out: attended, heads: config.heads, kvHeads: config.kvHeads,
+            context: contextCount, rows: rows, causal: config.causal[l],
+            window: config.window[l] ?? 0, scale: 1 / Float(config.headDim).squareRoot())
+    }
+
+    /// Query heads per K/V head when `dflash_block_attention_group` can take
+    /// them, else nil.
+    static func attentionGroup(heads: Int, kvHeads: Int) -> Int? {
+        guard kvHeads > 0, heads % kvHeads == 0 else { return nil }
+        let group = heads / kvHeads
+        return group <= SpeculativeKernels.attentionGroupMax ? group : nil
+    }
+
+    /// Block attention of `rows` queries (positions `context ...`) over keys
+    /// `0 ..< context + rows` of one layer's cache, head width 128, laid out
+    /// as `layout` says (`head` when the heads don't group, or the grouped
+    /// pipeline can't run 256 threads).
+    static func encodeBlockAttention(
+        _ cb: MTLCommandBuffer, kernels: SpeculativeKernels, layout: AttentionLayout, q: MTLBuffer,
+        keys: MTLBuffer, values: MTLBuffer, out: MTLBuffer, heads: Int, kvHeads: Int, context: Int,
+        rows: Int, causal: Bool, window: Int, scale: Float
+    ) throws {
+        var pipeline = kernels.attention
+        var grid = MTLSize(width: heads, height: rows, depth: 1)
+        if layout != .head, let group = attentionGroup(heads: heads, kvHeads: kvHeads) {
+            let perGroup = layout.rowsPerThreadgroup
+            let grouped = try kernels.attentionGroup(group: group, rows: perGroup)
+            if grouped.maxTotalThreadsPerThreadgroup >= 256 {
+                pipeline = grouped
+                grid = MTLSize(width: kvHeads, height: (rows + perGroup - 1) / perGroup, depth: 1)
+            }
+        }
         guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
-        let layer = layers[l]
-        encoder.setComputePipelineState(kernels.attention)
+        encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(q, offset: 0, index: 0)
-        encoder.setBuffer(layer.keys, offset: 0, index: 1)
-        encoder.setBuffer(layer.values, offset: 0, index: 2)
-        encoder.setBuffer(attended, offset: 0, index: 3)
+        encoder.setBuffer(keys, offset: 0, index: 1)
+        encoder.setBuffer(values, offset: 0, index: 2)
+        encoder.setBuffer(out, offset: 0, index: 3)
         var p = (
-            UInt32(config.heads), UInt32(config.kvHeads), UInt32(contextCount), UInt32(rows),
-            UInt32(config.causal[l] ? 1 : 0), UInt32(config.window[l] ?? 0)
+            UInt32(heads), UInt32(kvHeads), UInt32(context), UInt32(rows), UInt32(causal ? 1 : 0),
+            UInt32(window)
         )
-        var scale = 1 / Float(config.headDim).squareRoot()
+        var scale = scale
         encoder.setBytes(&p.0, length: 4, index: 4)
         encoder.setBytes(&p.1, length: 4, index: 5)
         encoder.setBytes(&p.2, length: 4, index: 6)
@@ -637,8 +698,7 @@ public final class DFlashDrafter {
         encoder.setBytes(&p.5, length: 4, index: 9)
         encoder.setBytes(&scale, length: 4, index: 10)
         encoder.dispatchThreadgroups(
-            MTLSize(width: config.heads, height: rows, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         encoder.releaseEncoder()
     }
 

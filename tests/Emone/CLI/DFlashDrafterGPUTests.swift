@@ -12,23 +12,30 @@ import Testing
 /// rows, and a second pass after more context still agrees; for each draft
 /// head and with split-K on and off. Loads no model.
 @Suite struct DFlashDrafterGPUTests {
-    /// A draft head, and whether the drafter's products take the skinny
-    /// kernel or the tiled one (and then whether they split K).
+    /// A draft head, whether the drafter's products take the skinny kernel
+    /// or the tiled one (and then whether they split K), and the attention
+    /// layout.
     enum Variant: String, CaseIterable, Sendable {
-        case rowsSplit, qmm16Split, qmmWhole, exactSplit, qmm16Skinny
+        case rowsSplit, qmm16Split, qmmWhole, exactSplit, qmm16Skinny, qmm16PerHead, qmm16Group2
 
         var head: SpeculativeBlockSession.DraftHeadMode {
             switch self {
             case .rowsSplit: .rows
-            case .qmm16Split: .qmm16
+            case .qmm16Split, .qmm16Skinny, .qmm16PerHead, .qmm16Group2: .qmm16
             case .qmmWhole: .qmm
             case .exactSplit: .exact
-            case .qmm16Skinny: .qmm16
             }
         }
 
         var splitK: Bool { self != .qmmWhole }
         var skinny: Bool { self == .qmm16Skinny }
+        var attention: DFlashDrafter.AttentionLayout {
+            switch self {
+            case .qmm16PerHead: .head
+            case .qmm16Group2: .group2
+            default: .group
+            }
+        }
     }
 
     private static let hidden = 64
@@ -262,6 +269,70 @@ import Testing
         #expect(worst <= largest / 1024 + 1e-3, "worst \(worst) against values up to \(largest)")
     }
 
+    /// The grouped attention layouts against the per-head one, bit for bit:
+    /// four query heads to a K/V head (the drafter's shape), two and one; a
+    /// full block and an odd one (a short last threadgroup under `group2`);
+    /// causal with a window the context outruns, so the walk starts past key
+    /// 0, causal without one, and a full layer. Outputs start as NaN, so a
+    /// value the grouped kernel never wrote can't pass.
+    @Test(
+        arguments: [
+            (8, 2, 40, 16, true, 24), (8, 2, 37, 5, true, 24), (8, 2, 40, 16, false, 0),
+            (4, 2, 9, 3, true, 0), (4, 4, 70, 16, true, 33),
+        ])
+    func groupedAttentionMatchesThePerHeadBits(
+        heads: Int, kvHeads: Int, context: Int, rows: Int, causal: Bool, window: Int
+    ) throws {
+        let ctx = try MetalContext()
+        let device = ctx.device
+        let kernels = try SpeculativeKernels(device: device)
+        let group = try #require(DFlashDrafter.attentionGroup(heads: heads, kvHeads: kvHeads))
+        // The grouped pipeline must run, or every layout would be the per-head one.
+        for perGroup in 1...SpeculativeKernels.attentionRowsMax {
+            let pipeline = try kernels.attentionGroup(group: group, rows: perGroup)
+            #expect(pipeline.maxTotalThreadsPerThreadgroup >= 256)
+        }
+        let keys = context + rows
+        var state = UInt64(heads * 7_919 + context * 31 + rows)
+        func random() -> Float16 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float16(Float(Int(state >> 41) % 2_001 - 1_000) / 1_000)
+        }
+        func buffer(_ values: [Float16]) throws -> MTLBuffer {
+            try #require(
+                values.withUnsafeBytes { raw in
+                    raw.baseAddress.flatMap {
+                        device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared)
+                    }
+                })
+        }
+        let q = try buffer((0..<(rows * heads * 128)).map { _ in random() })
+        let k = try buffer((0..<(keys * kvHeads * 128)).map { _ in random() })
+        let v = try buffer((0..<(keys * kvHeads * 128)).map { _ in random() })
+        let count = rows * heads * 128
+        func run(_ layout: DFlashDrafter.AttentionLayout) throws -> [UInt16] {
+            let out = try buffer([Float16](repeating: .nan, count: count))
+            let cb = try #require(ctx.queue.makeCommandBuffer())
+            try DFlashDrafter.encodeBlockAttention(
+                cb, kernels: kernels, layout: layout, q: q, keys: k, values: v, out: out,
+                heads: heads, kvHeads: kvHeads, context: context, rows: rows, causal: causal,
+                window: window, scale: 1 / Float(128).squareRoot())
+            cb.commitEncoded()
+            cb.waitUntilCompleted()
+            #expect(cb.error == nil)
+            let base = out.contents().bindMemory(to: UInt16.self, capacity: count)
+            return Array(UnsafeBufferPointer(start: base, count: count))
+        }
+        let perHead = try run(.head)
+        #expect(perHead.allSatisfy { !Float16(bitPattern: $0).isNaN })
+        #expect(perHead.contains { Float16(bitPattern: $0) != 0 })
+        for layout in [DFlashDrafter.AttentionLayout.group, .group2] {
+            let grouped = try run(layout)
+            let differing = zip(perHead, grouped).filter { $0 != $1 }.count
+            #expect(differing == 0, "\(layout): \(differing) of \(count) values differ")
+        }
+    }
+
     /// The rows argmax kernels against the rule the sampler's greedy kernel
     /// follows (the lowest id among the maxima), over three tiles with ties
     /// inside a tile, across tiles, at a tile edge, and a row of all equal.
@@ -403,6 +474,7 @@ import Testing
         gpu.splitK = variant.splitK
         gpu.splitKMinSteps = 1
         gpu.skinny = variant.skinny
+        gpu.attentionLayout = variant.attention
         let cpu = try DFlashDrafterCPU(directory: drafterDir)
 
         // Pass 1: five context positions (more than the window), then a block.

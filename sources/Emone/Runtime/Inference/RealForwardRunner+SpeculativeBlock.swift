@@ -41,9 +41,18 @@ final class SpeculativeKernels {
     let headRows: [MTLComputePipelineState]
     /// Rows one `dflash_head_q4_rows` dispatch takes (its register budget).
     static let headRowsPerPass = 8
+    /// Query heads per K/V head, and block rows per threadgroup, that
+    /// `dflash_block_attention_group` takes (its register arrays).
+    static let attentionGroupMax = 4
+    static let attentionRowsMax = 2
+    private let library: MTLLibrary
+    private let device: MTLDevice
+    private var attentionGroups: [Int: MTLComputePipelineState] = [:]
 
     init(device: MTLDevice) throws {
         let library = try MetalContext.moduleLibrary(device: device, module: "speculative")
+        self.library = library
+        self.device = device
         func make(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw MetalError.missingFunction(name)
@@ -70,6 +79,26 @@ final class SpeculativeKernels {
                 name: "dflash_head_q4_rows", constantValues: values)
             return try device.makeComputePipelineState(function: function)
         }
+    }
+
+    /// `dflash_block_attention_group` for `group` query heads per K/V head
+    /// and `rows` block rows per threadgroup, made on first use (the drafter
+    /// asks at load, so no pass waits on a compile).
+    func attentionGroup(group: Int, rows: Int) throws -> MTLComputePipelineState {
+        precondition((1...Self.attentionGroupMax).contains(group))
+        precondition((1...Self.attentionRowsMax).contains(rows))
+        let key = group * 16 + rows
+        if let made = attentionGroups[key] { return made }
+        let values = MTLFunctionConstantValues()
+        var g = UInt32(group)
+        var r = UInt32(rows)
+        values.setConstantValue(&g, type: .uint, index: 1)
+        values.setConstantValue(&r, type: .uint, index: 2)
+        let function = try library.makeFunction(
+            name: "dflash_block_attention_group", constantValues: values)
+        let made = try device.makeComputePipelineState(function: function)
+        attentionGroups[key] = made
+        return made
     }
 
     /// Whether the multi-row head takes a 4-bit head of width `k`.
