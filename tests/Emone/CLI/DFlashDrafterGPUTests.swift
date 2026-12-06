@@ -19,18 +19,23 @@ import Testing
         case rowsSplit, qmm16Split, qmmWhole, exactSplit, qmm16Skinny, qmm16PerHead, qmm16Group2
         /// 4-bit projections, on weights the 4-bit format holds exactly.
         case qmm16Q4
+        /// The skinny products on one concurrent encoder.
+        case qmm16Concurrent
 
         var head: SpeculativeBlockSession.DraftHeadMode {
             switch self {
             case .rowsSplit: .rows
-            case .qmm16Split, .qmm16Skinny, .qmm16PerHead, .qmm16Group2, .qmm16Q4: .qmm16
+            case .qmm16Split, .qmm16Skinny, .qmm16PerHead, .qmm16Group2, .qmm16Q4,
+                .qmm16Concurrent:
+                .qmm16
             case .qmmWhole: .qmm
             case .exactSplit: .exact
             }
         }
 
         var splitK: Bool { self != .qmmWhole }
-        var skinny: Bool { self == .qmm16Skinny || self == .qmm16Q4 }
+        var skinny: Bool { [.qmm16Skinny, .qmm16Q4, .qmm16Concurrent].contains(self) }
+        var concurrent: Bool { self == .qmm16Concurrent }
         var weights: DFlashDrafter.WeightFormat { self == .qmm16Q4 ? .q4 : .bf16 }
         var attention: DFlashDrafter.AttentionLayout {
             switch self {
@@ -688,6 +693,7 @@ import Testing
         gpu.splitK = variant.splitK
         gpu.splitKMinSteps = 1
         gpu.skinny = variant.skinny
+        gpu.concurrent = variant.concurrent
         gpu.attentionLayout = variant.attention
         let cpu = try DFlashDrafterCPU(directory: drafterDir)
 
@@ -721,6 +727,57 @@ import Testing
         let cpuRows2 = Array(cpuAll2[0..<2])
         #expect(Self.maxDifference(gpuRows2, cpuRows2) < 0.03, "final rows, pass 2")
         Self.expectSamePicks(picks2, try runner.probeHeadTop(gpuRows2))
+    }
+
+    /// On one concurrent encoder the drafter runs the same kernels on the
+    /// same inputs, only side by side: its rows and picks are the serial
+    /// encoders' to the bit, context appends and blocks both.
+    @Test(arguments: [["sliding_attention", "full_attention"]])
+    func concurrentDraftIsTheSerialDraft(layerTypes: [String]) throws {
+        let toy = try QwenToySynthetic.write(weightBits: 4)
+        let drafterDir = try Self.drafterDirectory(layerTypes: layerTypes)
+        defer {
+            try? FileManager.default.removeItem(at: toy)
+            try? FileManager.default.removeItem(at: drafterDir)
+        }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy, device: ctx.device, expecting: .qwenToy())
+        let runner = try RealForwardRunner(
+            model: model, context: ctx, maxContext: 128,
+            runtimeConfiguration: try RuntimeConfiguration(forceLogitsHead: true))
+        let vocab = runner.cfg.vocabSize
+        let session = try SpeculativeBlockSession(
+            runner: runner, maxRows: 4, featureLayers: Self.featureLayers,
+            featureRowCapacity: 8, samplingVocab: vocab, logitSoftcap: 0)
+        runner.speculativeBlock = session
+        session.draftHeadMode = .qmm16
+        func drafter(concurrent: Bool) throws -> DFlashDrafter {
+            let made = try DFlashDrafter(
+                directory: drafterDir, runner: runner, session: session, maxContext: 64,
+                samplingVocab: vocab, weights: .bf16)
+            made.skinny = true
+            made.concurrent = concurrent
+            return made
+        }
+        let serial = try drafter(concurrent: false)
+        let side = try drafter(concurrent: true)
+        func pass(
+            _ d: DFlashDrafter, context: [[Float]], token: Int32
+        ) throws -> (picks: [Int32], rows: [[Float]]) {
+            try Self.load(context, into: session, ctx: ctx)
+            let picks = try d.appendAndDraft(
+                contextRows: context.count, lastToken: token, headRows: 3)
+            return (picks.map { $0.id }, try d.readFinalRows(3))
+        }
+        for (index, (rows, token)) in [(5, Int32(11)), (2, 23), (1, 5)].enumerated() {
+            let context = Self.features(rows, seed: 0.3 * Float(index + 1))
+            let a = try pass(serial, context: context, token: token)
+            let b = try pass(side, context: context, token: token)
+            #expect(a.picks == b.picks, "pass \(index)")
+            #expect(a.rows == b.rows, "pass \(index)")
+        }
+        #expect(side.contextCount == serial.contextCount)
+        #expect(side.gpuTimedPasses == 3)
     }
 }
 

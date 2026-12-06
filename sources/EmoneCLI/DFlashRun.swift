@@ -322,7 +322,8 @@ public enum DFlashRunCommand {
         var header = "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
         header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
         header += "head \(session.draftHeadMode.rawValue) over \(drafter.headVocab) ids, "
-        header += "split-K \(drafter.splitK), weights \(drafter.weightFormat.rawValue) "
+        header += "split-K \(drafter.splitK), concurrent \(drafter.concurrent), "
+        header += "weights \(drafter.weightFormat.rawValue) "
         header += "(\(drafter.quantizedProjections) projections 4-bit), "
         header += "verify picks \(session.verifyPicksMode.rawValue), "
         header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
@@ -342,6 +343,10 @@ public enum DFlashRunCommand {
     ) {
         if let online = decoder.online {
             say("# online cost (ms after the draft by rows): \(online.summary)")
+        }
+        if drafter.gpuTimedPasses > 0 {
+            let gpu = drafter.passGPUMillis / Double(drafter.gpuTimedPasses)
+            say("# drafter: \(f2(gpu)) GPU ms per pass over \(drafter.gpuTimedPasses) passes")
         }
         let headPasses = session.verifyHeadPasses
         let headMs = session.verifyHeadMillis / Double(max(1, headPasses))
