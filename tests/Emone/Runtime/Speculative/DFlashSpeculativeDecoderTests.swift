@@ -30,7 +30,7 @@ import Testing
         }
     }
 
-    private static func rig(drafterContext: Int) async throws -> Rig {
+    private static func rig(drafterContext: Int, plainStart: Int = 4) async throws -> Rig {
         let toy = try QwenToySynthetic.write(weightBits: 4)
         let drafterDirectory = try DFlashDrafterGPUTests.drafterDirectory(
             layerTypes: ["sliding_attention", "full_attention"])
@@ -57,6 +57,7 @@ import Testing
         var settings = DFlashSpeculativeDecoder.Settings()
         settings.policy = .block(4)
         settings.maxRows = 4
+        settings.plainStart = plainStart
         let decoder = DFlashSpeculativeDecoder(
             runner: target, drafter: drafter, prefill: .defaultChunked, settings: settings,
             table: nil, decodeMs: 0, learnCosts: false)
@@ -132,6 +133,40 @@ import Testing
         #expect(second.result.kvBackedTokenIDs == secondPlain.result.kvBackedTokenIDs)
         #expect(rig.decoder.history == second.result.kvBackedTokenIDs)
         #expect(rig.decoder.position == rig.decoder.runner.continuationPosition)
+    }
+
+    /// A reply starts with plain steps: the prompt's features and theirs
+    /// wait for the first draft, which takes them all, and the tokens are
+    /// plain decode's.
+    @Test func startsEachReplyWithPlainSteps() async throws {
+        let rig = try await Self.rig(drafterContext: 96, plainStart: 3)
+        defer { rig.remove() }
+        let prompt: [Int32] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        let plain = try await Self.complete(
+            rig, speculative: false, prompt: prompt, start: .reset, maxNew: 8)
+        let decoder = rig.decoder
+        var next = try await decoder.prepare(promptIds: prompt)
+        #expect(decoder.drafter.contextCount == 0, "the prompt's features wait for a draft")
+        var tokens = [next]
+        for step in 1...3 {
+            let out = try await decoder.advance(boundaryToken: next)
+            #expect(out.tokenIDs.count == 1)
+            tokens += out.tokenIDs
+            next = out.tokenIDs[0]
+            #expect(decoder.stats.passes == 0)
+            #expect(decoder.stats.asideSteps == step)
+        }
+        #expect(decoder.drafter.contextCount == 0)
+        while tokens.count < 8 {
+            let out = try await decoder.advance(boundaryToken: next, limit: 8 - tokens.count)
+            tokens += out.tokenIDs
+            guard let last = out.tokenIDs.last else { break }
+            next = last
+        }
+        #expect(decoder.stats.passes > 0)
+        #expect(decoder.drafter.contextCount >= prompt.count + 3)
+        #expect(tokens == plain.tokens)
+        #expect(decoder.history == prompt + tokens.dropLast())
     }
 
     @Test func declinesToResumeWhereTheDrafterCannotFollow() async throws {

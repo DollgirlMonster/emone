@@ -294,14 +294,16 @@ import Testing
             DFlashDrafter.configuredHeadVocab(
                 vocab: 248_320, environment: text.map { ["EMONE_DFLASH_HEAD_VOCAB": $0] } ?? [:])
         }
-        #expect(width(nil) == 248_320)
+        #expect(width(nil) == DFlashDrafter.defaultHeadVocab)
         #expect(width("32768") == 32_768)
         #expect(width("40000") == 40_000)
         #expect(width("39999") == 39_936)
         #expect(width("248320") == 248_320)
         #expect(width("999999") == 248_320)
-        #expect(width("32") == 248_320)
-        #expect(width("lots") == 248_320)
+        #expect(width("32") == DFlashDrafter.defaultHeadVocab)
+        #expect(width("lots") == DFlashDrafter.defaultHeadVocab)
+        // A vocabulary narrower than the default keeps its whole head.
+        #expect(DFlashDrafter.configuredHeadVocab(vocab: 1_024, environment: [:]) == 1_024)
     }
 
     /// The skinny product against a double-precision reference: K long
@@ -754,6 +756,17 @@ import Testing
             "--decode-ms", "17", "--step-aside", "off",
         ])
         #expect(still?.stepAside == false)
+        #expect(auto?.plainStart == DFlashSpeculativeDecoder.Settings().plainStart)
+        let eager = DFlashRunCommand.parse([
+            "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+            "--decode-ms", "17", "--plain-start", "0",
+        ])
+        #expect(eager?.plainStart == 0)
+        #expect(
+            DFlashRunCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+                "--decode-ms", "17", "--plain-start", "-1",
+            ]) == nil)
         #expect(
             DFlashRunCommand.parse([
                 "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",

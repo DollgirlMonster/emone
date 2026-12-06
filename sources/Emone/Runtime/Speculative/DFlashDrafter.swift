@@ -159,23 +159,31 @@ public final class DFlashDrafter {
     public let quantizedProjections: Int
 
     /// How many vocabulary ids the draft head scores: ids `0 ..< headVocab`
-    /// (`EMONE_DFLASH_HEAD_VOCAB`, rounded down to a multiple of 64; the
-    /// whole head by default). Byte-pair merges number the frequent tokens
-    /// first, so a prefix of the head covers most of what the target emits
-    /// for a fraction of the head's reads and arithmetic; a draft can never
-    /// propose an id past it, so where the target emits one the verify
-    /// rejects that draft. The output is the target's either way.
+    /// (`EMONE_DFLASH_HEAD_VOCAB`, rounded down to a multiple of 64, the
+    /// vocabulary's size or more for the whole head; `defaultHeadVocab`
+    /// otherwise). Byte-pair merges number the frequent tokens first, so a
+    /// prefix of the head covers most of what the target emits for a
+    /// fraction of the head's reads and arithmetic; a draft can never propose
+    /// an id past it, so where the target emits one the verify rejects that
+    /// draft. The output is the target's either way.
     public internal(set) var headVocab: Int
 
+    /// The draft head's width unless set: half of Qwen 3.6's head. On the
+    /// test prompts at most 1 token in 256 the target emitted lay past it
+    /// (3 to 11 past 65536), and a busy M1 Max spent 8.4 of a pass's 15 ms
+    /// in the whole head.
+    static let defaultHeadVocab = 131_072
+
     /// `EMONE_DFLASH_HEAD_VOCAB` for a head of `vocab` ids: a multiple of 64
-    /// in `64 ... vocab`, else the whole head.
+    /// below `vocab`, or `vocab` when asked for that many or more; unset or
+    /// unreadable, `defaultHeadVocab` (or `vocab` when that is smaller).
     static func configuredHeadVocab(
         vocab: Int, environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Int {
         guard let text = environment["EMONE_DFLASH_HEAD_VOCAB"], let asked = Int(text),
-            asked >= 64, asked < vocab
-        else { return vocab }
-        return asked / 64 * 64
+            asked >= 64
+        else { return min(vocab, defaultHeadVocab) }
+        return asked >= vocab ? vocab : asked / 64 * 64
     }
 
     /// `EMONE_DFLASH_SPLIT=1`: each phase of a pass (context, embed,

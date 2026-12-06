@@ -34,6 +34,11 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         public var maxRows = 16
         /// Step aside to plain decode while drafting loses.
         public var stepAside = true
+        /// Plain decode steps each reply starts with before its first
+        /// draft: a reply of a few tokens ("Yes", a name) ends before a pass
+        /// could pay for itself, and on a long one they cost a few
+        /// milliseconds.
+        public var plainStart = 4
 
         public init() {}
     }
@@ -47,8 +52,8 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         public var verifyNanos: UInt64 = 0
         public var commitNanos: UInt64 = 0
         public var decodeNanos: UInt64 = 0
-        /// Plain steps taken while stepping aside or past the drafter's
-        /// context (not passes).
+        /// Plain steps taken at the start of a reply, while stepping aside,
+        /// or past the drafter's context (not passes).
         public var asideSteps = 0
         public var asideNanos: UInt64 = 0
         /// Verify blocks refused because they could not run exactly.
@@ -100,6 +105,8 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
     private var pendingContext = 0
     /// Passes since the prompt (its first carries one-time costs).
     private var promptPasses = 0
+    /// Plain steps still to take before this reply's first draft.
+    private var plainStartRemaining = 0
 
     /// `learnCosts` (with an EVICT policy and a table) learns the costs while
     /// running, the table and `decodeMs` being the prior.
@@ -192,17 +199,26 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         }
         pendingContext = 0
         var done = cached
+        var lastSpan = 0
         let pick = try await runner.prefillCapturingFeatures(
             tokens: promptIds[cached...], startPosition: cached, config: prefill
         ) { [drafter] rows in
-            try drafter.appendContext(rows: rows)
             done += rows
+            // The last span's features wait in the feature rows for the first
+            // draft, so a reply that ends before one never runs the drafter.
+            if done < promptIds.count {
+                try drafter.appendContext(rows: rows)
+            } else {
+                lastSpan = rows
+            }
             onProgress(done)
         }
+        pendingContext = lastSpan
         history.append(contentsOf: promptIds[cached...])
         position = promptIds.count
         aside = DFlashStepAside()
         promptPasses = 0
+        plainStartRemaining = settings.plainStart
         return pick
     }
 
@@ -215,6 +231,10 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
     ) async throws -> (tokenIDs: [Int32], backedPrefixCount: Int) {
         guard canDraft(at: position) else {
             return ([try await stepPastTheDrafter(after: next)], 0)
+        }
+        if plainStartRemaining > 0 {
+            plainStartRemaining -= 1
+            return ([try await asideStep(after: next)], 0)
         }
         if settings.stepAside, aside.takeStep() {
             return ([try await asideStep(after: next)], 0)
@@ -292,9 +312,9 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         }
     }
 
-    /// One plain decode step while stepping aside. Its features wait in the
-    /// next free row for the next draft; the rows go to the drafter early
-    /// only if they fill.
+    /// One plain decode step at the start of a reply or while stepping
+    /// aside. Its features wait in the next free row for the next draft; the
+    /// rows go to the drafter early only if they fill.
     private func asideStep(after token: Int32) async throws -> Int32 {
         if pendingContext == drafter.contextRowCapacity {
             try drafter.appendContext(rows: pendingContext)

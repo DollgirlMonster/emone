@@ -24,7 +24,7 @@ public enum DFlashRunCommand {
                  [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
                  [--policy evict|block:<k>] [--cost 1:17,2:25,4:36,8:61,16:109]
                  [--decode-ms 17|auto] [--online-cost] [--max-rows 16]
-                 [--step-aside on|off]
+                 [--step-aside on|off] [--plain-start 4]
           --policy: evict (default) verifies the prefix with the most expected
           tokens per ms by the drafter's probabilities and --cost, one row being
           a plain decode step at --decode-ms; block:<k> always verifies k rows.
@@ -40,6 +40,8 @@ public enum DFlashRunCommand {
           doubling while drafting keeps losing, up to 512), then draft again,
           3 passes deciding. EMONE_DFLASH_ASIDE=classic: only a full window of
           8 decides. Needs a decode time (--decode-ms).
+          --plain-start: plain decode steps each reply starts with before its
+          first draft (0: draft from the first step).
           Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
           times the drafter phase by phase and the verify head apart from its
           picks; EMONE_DFLASH_HEAD=auto|rows|qmm16|qmm|exact and
@@ -70,6 +72,7 @@ public enum DFlashRunCommand {
         var onlineCost = false
         var maxRows = 16
         var stepAside = true
+        var plainStart = DFlashSpeculativeDecoder.Settings().plainStart
     }
 
     static func parse(_ argv: [String]) -> Options? {
@@ -114,6 +117,8 @@ public enum DFlashRunCommand {
                 guard let v = Int(value), (2...16).contains(v) else { return nil }; o.maxRows = v
             case "--step-aside":
                 guard ["on", "off"].contains(value) else { return nil }; o.stepAside = value == "on"
+            case "--plain-start":
+                guard let v = Int(value), v >= 0 else { return nil }; o.plainStart = v
             default: return nil
             }
             index += 2
@@ -279,7 +284,8 @@ public enum DFlashRunCommand {
         header += "verify picks \(session.verifyPicksMode.rawValue), "
         header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
         header += "decode-ms \(decodeSetting), "
-        header += "step aside \(o.stepAside ? DFlashStepAside.Rule.configured.rawValue : "off")"
+        header += "step aside \(o.stepAside ? DFlashStepAside.Rule.configured.rawValue : "off"), "
+        header += "plain start \(o.plainStart)"
         say(header)
         // A verify block is decode's arithmetic only on the resident expert
         // path, so every routed expert is read in before anything is timed
@@ -304,6 +310,7 @@ public enum DFlashRunCommand {
         }
         settings.maxRows = o.maxRows
         settings.stepAside = o.stepAside
+        settings.plainStart = o.plainStart
         let decoder = DFlashSpeculativeDecoder(
             runner: loaded.runner, drafter: drafter, prefill: loaded.prefill,
             settings: settings, table: o.cost, decodeMs: o.decodeMs ?? 0,
