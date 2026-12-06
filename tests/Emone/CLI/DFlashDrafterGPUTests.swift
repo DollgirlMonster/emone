@@ -375,14 +375,14 @@ private let dflashSkinnyShapes = [
         #expect(worst <= largest / 1024 + 1e-3, "worst \(worst) against values up to \(largest)")
     }
 
-    /// Reading X a step ahead moves no value: `4x8_xa` gives the runtime
-    /// kernel's bits.
-    @Test(arguments: dflashSkinnyShapes.indices)
-    func aheadSkinnyIsTheRuntimeKernelsBits(shape: Int) throws {
+    /// Reading X at another time moves no value: `grouped` and `ahead` give
+    /// `dflash_gemm_bf16_skinny`'s bits.
+    @Test(arguments: dflashSkinnyShapes.indices, [DFlashSkinnyKernel.grouped, .ahead])
+    func sameSlicesKeepTheRuntimeKernelsBits(shape: Int, kernel: DFlashSkinnyKernel) throws {
         let (n, k, m, residual) = dflashSkinnyShapes[shape]
         let prod = try Self.skinnyProduct(n: n, k: k, m: m, residual: residual, kernel: .prod)
-        let ahead = try Self.skinnyProduct(n: n, k: k, m: m, residual: residual, kernel: .ahead)
-        #expect(ahead.out == prod.out)
+        let other = try Self.skinnyProduct(n: n, k: k, m: m, residual: residual, kernel: kernel)
+        #expect(other.out == prod.out)
     }
 
     /// The drafter's load-time quantizer makes the fixture quantizer's rows
@@ -756,8 +756,10 @@ private let dflashSkinnyShapes = [
     }
 
     /// On one concurrent encoder the drafter runs the same kernels on the
-    /// same inputs, only side by side: its rows and picks are the serial
-    /// encoders' to the bit, context appends and blocks both.
+    /// same inputs, only side by side, and committed in pieces (a command
+    /// buffer after the context and after each layer) only sooner: its rows
+    /// and picks are the one serial command buffer's to the bit, context
+    /// appends and blocks both.
     @Test(arguments: [["sliding_attention", "full_attention"]])
     func concurrentDraftIsTheSerialDraft(layerTypes: [String]) throws {
         let toy = try QwenToySynthetic.write(weightBits: 4)
@@ -777,16 +779,18 @@ private let dflashSkinnyShapes = [
             featureRowCapacity: 8, samplingVocab: vocab, logitSoftcap: 0)
         runner.speculativeBlock = session
         session.draftHeadMode = .qmm16
-        func drafter(concurrent: Bool) throws -> DFlashDrafter {
+        func drafter(concurrent: Bool, commitLayers: Int = 0) throws -> DFlashDrafter {
             let made = try DFlashDrafter(
                 directory: drafterDir, runner: runner, session: session, maxContext: 64,
                 samplingVocab: vocab, weights: .bf16)
             made.skinny = true
             made.concurrent = concurrent
+            made.commitLayers = commitLayers
             return made
         }
         let serial = try drafter(concurrent: false)
         let side = try drafter(concurrent: true)
+        let pieces = try drafter(concurrent: false, commitLayers: 1)
         func pass(
             _ d: DFlashDrafter, context: [[Float]], token: Int32
         ) throws -> (picks: [Int32], rows: [[Float]]) {
@@ -799,11 +803,17 @@ private let dflashSkinnyShapes = [
             let context = Self.features(rows, seed: 0.3 * Float(index + 1))
             let a = try pass(serial, context: context, token: token)
             let b = try pass(side, context: context, token: token)
+            let c = try pass(pieces, context: context, token: token)
             #expect(a.picks == b.picks, "pass \(index)")
             #expect(a.rows == b.rows, "pass \(index)")
+            #expect(a.picks == c.picks, "pass \(index) in pieces")
+            #expect(a.rows == c.rows, "pass \(index) in pieces")
         }
         #expect(side.contextCount == serial.contextCount)
+        #expect(pieces.contextCount == serial.contextCount)
         #expect(side.gpuTimedPasses == 3)
+        #expect(pieces.gpuTimedPasses == 3 && pieces.passGPUMillis > 0)
+        #expect(pieces.passEncodeMillis > 0)
     }
 }
 

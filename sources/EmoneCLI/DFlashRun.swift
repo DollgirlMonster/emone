@@ -323,7 +323,7 @@ public enum DFlashRunCommand {
         header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
         header += "head \(session.draftHeadMode.rawValue) over \(drafter.headVocab) ids, "
         header += "split-K \(drafter.splitK), concurrent \(drafter.concurrent), "
-        header += "skinny \(drafter.skinnyKernel.rawValue), "
+        header += "skinny \(drafter.skinnyKernel.rawValue), commit layers \(drafter.commitLayers), "
         header += "weights \(drafter.weightFormat.rawValue) "
         header += "(\(drafter.quantizedProjections) projections 4-bit), "
         header += "verify picks \(session.verifyPicksMode.rawValue), "
@@ -347,7 +347,10 @@ public enum DFlashRunCommand {
         }
         if drafter.gpuTimedPasses > 0 {
             let gpu = drafter.passGPUMillis / Double(drafter.gpuTimedPasses)
-            say("# drafter: \(f2(gpu)) GPU ms per pass over \(drafter.gpuTimedPasses) passes")
+            let encode = drafter.passEncodeMillis / Double(drafter.gpuTimedPasses)
+            say(
+                "# drafter: \(f2(gpu)) GPU ms per pass over \(drafter.gpuTimedPasses) passes, "
+                    + "\(f2(encode)) ms encoding")
         }
         let headPasses = session.verifyHeadPasses
         let headMs = session.verifyHeadMillis / Double(max(1, headPasses))

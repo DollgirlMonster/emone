@@ -1,12 +1,18 @@
 import Foundation
 import Metal
 
-/// Which skinny kernel a block's bf16 products run on (`EMONE_DFLASH_SKINNY`),
-/// so its variants (`dflash_skinny_variant`) can be measured in a real pass.
+/// Which skinny kernel a block's bf16 products run on (`EMONE_DFLASH_SKINNY`).
+/// All but `ahead4` compute `dflash_gemm_bf16_skinny`'s bits; they differ in
+/// when a step's input is read.
 public enum DFlashSkinnyKernel: String, Sendable, CaseIterable {
-    /// `dflash_gemm_bf16_skinny` (the default).
+    /// `dflash_gemm_bf16_skinny`, which reads and widens each X row's values
+    /// in turn as it builds the step's fragments.
     case prod
-    /// Its arithmetic exactly, with X read a step ahead with the weights.
+    /// `dflash_skinny_variant` reading all of a step's X with its next
+    /// weights before widening any (the default: 2.24 against 3.30 ms of
+    /// block products a pass in the 856f0c1 bench).
+    case grouped = "4x8"
+    /// The same with X read a step ahead with the weights.
     case ahead = "4x8_xa"
     /// Four K slices a threadgroup (128 threads), X a step ahead: K is cut in
     /// four, so the rounding moves (drafts may; the output cannot).
@@ -19,9 +25,10 @@ public enum DFlashSkinnyKernel: String, Sendable, CaseIterable {
     /// Its threads a threadgroup (32 output columns each).
     var threads: Int { self == .ahead4 ? 128 : 256 }
 
-    /// `EMONE_DFLASH_SKINNY`, else `prod`.
+    /// `EMONE_DFLASH_SKINNY`, else `grouped`.
     public static let configured =
-        Self(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_SKINNY"] ?? "") ?? .prod
+        Self(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_SKINNY"] ?? "")
+        ?? .grouped
 }
 
 /// The DFlash block drafter on the GPU, the same computation as the CPU
@@ -246,6 +253,16 @@ public final class DFlashDrafter {
     /// host and the command buffer's round trip add.
     public private(set) var passGPUMillis = 0.0
     public private(set) var gpuTimedPasses = 0
+    /// Host milliseconds those passes spent encoding, up to the last commit.
+    public private(set) var passEncodeMillis = 0.0
+
+    /// `EMONE_DFLASH_COMMIT_LAYERS=N` (N > 0): a pass is committed in pieces,
+    /// after its context append and after every N block layers, each piece on
+    /// a command buffer of its own, so the GPU starts while the host encodes
+    /// the rest. 0 (the default) is one command buffer; `concurrent`, whose
+    /// one encoder spans the layers, ignores it.
+    public internal(set) var commitLayers =
+        max(0, Int(ProcessInfo.processInfo.environment["EMONE_DFLASH_COMMIT_LAYERS"] ?? "") ?? 0)
 
     /// GPU milliseconds per phase over `timedPasses` split passes.
     public private(set) var phaseMillis: [String: Double] = [:]
@@ -859,7 +876,9 @@ public final class DFlashDrafter {
         try draft(cb, lastToken: lastToken, headRows: headRows)
     }
 
-    private func draft(_ cb: MTLCommandBuffer?, lastToken: Int32, headRows: Int) throws {
+    private func draft(
+        _ cb: MTLCommandBuffer?, lastToken: Int32, headRows: Int, pieces: PassPieces? = nil
+    ) throws {
         let block = config.blockSize
         guard (1..<block).contains(headRows) else {
             throw Failure.shape("head rows \(headRows) outside 1 ..< \(block)")
@@ -884,16 +903,16 @@ public final class DFlashDrafter {
             blit.endEncoding()
         }
         writeRope(blockRope, start: contextCount, count: block)
-        try encodeBlockLayers(cb, at: contextCount * kvDim * half)
+        let last = try encodeBlockLayers(cb, at: contextCount * kvDim * half, pieces: pieces)
         // Rows 1 ... headRows: final norm, the target's head, top token.
-        try phase("head", cb) { cb in
+        try phase("head", last) { cb in
             try encodeNorm(
                 cb, x: x, xOffset: rowBytes, weight: finalNorm, y: normed, rows: headRows)
             try runner.encodeLMHeadRows(
                 commandBuffer: cb, x: normed, rows: headRows, logits: blockLogits,
                 vocab: headVocab)
         }
-        try phase("top1", cb) { cb in
+        try phase("top1", last) { cb in
             guard let encoder = cb.timedComputeEncoder() else {
                 throw MetalError.commandEncoderFailed
             }
@@ -916,8 +935,12 @@ public final class DFlashDrafter {
     /// A block's layers on `x`, its K/V rows at byte offset `at` of each
     /// layer's cache: on one concurrent encoder with barriers between the
     /// stages that depend on each other (`concurrent`), else one encoder a
-    /// kernel.
-    private func encodeBlockLayers(_ cb: MTLCommandBuffer?, at: Int) throws {
+    /// kernel. With `pieces`, a new command buffer every `commitLayers`
+    /// layers; returns the one the layers ended on.
+    private func encodeBlockLayers(
+        _ first: MTLCommandBuffer?, at: Int, pieces: PassPieces? = nil
+    ) throws -> MTLCommandBuffer? {
+        var cb = first
         let block = config.blockSize
         let h = config.hidden
         let qDim = config.heads * config.headDim
@@ -927,6 +950,9 @@ public final class DFlashDrafter {
         defer { shared?.endEncoding() }
         let barrier: () -> Void = { shared?.memoryBarrier(scope: .buffers) }
         for (l, layer) in layers.enumerated() {
+            if let pieces, shared == nil, commitLayers > 0, l > 0, l % commitLayers == 0 {
+                cb = try pieces.cut()
+            }
             try phase("attn_proj", cb) { cb in
                 try encodeNorm(
                     cb, x: x, weight: layer.inputNorm, y: normed, rows: block, on: shared)
@@ -979,6 +1005,7 @@ public final class DFlashDrafter {
                 barrier()
             }
         }
+        return cb
     }
 
     /// The last draft's picks for rows `1 ... headRows`, after its command
@@ -1095,21 +1122,28 @@ public final class DFlashDrafter {
             try draft(nil, lastToken: lastToken, headRows: headRows)
             timedPasses += 1
         } else {
-            passGPUMillis += try run {
-                try appendContext($0, rows: contextRows)
-                try draft($0, lastToken: lastToken, headRows: headRows)
-            }
+            let started = DispatchTime.now().uptimeNanoseconds
+            let pieces = try PassPieces(queue: runner.speculativeContext.queue)
+            let cut = commitLayers > 0 && !concurrent
+            try appendContext(pieces.current, rows: contextRows)
+            if cut, contextRows > 0 { _ = try pieces.cut() }
+            try draft(
+                pieces.current, lastToken: lastToken, headRows: headRows,
+                pieces: cut ? pieces : nil)
+            passEncodeMillis += Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+            passGPUMillis += try pieces.finish()
             gpuTimedPasses += 1
         }
         return readDraft(headRows: headRows)
     }
 
-    /// Forgets the split timings and the passes' GPU time.
+    /// Forgets the split timings and the passes' GPU and encoding time.
     public func resetPhaseTimes() {
         phaseMillis = [:]
         timedPasses = 0
         passGPUMillis = 0
         gpuTimedPasses = 0
+        passEncodeMillis = 0
     }
 
     /// The last draft's final-normed rows `1 ... rows` (what the head read),
@@ -1141,5 +1175,47 @@ public final class DFlashDrafter {
         cb.waitUntilCompleted()
         if let error = cb.error { throw ModelError.commandBufferFailed(detail: "\(error)") }
         return max(0, cb.gpuEndTime - cb.gpuStartTime) * 1000
+    }
+}
+
+/// A drafter pass's command buffers on one queue: the one being encoded, and
+/// those committed before it (`EMONE_DFLASH_COMMIT_LAYERS`). The queue runs
+/// them in order, so waiting on the last waits on all.
+final class PassPieces {
+    private let queue: MTLCommandQueue
+    private(set) var current: MTLCommandBuffer
+    private var all: [MTLCommandBuffer]
+
+    init(queue: MTLCommandQueue) throws {
+        self.queue = queue
+        current = try Self.make(queue)
+        all = [current]
+    }
+
+    private static func make(_ queue: MTLCommandQueue) throws -> MTLCommandBuffer {
+        guard let cb = queue.makeCommandBuffer() else { throw MetalError.commandEncoderFailed }
+        cb.label = "dflash.drafter"
+        return cb
+    }
+
+    /// Commits the piece in hand and starts the next.
+    func cut() throws -> MTLCommandBuffer {
+        current.commitEncoded()
+        current = try Self.make(queue)
+        all.append(current)
+        return current
+    }
+
+    /// Commits the last piece, waits for it, and returns the pieces' GPU
+    /// milliseconds summed.
+    func finish() throws -> Double {
+        current.commitEncoded()
+        current.waitUntilCompleted()
+        var millis = 0.0
+        for cb in all {
+            if let error = cb.error { throw ModelError.commandBufferFailed(detail: "\(error)") }
+            millis += max(0, cb.gpuEndTime - cb.gpuStartTime) * 1000
+        }
+        return millis
     }
 }

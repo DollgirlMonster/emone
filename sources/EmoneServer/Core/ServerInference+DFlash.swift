@@ -45,6 +45,7 @@ extension ServerModelSession {
         line += "q4_projections=\(drafter.quantizedProjections) head_vocab=\(drafter.headVocab) "
         line += "aside=\(DFlashStepAside.Rule.configured.rawValue) "
         line += "concurrent=\(drafter.concurrent) skinny=\(drafter.skinnyKernel.rawValue) "
+        line += "commit_layers=\(drafter.commitLayers) "
         line += "warm_experts=\(runner.totalResidentWarmedExperts &- warmedBefore) "
         line += "warm_s=\(warmSeconds) resident=\(ready ? "yes" : "no")"
         print(line)
