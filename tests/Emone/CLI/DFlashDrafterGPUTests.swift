@@ -883,6 +883,21 @@ private let dflashSkinnyShapes = [
             ]) == nil)
     }
 
+    @Test func printsAVerifyRowsLine() {
+        var entry = SpeculativeBlockSession.VerifyRowsProfile()
+        entry.passes = 2
+        entry.wallMillis = 50
+        #expect(
+            DFlashRunCommand.verifyRowsLine(rows: 4, entry)
+                == "VERIFY_ROWS\trows=4\tpasses=2\twall_ms=25.00")
+        entry.busyMillis = 40
+        entry.roleMillis = ["speculative_head": 1, "prefill_split_gdn_scan": 3]
+        #expect(
+            DFlashRunCommand.verifyRowsLine(rows: 4, entry)
+                == "VERIFY_ROWS\trows=4\tpasses=2\twall_ms=25.00\tbusy_ms=20.00"
+                + "\tgdn_scan=1.500\tspeculative_head=0.500")
+    }
+
     @Test func acceptsTheMatchingPrefixOnly() {
         #expect(DFlashRunCommand.acceptedDrafts(drafts: [1, 2, 3], picks: [1, 2, 3, 4]) == 3)
         #expect(DFlashRunCommand.acceptedDrafts(drafts: [1, 2, 3], picks: [1, 9, 3, 4]) == 1)

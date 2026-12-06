@@ -336,8 +336,26 @@ public enum DFlashRunCommand {
         return header
     }
 
-    /// The lines after the summary: the costs learnt, and the verify head's
-    /// and (under split timing) the drafter's GPU time.
+    /// One `VERIFY_ROWS` line: a row count's passes and mean wall ms, and
+    /// under EMONE_KERNEL_STATS the mean GPU busy ms and each role's mean
+    /// GPU ms (`prefill_split_` dropped from stage names).
+    static func verifyRowsLine(
+        rows: Int, _ entry: SpeculativeBlockSession.VerifyRowsProfile
+    ) -> String {
+        let n = Double(max(1, entry.passes))
+        var line = "VERIFY_ROWS\trows=\(rows)\tpasses=\(entry.passes)"
+        line += "\twall_ms=\(f2(entry.wallMillis / n))"
+        guard !entry.roleMillis.isEmpty else { return line }
+        line += "\tbusy_ms=\(f2(entry.busyMillis / n))"
+        for (role, millis) in entry.roleMillis.sorted(by: { $0.key < $1.key }) {
+            let name = role.hasPrefix("prefill_split_") ? String(role.dropFirst(14)) : role
+            line += "\t\(name)=\(f3(millis / n))"
+        }
+        return line
+    }
+
+    /// The lines after the summary: the costs learnt, and the verify head's,
+    /// each row count's verify passes and (under split timing) the drafter's GPU time.
     static func report(
         decoder: DFlashSpeculativeDecoder, drafter: DFlashDrafter,
         session: SpeculativeBlockSession, say: (String) -> Void
@@ -355,6 +373,9 @@ public enum DFlashRunCommand {
         let headPasses = session.verifyHeadPasses
         let headMs = session.verifyHeadMillis / Double(max(1, headPasses))
         say("# verify head + picks: \(f2(headMs)) GPU ms per pass over \(headPasses) passes")
+        for (rows, entry) in session.verifyByRows.sorted(by: { $0.key < $1.key }) {
+            say(verifyRowsLine(rows: rows, entry))
+        }
         guard DFlashDrafter.splitTiming else { return }
         let verifyPasses = Double(max(1, headPasses))
         let gemv = f2(session.verifyGemvMillis / verifyPasses)
@@ -457,6 +478,12 @@ public enum DFlashRunCommand {
         }
         say("SUMMARY\t" + total.line)
         report(decoder: decoder, drafter: drafter, session: session, say: say)
+        // Under EMONE_KERNEL_STATS the verify passes' buffers went to their
+        // VERIFY_ROWS lines; what is left is the prompts' prefill and the
+        // plain and aside decode steps.
+        for role in loaded.runner.kernelGPUTimingSummary() {
+            say("OTHER_ROLE\t\(role.role)\tms=\(f2(role.millis))\tcount=\(role.count)")
+        }
         return total.mismatches == 0 ? 0 : 3
     }
 

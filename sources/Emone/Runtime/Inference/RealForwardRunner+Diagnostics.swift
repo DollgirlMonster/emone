@@ -19,6 +19,25 @@ extension RealForwardRunner {
         kernelGPUTimings.removeAll(keepingCapacity: true)
     }
 
+    /// Folds a verify pass of `rows` rows into `session.verifyByRows`: its
+    /// wall time since `started` (uptime nanoseconds) and, under
+    /// EMONE_KERNEL_STATS, the command buffers recorded since index `mark`,
+    /// which are then dropped so a long run's timings stay bounded.
+    func foldVerifyProfile(
+        _ session: SpeculativeBlockSession, rows: Int, since mark: Int, started: UInt64
+    ) {
+        var entry = session.verifyByRows[rows] ?? SpeculativeBlockSession.VerifyRowsProfile()
+        entry.passes += 1
+        entry.wallMillis += Double(DispatchTime.now().uptimeNanoseconds &- started) / 1e6
+        if kernelGPUTimingsEnabled, mark < kernelGPUTimings.count {
+            let pass = Array(kernelGPUTimings[mark...])
+            for t in pass { entry.roleMillis[t.role, default: 0] += (t.end - t.start) * 1000 }
+            entry.busyMillis += Self.occupancy(of: pass).busyMillis
+            kernelGPUTimings.removeSubrange(mark...)
+        }
+        session.verifyByRows[rows] = entry
+    }
+
     func recordKernelGPU(role: String, _ cb: MTLCommandBuffer) {
         guard kernelGPUTimingsEnabled, cb.gpuEndTime > 0 else { return }
         kernelGPUTimings.append(
@@ -66,8 +85,15 @@ extension RealForwardRunner {
     /// saturated (busy ~= span, so the only gain left is cheaper kernels) or
     /// idle in the gaps (busy << span, so there is overlap still to win).
     public func kernelGPUOccupancy() -> (busyMillis: Double, spanMillis: Double) {
-        guard !kernelGPUTimings.isEmpty else { return (0, 0) }
-        let sorted = kernelGPUTimings.sorted { $0.start < $1.start }
+        Self.occupancy(of: kernelGPUTimings)
+    }
+
+    /// `kernelGPUOccupancy` of any set of recorded command buffers.
+    static func occupancy(
+        of timings: [KernelGPUTiming]
+    ) -> (busyMillis: Double, spanMillis: Double) {
+        guard !timings.isEmpty else { return (0, 0) }
+        let sorted = timings.sorted { $0.start < $1.start }
         var busy: TimeInterval = 0
         var mergedStart = sorted[0].start
         var mergedEnd = sorted[0].end

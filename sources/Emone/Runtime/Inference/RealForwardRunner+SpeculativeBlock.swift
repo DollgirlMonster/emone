@@ -295,6 +295,19 @@ public final class SpeculativeBlockSession: @unchecked Sendable {
     public internal(set) var verifyGemvMillis = 0.0
     public internal(set) var verifyPicksMillis = 0.0
 
+    /// Verify passes of one row count: how many, their wall time from the
+    /// exactness check to the picks, and under EMONE_KERNEL_STATS each
+    /// recorded role's GPU time and the recorded buffers' merged busy time
+    /// (with EMONE_PREFILL_SPLIT=1 every stage is its own role).
+    public struct VerifyRowsProfile: Sendable {
+        public internal(set) var passes = 0
+        public internal(set) var wallMillis = 0.0
+        public internal(set) var busyMillis = 0.0
+        public internal(set) var roleMillis: [String: Double] = [:]
+    }
+    /// Every verify pass so far, by row count.
+    public internal(set) var verifyByRows: [Int: VerifyRowsProfile] = [:]
+
     /// Rows of the verify chunk in flight (0 outside one): the GDN layers
     /// checkpoint every row of a chunk this wide.
     var verifyingRows = 0
@@ -490,7 +503,10 @@ extension RealForwardRunner {
     private func awaitSpeculativeCapture(_ session: SpeculativeBlockSession) throws {
         let pending = session.pendingCaptures
         session.pendingCaptures.removeAll()
-        for cb in pending { try waitForCompletion(cb) }
+        for cb in pending {
+            try waitForCompletion(cb)
+            recordKernelGPU(role: "speculative_capture", cb)
+        }
     }
 
     /// The prompt's chunked prefill, span by span exactly as one
@@ -591,6 +607,8 @@ extension RealForwardRunner {
             throw error
         }
         forwardActivityCount &+= 1
+        let started = DispatchTime.now().uptimeNanoseconds
+        let mark = kernelGPUTimings.count
         session.verifyingRows = rows
         session.captureBase = startPosition
         defer {
@@ -623,6 +641,7 @@ extension RealForwardRunner {
             }
             try awaitSpeculativeCapture(session)
             let picks = try verifyHeadPicks(session: session, hidden: scratch.hidden, rows: rows)
+            foldVerifyProfile(session, rows: rows, since: mark, started: started)
             await forwardStepGate.release()
             return picks
         } catch {
