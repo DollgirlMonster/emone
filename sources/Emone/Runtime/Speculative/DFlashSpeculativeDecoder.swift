@@ -1,0 +1,266 @@
+import Foundation
+import Metal
+
+/// The DFlash speculative loop for one sequence: a target runner armed with
+/// a speculative block session (`EMONE_VERIFY_ROWS=1`, every routed expert
+/// resident) and a block drafter over it. Driven like `StreamingMTPDecoder`:
+/// `prepare` prefills the prompt, handing the drafter its features, and
+/// returns the greedy pick after it; each `advance` commits the last token
+/// emitted and returns the tokens one step yields.
+///
+/// A step is either a pass or a plain one. A pass drafts a block after the
+/// boundary token, verifies a prefix of it on decode's arithmetic (EVICT picks
+/// how long, from the drafter's probabilities and the costs learnt so far;
+/// one row is a plain decode step), keeps the drafts the target confirmed,
+/// and rolls back the rest. While drafting has lately cost more per token
+/// than a plain step, the loop steps aside and decodes plainly
+/// (`DFlashStepAside`). Every token is the one greedy decode would emit, so
+/// the output is plain greedy decode's.
+public final class DFlashSpeculativeDecoder: LogitProducer,
+    /// unchecked-invariant: wraps one RealForwardRunner (and its drafter) and
+    /// is driven by one task at a time, inheriting the runner's
+    /// exclusive-ownership rule.
+    @unchecked Sendable
+{
+    /// How many rows a pass verifies: EVICT's choice, or always `k`.
+    public enum Policy: Equatable, Sendable {
+        case evict
+        case block(Int)
+    }
+
+    public struct Settings: Equatable, Sendable {
+        public var policy: Policy = .evict
+        /// The most rows a pass verifies (2 ... 16).
+        public var maxRows = 16
+        /// Step aside to plain decode while drafting loses.
+        public var stepAside = true
+
+        public init() {}
+    }
+
+    /// What the steps so far did (since the decoder was made).
+    public struct Stats: Equatable, Sendable {
+        public var passes = 0
+        public var verifyPasses = 0
+        public var rows = 0
+        public var draftNanos: UInt64 = 0
+        public var verifyNanos: UInt64 = 0
+        public var commitNanos: UInt64 = 0
+        public var decodeNanos: UInt64 = 0
+        /// Plain steps taken while stepping aside (not passes).
+        public var asideSteps = 0
+        public var asideNanos: UInt64 = 0
+        /// Verify blocks refused because they could not run exactly.
+        public var inexactFallbacks = 0
+
+        public init() {}
+
+        /// The counts since `earlier`.
+        public func since(_ earlier: Stats) -> Stats {
+            var d = Stats()
+            d.passes = passes - earlier.passes
+            d.verifyPasses = verifyPasses - earlier.verifyPasses
+            d.rows = rows - earlier.rows
+            d.draftNanos = draftNanos &- earlier.draftNanos
+            d.verifyNanos = verifyNanos &- earlier.verifyNanos
+            d.commitNanos = commitNanos &- earlier.commitNanos
+            d.decodeNanos = decodeNanos &- earlier.decodeNanos
+            d.asideSteps = asideSteps - earlier.asideSteps
+            d.asideNanos = asideNanos &- earlier.asideNanos
+            d.inexactFallbacks = inexactFallbacks - earlier.inexactFallbacks
+            return d
+        }
+    }
+
+    public let runner: RealForwardRunner
+    public let drafter: DFlashDrafter
+    public let prefill: PrefillRuntimeConfig
+    public let settings: Settings
+    /// The verify-cost table EVICT uses when it doesn't learn (nil: a block
+    /// policy, which needs none).
+    public let table: VerifyCostTable?
+    /// Costs learnt while running, kept across prompts; nil when not learning.
+    public private(set) var online: DFlashOnlineCost?
+    /// A plain decode step's milliseconds: one row's cost when not learning,
+    /// and the prior for it when learning.
+    public var decodeMs: Double {
+        didSet { online?.decodeMs = decodeMs }
+    }
+    public private(set) var stats = Stats()
+
+    private var aside = DFlashStepAside()
+    /// The position the next committed token takes.
+    public private(set) var position = 0
+    /// Feature rows the drafter has not taken yet: what the last step kept.
+    private var pendingContext = 0
+    /// Passes since the prompt (its first carries one-time costs).
+    private var promptPasses = 0
+
+    /// `learnCosts` (with an EVICT policy and a table) learns the costs while
+    /// running, the table and `decodeMs` being the prior.
+    public init(
+        runner: RealForwardRunner, drafter: DFlashDrafter, prefill: PrefillRuntimeConfig,
+        settings: Settings = Settings(), table: VerifyCostTable?, decodeMs: Double,
+        learnCosts: Bool
+    ) {
+        self.runner = runner
+        self.drafter = drafter
+        self.prefill = prefill
+        self.settings = settings
+        self.table = table
+        self.decodeMs = decodeMs
+        if learnCosts, settings.policy == .evict, let table {
+            online = DFlashOnlineCost(table: table, decodeMs: decodeMs)
+        }
+    }
+
+    public func reset() {
+        runner.reset()
+        drafter.reset()
+        position = 0
+        pendingContext = 0
+    }
+
+    /// Callers use `prepare` / `advance`; a lone decode step outside them
+    /// would leave the drafter's context behind the target's.
+    public func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
+        throw SpeculativeBlockError.unsupported("drive the DFlash decoder with prepare/advance")
+    }
+
+    /// Prefills `promptIds` from position 0, each span's features going to
+    /// the drafter, and returns the greedy pick after the prompt.
+    public func prepare(promptIds: [Int32]) async throws -> Int32 {
+        await runner.resetSequence(slot: 0)
+        drafter.reset()
+        let pick = try await runner.prefillCapturingFeatures(
+            tokens: promptIds[...], startPosition: 0, config: prefill
+        ) { [drafter] rows in try drafter.appendContext(rows: rows) }
+        position = promptIds.count
+        pendingContext = 0
+        aside = DFlashStepAside()
+        promptPasses = 0
+        return pick
+    }
+
+    /// Commits `boundaryToken` (the last token emitted, not yet in the KV)
+    /// and returns the tokens one step yields after it, at most `limit` (the
+    /// tokens still wanted, at least 1): the first `backedPrefixCount` are in
+    /// the KV, the last never is.
+    public func advance(
+        boundaryToken next: Int32, limit: Int = .max
+    ) async throws -> (tokenIDs: [Int32], backedPrefixCount: Int) {
+        if settings.stepAside, aside.takeStep() {
+            return ([try await asideStep(after: next)], 0)
+        }
+        stats.passes += 1
+        promptPasses += 1
+        let counts = promptPasses > 1
+        let headRows: Int
+        switch settings.policy {
+        case .block(let k): headRows = k - 1
+        case .evict: headRows = settings.maxRows - 1
+        }
+        // Draft, after handing the drafter the positions the last step kept.
+        let t0 = Self.now()
+        let top = try drafter.appendAndDraft(
+            contextRows: pendingContext, lastToken: next, headRows: headRows)
+        let draftNanos = Self.now() - t0
+        stats.draftNanos += draftNanos
+        online?.recordDraft(ms: Self.ms(draftNanos))
+        // Never verify more rows than tokens still wanted.
+        let rows = min(verifyRows(for: top.map { $0.prob }), max(1, limit))
+        stats.rows += rows
+        let drafts = top.prefix(rows - 1).map { $0.id }
+        let t1 = Self.now()
+        var verified: [Int32]?
+        if rows > 1 {
+            verified = try await runner.verifySpeculativeBlock(
+                tokens: [next] + drafts, startPosition: position, config: prefill)
+            if verified == nil { stats.inexactFallbacks += 1 }
+        }
+        guard let picks = verified else {
+            // One row, or a block that could not run exactly: a plain decode
+            // step, which is decode's by definition.
+            let stepStarted = Self.now()
+            let pick = try await runner.decodeSpeculativeStep(token: next, position: position)
+            let stepNanos = Self.now() - stepStarted
+            stats.decodeNanos += stepNanos
+            online?.record(rows: 1, ms: Self.ms(stepNanos))
+            if counts { recordForAside(tokens: 1, since: t0) }
+            position += 1
+            pendingContext = 1
+            return ([pick], 0)
+        }
+        stats.verifyPasses += 1
+        let t2 = Self.now()
+        let accepted = Self.acceptedDrafts(drafts: drafts, picks: picks)
+        try await runner.commitSpeculativeBlock(
+            keepRows: accepted + 1, passRows: rows, startPosition: position)
+        stats.verifyNanos += t2 - t1
+        stats.commitNanos += Self.now() - t2
+        online?.record(rows: rows, ms: Self.ms(Self.now() - t1))
+        if counts { recordForAside(tokens: accepted + 1, since: t0) }
+        position += accepted + 1
+        pendingContext = accepted + 1
+        return (Array(drafts.prefix(accepted)) + [picks[accepted]], accepted)
+    }
+
+    /// Rows to verify for a draft whose picks have probabilities `probs`.
+    func verifyRows(for probs: [Float]) -> Int {
+        switch settings.policy {
+        case .block(let k): return k
+        case .evict:
+            if let online {
+                return DFlashEvict.rows(probs: probs, maxRows: settings.maxRows) {
+                    online.passMs(rows: $0)
+                }
+            }
+            guard let table else { return 1 }
+            return DFlashEvict.rows(probs: probs, maxRows: settings.maxRows) {
+                $0 == 1 ? self.decodeMs : table.ms(rows: $0)
+            }
+        }
+    }
+
+    /// One plain decode step while stepping aside. Its features wait in the
+    /// next free row for the next draft; the rows go to the drafter early
+    /// only if they fill.
+    private func asideStep(after token: Int32) async throws -> Int32 {
+        if pendingContext == drafter.contextRowCapacity {
+            try drafter.appendContext(rows: pendingContext)
+            pendingContext = 0
+        }
+        let started = Self.now()
+        let pick = try await runner.decodeSpeculativeStep(
+            token: token, position: position, featureRow: pendingContext)
+        let nanos = Self.now() - started
+        stats.asideSteps += 1
+        stats.asideNanos += nanos
+        online?.record(rows: 1, ms: Self.ms(nanos))
+        position += 1
+        pendingContext += 1
+        return pick
+    }
+
+    /// A drafted step's tokens and time, against a plain step's time as the
+    /// cost model has it now.
+    private func recordForAside(tokens: Int, since start: UInt64) {
+        let plainMs = online?.stepMs(rows: 1) ?? decodeMs
+        aside.record(tokens: tokens, ms: Self.ms(Self.now() - start), decodeMs: plainMs)
+    }
+
+    /// How many drafts the target confirmed: drafts are kept while each
+    /// equals the target's pick after the row before it.
+    public static func acceptedDrafts(drafts: [Int32], picks: [Int32]) -> Int {
+        var accepted = 0
+        while accepted < drafts.count, accepted < picks.count,
+            drafts[accepted] == picks[accepted]
+        {
+            accepted += 1
+        }
+        return accepted
+    }
+
+    static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+    static func ms(_ nanos: UInt64) -> Double { Double(nanos) / 1e6 }
+}
