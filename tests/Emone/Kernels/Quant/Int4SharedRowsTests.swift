@@ -134,6 +134,9 @@ import Testing
             }
         }
         try Self.check(ctx, gemv, kernel: .k1, m: 40, n: 256, inputs: 11, xPad: 64, yPad: 6)
+        // A `kr` choice of more rows per simdgroup than the streamed kernel
+        // carries streams at its four.
+        try Self.check(ctx, gemv, kernel: .k8, m: 42, n: 320, inputs: 9)
     }
 
     /// Which counts stream: from `EMONE_VERIFY_ROWS_STREAM`'s count (at

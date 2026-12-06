@@ -110,6 +110,10 @@ final class DequantInt4GEMV {
     /// The most inputs `dequant_int4_gemv_kx_simd` compiles for
     /// (`kInt4KXInputsMax`).
     static let kxInputsMax = 16
+    /// The most rows per simdgroup it carries (`kInt4KXRowsMax`): a `kr`
+    /// choice of more (`EMONE_VERIFY_ROWS_GEMV=k8`) streams at this many,
+    /// since the kernel clamps K and the grid has to match it.
+    static let kxRowsMax = 4
 
     /// The most inputs one streamed block takes. Measured (M1 Max, f765f00,
     /// `EmoneBench head_rows`, two rows per simdgroup): the head at 5, 8 and
@@ -493,7 +497,7 @@ final class DequantInt4GEMV {
     ) throws {
         let half = MemoryLayout<Float16>.stride
         let streamed = Self.streams(count: rows.count, from: streamFrom)
-        let k = streamed ? (streamRows ?? rowsPerSimd) : rowsPerSimd
+        let k = streamed ? min(streamRows ?? rowsPerSimd, Self.kxRowsMax) : rowsPerSimd
         let remainder = rows.count % Self.krBlock
         let runs: [(blocks: Int, inputs: Int)] =
             streamed
