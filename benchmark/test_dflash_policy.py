@@ -147,11 +147,37 @@ class Replay(unittest.TestCase):
             self.assertLessEqual(best, p.steps * p.decode_ms + 1e-9)
 
 
+class Costs(unittest.TestCase):
+    def test_verify_is_a_line_through_the_widths(self):
+        normal = []
+        for prompt in range(2):
+            # Each prompt's first pass is left out.
+            normal.append({"prompt": prompt, "kind": "pass", "rows": 2, "draft_ms": 99.0,
+                           "step_ms": 999.0})
+            for rows, ms, n in ((2, 20.0, 6), (4, 30.0, 3), (8, 50.0, 1)):
+                for _ in range(n):
+                    normal.append({"prompt": prompt, "kind": "pass", "rows": rows,
+                                   "draft_ms": 10.0, "step_ms": ms})
+        c = dp.costs_from(normal)
+        self.assertEqual(c.draft, 10.0)
+        self.assertAlmostEqual(c.verify[2], 20.0)
+        self.assertAlmostEqual(c.verify[6], 40.0)
+        self.assertAlmostEqual(c.verify[16], 90.0)
+
+    def test_scaled(self):
+        c = dp.scaled(costs(draft=10.0, per_row=5.0, base=15.0), draft=0.5, per_row=0.5)
+        self.assertEqual(c.draft, 5.0)
+        self.assertAlmostEqual(c.verify[2], 20.0)
+        self.assertAlmostEqual(c.verify[10], 20.0 + 0.5 * 40.0)
+
+
 class Files(unittest.TestCase):
     def test_reads_traces_and_reports(self):
         normal = [{"prompt": 0, "kind": "plain", "P": 10, "N": 40, "decode_ms": 15.0,
                    "identical": True}]
-        oracle = [dict(normal[0])]
+        # The oracle run's plain decode came later, under other load: the
+        # normal run's is the one its passes were timed against.
+        oracle = [dict(normal[0], decode_ms=99.0)]
         pos = 10
         for i in range(39):
             kind = "aside" if i < 4 else "pass"
@@ -179,6 +205,7 @@ class Files(unittest.TestCase):
         self.assertEqual(c.draft, 10.0)
         self.assertEqual(c.verify[4], 30.0)
         self.assertTrue(any(line.startswith("  conf[0.80,0.90)") for line in said))
+        self.assertTrue(any(line.endswith("plain ms/token 0:15.00") for line in said))
 
 
 if __name__ == "__main__":

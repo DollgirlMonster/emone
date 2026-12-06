@@ -97,16 +97,34 @@ def costs_from(normal: list[dict], min_samples: int = 3) -> Costs:
             by_rows.setdefault(line["rows"], []).append(line["step_ms"])
     if not drafts:
         raise ValueError("the normal trace has no drafted passes")
-    measured = {r: statistics.median(v) for r, v in by_rows.items() if len(v) >= min_samples}
-    if not measured:
-        measured = {r: statistics.median(v) for r, v in by_rows.items()}
+    kept = {r: v for r, v in by_rows.items() if len(v) >= min_samples} or by_rows
+    measured = {r: statistics.median(v) for r, v in kept.items()}
     if len(measured) == 1:
         # One width measured: the prior's shape through it.
         (rows, ms), = measured.items()
         scale = ms / interpolate(PRIOR, rows)
-        measured = {r: interpolate(PRIOR, r) * scale for r in range(2, MAX_ROWS + 1)}
-    verify = {r: interpolate(measured, r) for r in range(2, MAX_ROWS + 1)}
+        verify = {r: interpolate(PRIOR, r) * scale for r in range(2, MAX_ROWS + 1)}
+    else:
+        # A verify costs about a fixed time plus a time per row: the line
+        # through the widths' medians, each weighted by its passes, so a
+        # width seen a few times does not bend the rest.
+        weight = {r: len(kept[r]) for r in measured}
+        total = sum(weight.values())
+        mean_r = sum(r * weight[r] for r in measured) / total
+        mean_ms = sum(measured[r] * weight[r] for r in measured) / total
+        spread = sum(weight[r] * (r - mean_r) ** 2 for r in measured)
+        slope = max(0.0, sum(weight[r] * (r - mean_r) * (measured[r] - mean_ms)
+                             for r in measured) / spread)
+        verify = {r: mean_ms + slope * (r - mean_r) for r in range(2, MAX_ROWS + 1)}
     return Costs(draft=statistics.median(drafts), verify=verify)
+
+
+def scaled(costs: Costs, draft: float = 1.0, per_row: float = 1.0) -> Costs:
+    """These costs with the drafter's time and each verify row past the
+    second scaled: what a faster drafter or a cheaper verify row would give."""
+    base = costs.verify[2]
+    return Costs(draft=costs.draft * draft,
+                 verify={r: base + per_row * (ms - base) for r, ms in costs.verify.items()})
 
 
 def prompts_from(oracle: list[dict]) -> list[Prompt]:
@@ -218,6 +236,11 @@ class Rule:
     gate_tokens: int = 4
     calibrate: float = 1.0
     max_rows: int = MAX_ROWS
+    # Hindsight, to split the bound's lead: each pass verifies exactly the
+    # rows that land (`rows`), or a pass that would lose is a plain step
+    # instead (`skip`).
+    hindsight_rows: bool = False
+    hindsight_skip: bool = False
 
 
 @dataclass
@@ -252,13 +275,21 @@ def replay(prompt: Prompt, costs: Costs, rule: Rule) -> Outcome:
             out.aside_steps += 1
             p += 1
             continue
-        passes_here += 1
-        out.passes += 1
         probs = [x ** rule.calibrate for x in prompt.q[p]]
-        rows = min(evict_rows(probs, costs, step, rule.max_rows), max(1, limit))
+        rows = evict_rows(probs, costs, step, rule.max_rows)
+        if rule.hindsight_rows:
+            rows = min(MAX_ROWS, prompt.acc[p] + 1)
+        rows = min(rows, max(1, limit))
         tokens = 1 if rows == 1 else min(prompt.acc[p], rows - 1) + 1
         tokens = min(tokens, limit)
         ms = costs.pass_ms(rows, step)
+        if rule.hindsight_skip and ms > tokens * step:
+            out.ms += step
+            out.aside_steps += 1
+            p += 1
+            continue
+        passes_here += 1
+        out.passes += 1
         if aside is not None and passes_here > 1:
             aside.record(tokens, ms, step)
         out.ms += ms
@@ -310,9 +341,25 @@ def rules() -> list[Rule]:
             out.append(Rule(f"gate{tokens}@{gate}", gate=gate, gate_tokens=tokens))
             out.append(Rule(f"gate{tokens}@{gate}-noaside", gate=gate, gate_tokens=tokens,
                             aside=None))
-    for power in (1.5, 2.0, 3.0):
+    for power in (0.5, 0.7, 0.85, 1.5, 2.0):
         out.append(Rule(f"calib^{power}", calibrate=power))
+    out.append(Rule("hindsight-rows", hindsight_rows=True))
+    out.append(Rule("hindsight-skip", hindsight_skip=True))
+    out.append(Rule("hindsight-both", plain_start=0, aside=None, hindsight_rows=True,
+                    hindsight_skip=True))
     return out
+
+
+# What a faster drafter or a cheaper verify row would give, under the
+# current rule: (name, drafter time factor, per-row verify factor).
+SCENARIOS = [
+    ("draft x0.75", 0.75, 1.0),
+    ("draft x0.5", 0.5, 1.0),
+    ("draft x0.25", 0.25, 1.0),
+    ("row x0.75", 1.0, 0.75),
+    ("row x0.5", 1.0, 0.5),
+    ("draft x0.5 row x0.75", 0.5, 0.75),
+]
 
 
 def confidence_table(prompts: list[Prompt], costs: Costs, tokens: int = 4) -> list[str]:
@@ -347,25 +394,37 @@ def report(normal_path: str, oracle_path: str, say=print) -> dict[str, list[floa
     oracle = read_lines(oracle_path)
     costs = costs_from(normal)
     prompts = prompts_from(oracle)
+    # A plain step costs what the normal run's plain decode took: the oracle
+    # run's own plain decode is minutes later, under whatever load came then,
+    # while the normal run's passes were timed back to back with it.
+    plain_ms = {l["prompt"]: l["decode_ms"] for l in normal if l["kind"] == "plain"}
+    for prompt in prompts:
+        prompt.decode_ms = plain_ms.get(prompt.index, prompt.decode_ms)
     say(f"== {normal_path} + {oracle_path}")
     verify = " ".join(f"{r}:{costs.verify[r]:.1f}" for r in (2, 3, 4, 6, 8, 12, 16))
     plain = " ".join(f"{p.index}:{p.decode_ms:.2f}" for p in prompts)
     say(f"costs: draft {costs.draft:.2f} ms, verify {verify}; plain ms/token {plain}")
     real = measured(normal)
     results: dict[str, list[float]] = {}
-    header = "rule".ljust(24) + "".join(f"p{p.index}".rjust(7) for p in prompts) + "   mean  worst"
+    header = "rule".ljust(32) + "".join(f"p{p.index}".rjust(7) for p in prompts) + "   mean  worst"
     say(header)
 
     def row(name: str, speedups: list[float]) -> None:
         results[name] = speedups
         cells = "".join(f"{s:7.3f}" for s in speedups)
-        say(name.ljust(24) + cells + f"  {statistics.mean(speedups):5.3f}  {min(speedups):5.3f}")
+        say(name.ljust(32) + cells + f"  {statistics.mean(speedups):5.3f}  {min(speedups):5.3f}")
 
     if real:
         row("measured (normal run)", [real.get(p.index, math.nan) for p in prompts])
     row("bound (hindsight)", [p.decode_ms * p.steps / bound(p, costs) for p in prompts])
     for rule in rules():
         row(rule.name, [p.decode_ms * p.steps / replay(p, costs, rule).ms for p in prompts])
+    current = Rule("current")
+    for name, draft, per_row in SCENARIOS:
+        cheaper = scaled(costs, draft, per_row)
+        row(f"{name}: current", [p.decode_ms * p.steps / replay(p, cheaper, current).ms
+                                 for p in prompts])
+        row(f"{name}: bound", [p.decode_ms * p.steps / bound(p, cheaper) for p in prompts])
     say("drafts kept by the target's confidence in its last 4 picks:")
     for line in confidence_table(prompts, costs):
         say(line)
@@ -388,7 +447,7 @@ def main(argv: list[str]) -> int:
         for name, speedups in ranked:
             finite = [s for s in speedups if not math.isnan(s)]
             if finite:
-                print(name.ljust(24) + f"mean {statistics.mean(finite):5.3f}  "
+                print(name.ljust(32) + f"mean {statistics.mean(finite):5.3f}  "
                       f"worst {min(finite):5.3f}  n={len(finite)}")
     return 0
 
