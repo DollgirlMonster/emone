@@ -296,7 +296,8 @@ import Testing
         }
         #expect(width(nil) == 248_320)
         #expect(width("32768") == 32_768)
-        #expect(width("40000") == 39_936)
+        #expect(width("40000") == 40_000)
+        #expect(width("39999") == 39_936)
         #expect(width("248320") == 248_320)
         #expect(width("999999") == 248_320)
         #expect(width("32") == 248_320)
