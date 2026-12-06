@@ -427,6 +427,9 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     /// `RealForwardRunner.warmResidentExpertsWhileIdle`.
     private let residentWarm = ResidentWarmHandle()
     let mtpDecoder: StreamingMTPDecoder?
+    /// `--drafter`: the DFlash speculative decoder over `runner`, which takes
+    /// the greedy requests it can follow (`dflashCanServe`).
+    let dflashDecoder: DFlashSpeculativeDecoder?
     /// One raw-completion scratch per slot: its own logits/probs/token buffers
     /// and its own sampler, so concurrent slots cannot sample from each other's
     /// logits.
@@ -543,6 +546,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         expertCacheBudgetBytes: Int? = nil,
         mtpModelDirectory: URL? = nil,
         mtpMemoryMiB: Int = StreamingMTPMemoryPlan.defaultBudgetMiB,
+        drafterDirectory: URL? = nil,
         reusingContext: MetalContext? = nil
     ) async throws -> ServerModelSession {
         let tokenizerFolder = GFTokenizer.tokenizerFolder(forModelDirectory: modelDirectory)
@@ -721,7 +725,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         // point of the cap is that the cache cannot be paged out to rescue an
         // over-commit. The clamp is per load, so a catalog switch re-evaluates
         // it against the model actually being loaded.
-        let requestedSlots = mtpModelDirectory == nil ? slots : 1
+        let requestedSlots = mtpModelDirectory == nil && drafterDirectory == nil ? slots : 1
         let perSlotBytes = BatchedMemoryBudget.perSlotBytes(
             config: model.config,
             maxContext: maxContext,
@@ -784,6 +788,17 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 slots: effectiveSlots,
                 runtimeConfiguration: runtime,
                 sharedWeights: sharedWeights)
+        }
+        var dflashDecoder: DFlashSpeculativeDecoder?
+        if let drafterDirectory {
+            guard mtpDecoder == nil else {
+                throw ServerInferenceError.unsupportedModel(
+                    "a DFlash drafter and an MTP sidecar cannot share a runner")
+            }
+            dflashDecoder = try await makeDFlashDecoder(
+                directory: drafterDirectory, runner: runner, prefill: runtime.prefillConfig,
+                samplingVocab: tokenizer.decodableVocabSize,
+                logitSoftcap: Float(model.config.finalLogitSoftcap), maxContext: maxContext)
         }
         let scratches = try (0..<effectiveSlots).map { _ in
             try RawCompletionScratch(
@@ -870,6 +885,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 effort: reasoningEffort),
             runner: runner,
             mtpDecoder: mtpDecoder,
+            dflashDecoder: dflashDecoder,
             scratches: scratches,
             prefillConfig: runtime.prefillConfig,
             expertCacheSlots: loadSlots,
@@ -892,6 +908,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         loadedReasoning: RequestReasoning,
         runner: RealForwardRunner,
         mtpDecoder: StreamingMTPDecoder?,
+        dflashDecoder: DFlashSpeculativeDecoder?,
         scratches: [RawCompletionScratch],
         prefillConfig: PrefillRuntimeConfig,
         expertCacheSlots: Int,
@@ -921,6 +938,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             weightBits: model.routedExpertWeightBits)
         self.runner = runner
         self.mtpDecoder = mtpDecoder
+        self.dflashDecoder = dflashDecoder
         self.scratches = scratches
         self.slots = max(1, slots)
         self.freeSlots = Array(0..<max(1, slots))
@@ -1638,24 +1656,34 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 observeVisible: { watchdogs.observe($0) },
                 observeReasoning: { watchdogs.observeReasoning($0) }))
 
-        // MTP drafts several tokens ahead of the sampler and never consults a
-        // grammar, so a constrained request takes the ordinary decode path
-        // (`runRawCompletion` refuses the MTP producer outright).
+        // MTP and DFlash draft several tokens ahead of the sampler and never
+        // consult a grammar, so a constrained request takes the ordinary
+        // decode path (`runRawCompletion` refuses them outright).
         //
         // A capture request also takes the plain runner: the hook lives in the
-        // runner's chunked prefill, and the MTP decoder drives its own.
+        // runner's chunked prefill, and the speculative decoders drive their own.
+        let speculative =
+            config.isPureGreedy && config.constraint == nil && request.hiddenStates == nil
+        var dflashServes = false
+        if speculative, let dflashDecoder {
+            dflashServes = await dflashCanServe(
+                dflashDecoder, promptIDs: effectivePromptIDs, start: completionStart)
+        }
         let activeProducer: any LogitProducer =
-            if config.isPureGreedy,
-                config.constraint == nil,
-                request.hiddenStates == nil,
+            if speculative,
                 let mtpDecoder,
                 promptIDs.count + config.maxNewTokens
                     <= mtpDecoder.draftMaxContext
             {
                 mtpDecoder
+            } else if dflashServes, let dflashDecoder {
+                dflashDecoder
             } else {
                 runner
             }
+        let dflashStatsBefore = (activeProducer as? DFlashSpeculativeDecoder)?.stats
+        // MTP re-prefills every request; DFlash resumes where the plain runner
+        // would (`dflashCanServe` checked the drafter can follow).
         let activeStart: RawCompletionStart =
             activeProducer is StreamingMTPDecoder
             ? .reset : completionStart
@@ -1664,7 +1692,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             ? promptIDs : effectivePromptIDs
         // Frontier checkpointing rides only the plain runner path.
         let captureBoundaries =
-            activeProducer is StreamingMTPDecoder ? [] : resolved.captureBoundaries
+            activeProducer is RealForwardRunner ? resolved.captureBoundaries : []
         let progressGeneration = PrefillProgressMonitor.begin(
             total: activePromptIDs.count,
             cached: Self.resumePosition(activeStart))
@@ -1759,6 +1787,11 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 })
         } catch {
             await bankFrontierCaptures()
+            // A failure part way through a pass can leave the target and the
+            // drafter half done: start the next request from a clean state.
+            if let dflash = activeProducer as? DFlashSpeculativeDecoder {
+                await dflash.abandon()
+            }
             throw error
         }
         liveGeneration?.complete(
@@ -1773,7 +1806,8 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         emitGenerationDiagnostics(
             activeProducer: activeProducer,
             result: result,
-            snapshot: runnerSnapshot)
+            snapshot: runnerSnapshot,
+            dflashStatsBefore: dflashStatsBefore)
         func structuredFailure(
             kind: StructuredOutputFailureKind,
             cause: StructuredOutputFailureCause,
@@ -2123,7 +2157,8 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     private func emitGenerationDiagnostics(
         activeProducer: any LogitProducer,
         result: RawDecodeResult,
-        snapshot runnerSnapshot: RunnerCounterSnapshot
+        snapshot runnerSnapshot: RunnerCounterSnapshot,
+        dflashStatsBefore: DFlashSpeculativeDecoder.Stats? = nil
     ) {
         if let activeMTP = activeProducer as? StreamingMTPDecoder {
             let stats = activeMTP.statistics
@@ -2171,6 +2206,11 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                         ms(stats.rollbackNanos),
                         stats.targetBackbonePasses))
             }
+        } else if let dflash = activeProducer as? DFlashSpeculativeDecoder,
+            let dflashStatsBefore
+        {
+            Self.emitDFlashDiagnostics(
+                dflash.stats.since(dflashStatsBefore), online: dflash.online, result: result)
         } else {
             let decodeRate =
                 result.decodeSeconds > 0
@@ -2188,6 +2228,31 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         }
         if ProcessInfo.processInfo.environment["EMONE_KERNEL_STATS"] != nil {
             emitKernelDiagnostics(result: result)
+        }
+    }
+
+    /// One line per DFlash request: how its steps went, and (with
+    /// `EMONE_RUNNER_STATS`) the costs learnt so far.
+    private static func emitDFlashDiagnostics(
+        _ d: DFlashSpeculativeDecoder.Stats, online: DFlashOnlineCost?, result: RawDecodeResult
+    ) {
+        let decodeRate =
+            result.decodeSeconds > 0 ? Double(result.newTokens) / result.decodeSeconds : 0
+        let passes = Double(max(1, d.passes))
+        let ms: (UInt64, Int) -> Double = { Double($0) / Double(max(1, $1)) / 1_000_000 }
+        print(
+            String(
+                format: "Emone dflash cached_tokens=%d prefill_s=%.3f decode_s=%.3f "
+                    + "decode_tok_s=%.3f passes=%d tokens_per_pass=%.2f mean_rows=%.2f "
+                    + "decode_steps=%d aside_steps=%d inexact_fallbacks=%d "
+                    + "draft_ms=%.2f verify_ms=%.2f",
+                result.cachedPromptTokens, result.prefillSeconds, result.decodeSeconds,
+                decodeRate, d.passes,
+                Double(result.newTokens - d.asideSteps) / passes, Double(d.rows) / passes,
+                d.passes - d.verifyPasses, d.asideSteps, d.inexactFallbacks,
+                ms(d.draftNanos, d.passes), ms(d.verifyNanos, d.verifyPasses)))
+        if ProcessInfo.processInfo.environment["EMONE_RUNNER_STATS"] != nil, let online {
+            print("Emone dflash-costs \(online.summary)")
         }
     }
 

@@ -418,7 +418,7 @@ struct DynamicServingArgumentTests {
 
     @Test func singleModelFlagsAreRefusedWithACatalog() {
         for flags in [
-            ["--model-id", "x"], ["--cpu"], ["--mtp-model", "/d"],
+            ["--model-id", "x"], ["--cpu"], ["--mtp-model", "/d"], ["--drafter", "/d"],
         ] {
             #expect(throws: ServerArgumentError.self) {
                 try parse(["--models-dir", "/models", "--model", "a"] + flags)
@@ -519,5 +519,16 @@ struct DynamicServingArgumentTests {
             thinking: .off, reasoningEffort: nil,
             mtpModelDirectory: URL(fileURLWithPath: "/d"))
         #expect(mtpPlan.slots == 1, "MTP is single-sequence")
+
+        let dflash = try parse([
+            "--model", "/m", "--drafter", "/d", "--max-concurrent-sequences", "8",
+        ])
+        let dflashPlan = ModelSessionPlan.from(
+            arguments: dflash,
+            modelDirectory: URL(fileURLWithPath: "/m"),
+            thinking: .off, reasoningEffort: nil, mtpModelDirectory: nil,
+            drafterDirectory: URL(fileURLWithPath: "/d"))
+        #expect(dflashPlan.slots == 1, "the DFlash drafter is single-sequence")
+        #expect(dflashPlan.drafterDirectory == URL(fileURLWithPath: "/d"))
     }
 }

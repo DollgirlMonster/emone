@@ -483,6 +483,23 @@ struct ServerArgumentTests {
         }
     }
 
+    @Test func parsesTheDrafter() throws {
+        let arguments = try ServerArguments.parse([
+            "--model", "qwen.gturbo", "--drafter", "dflash",
+        ])
+        #expect(arguments.drafter == "dflash")
+        #expect(arguments.sessionSlots == 1)
+        #expect(try ServerArguments.parse(["--model", "qwen.gturbo"]).drafter == nil)
+        for refused in [
+            ["--drafter", ""], ["--drafter", "dflash", "--mtp-model", "qwen-mtp.gturbo"],
+            ["--drafter", "dflash", "--cpu"],
+        ] {
+            #expect(throws: ServerArgumentError.self) {
+                try ServerArguments.parse(["--model", "qwen.gturbo"] + refused)
+            }
+        }
+    }
+
     @Test func parsesBoundedMTPOptions() throws {
         let arguments = try ServerArguments.parse([
             "--model", "qwen.gturbo",

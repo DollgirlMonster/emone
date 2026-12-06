@@ -20,6 +20,16 @@ do {
     exit(2)
 }
 
+// `--drafter`: a verify block is decode's arithmetic only on the verify-rows
+// stages, and the drafter reads the target's features from a GPU prefill.
+// Both switches are read once, at first use, so they are set before anything
+// loads; a value the operator set is kept (and a conflicting one fails the
+// load with its reason).
+if arguments.drafter != nil {
+    setenv("EMONE_VERIFY_ROWS", "1", 0)
+    setenv("EMONE_PREFILL_ANE", "off", 0)
+}
+
 // A launcher parses stdout, so the catalog is the only thing written there;
 // skipped directories go to stderr.
 if arguments.catalogOnly, let directory = arguments.modelsDirectory {
@@ -66,6 +76,9 @@ do {
             thinking: reasoning.thinking,
             reasoningEffort: reasoning.effort,
             mtpModelDirectory: arguments.mtpModel.map {
+                URL(fileURLWithPath: $0).standardizedFileURL
+            },
+            drafterDirectory: arguments.drafter.map {
                 URL(fileURLWithPath: $0).standardizedFileURL
             })
     }
@@ -241,6 +254,7 @@ do {
             && arguments.promptCacheDiskDirectory != nil
         ? " prompt_cache_memory_ttl=\(arguments.promptCacheMemoryTTLSeconds)s" : ""
     let mtp = arguments.mtpModel == nil ? "off" : "on:\(arguments.mtpMemoryMiB)MiB"
+    let dflash = arguments.drafter == nil ? "" : " dflash=on"
     let residencyBanner =
         arguments.managesResidency
         ? " lazy_load=on idle_unload=\(arguments.idleUnloadSeconds > 0 ? "\(arguments.idleUnloadSeconds)s" : "off")"
@@ -257,7 +271,7 @@ do {
         )
     } else {
         print(
-            "EmoneServer \(ServerVersion.current) ready at http://127.0.0.1:\(arguments.port) model=\(facts.modelID) context=\(arguments.maxContext) concurrency=\(concurrency) prefill_chunk=\(facts.prefillChunkTokens)\(facts.expertCacheSlots > 0 ? " expert_slots=\(facts.expertCacheSlots)" : "") prompt_cache=\(facts.promptCacheMode.rawValue) prompt_cache_memory_mib=\(cacheMemoryMiB)\(ttlBanner) prompt_cache_disk=\(diskCache) thinking=\(reasoning.thinking.rawValue) mtp=\(mtp)\(residencyBanner)"
+            "EmoneServer \(ServerVersion.current) ready at http://127.0.0.1:\(arguments.port) model=\(facts.modelID) context=\(arguments.maxContext) concurrency=\(concurrency) prefill_chunk=\(facts.prefillChunkTokens)\(facts.expertCacheSlots > 0 ? " expert_slots=\(facts.expertCacheSlots)" : "") prompt_cache=\(facts.promptCacheMode.rawValue) prompt_cache_memory_mib=\(cacheMemoryMiB)\(ttlBanner) prompt_cache_disk=\(diskCache) thinking=\(reasoning.thinking.rawValue) mtp=\(mtp)\(dflash)\(residencyBanner)"
         )
     }
     WatchdogConfiguration.shared.announce()
