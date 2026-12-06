@@ -296,6 +296,9 @@ public final class DFlashDrafter {
     /// Forgets the context (a new sequence).
     public func reset() { contextCount = 0 }
 
+    /// The most feature rows one context append takes.
+    public var contextRowCapacity: Int { min(rowCapacity, session.featureRowCapacity) }
+
     // MARK: - Encoders
 
     /// Split-K plan for an `m`-row product: about 512 threadgroups, each at

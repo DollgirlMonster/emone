@@ -24,6 +24,7 @@ public enum DFlashRunCommand {
                  [--max-new 256] [--raw] [--thinking on|off] [--chunk <tokens>]
                  [--policy evict|block:<k>] [--cost 1:17,2:25,4:36,8:61,16:109]
                  [--decode-ms 17|auto] [--online-cost] [--max-rows 16]
+                 [--step-aside on|off]
           --policy: evict (default) verifies the prefix with the most expected
           tokens per ms by the drafter's probabilities and --cost, one row being
           a plain decode step at --decode-ms; block:<k> always verifies k rows.
@@ -33,6 +34,10 @@ public enum DFlashRunCommand {
           time (one row: a decode step), with --cost and --decode-ms as the
           prior.
           --max-rows: the most rows a pass verifies (2 ... 16).
+          --step-aside (on by default): when the last 8 drafted passes cost more
+          per token than a plain decode step, decode plainly for a while (16
+          steps, doubling while drafting keeps losing, up to 512), then draft
+          again. Needs a decode time (--decode-ms).
           Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
           times the drafter phase by phase and the verify head apart from its
           picks; EMONE_DFLASH_HEAD=auto|rows|qmm16|qmm|exact and
@@ -60,6 +65,7 @@ public enum DFlashRunCommand {
         var autoDecode = false
         var onlineCost = false
         var maxRows = 16
+        var stepAside = true
     }
 
     static func parse(_ argv: [String]) -> Options? {
@@ -102,6 +108,8 @@ public enum DFlashRunCommand {
                 }
             case "--max-rows":
                 guard let v = Int(value), (2...16).contains(v) else { return nil }; o.maxRows = v
+            case "--step-aside":
+                guard ["on", "off"].contains(value) else { return nil }; o.stepAside = value == "on"
             default: return nil
             }
             index += 2
@@ -278,6 +286,54 @@ public enum DFlashRunCommand {
         return accepted
     }
 
+    /// Stepping aside: when the last `window` drafted passes cost more per
+    /// token than a plain decode step (at long context the drafter and the
+    /// verify cost more and drafts land less often), decode plainly for
+    /// `pause` steps, then draft again. The window after a pause decides
+    /// again: losing doubles the next pause, up to `maxPause`, so a stretch
+    /// where drafting never pays costs one window of passes per pause; a
+    /// full window that wins puts the pause back to `firstPause`. A plain
+    /// step is decode's own, so the tokens are the same either way.
+    struct StepAside {
+        static let window = 8
+        static let firstPause = 16
+        static let maxPause = 512
+        /// The next pause's length.
+        private(set) var pause = firstPause
+        /// Plain steps still to take before drafting again.
+        private(set) var remaining = 0
+        private var tokens: [Int] = []
+        private var millis: [Double] = []
+
+        /// One drafted pass: `count` tokens committed in `ms`, against a
+        /// plain step's `decodeMs` (0: unknown, so never step aside).
+        mutating func record(tokens count: Int, ms: Double, decodeMs: Double) {
+            tokens.append(count)
+            millis.append(ms)
+            if tokens.count > Self.window {
+                tokens.removeFirst()
+                millis.removeFirst()
+            }
+            guard decodeMs > 0, tokens.count == Self.window else { return }
+            let perToken = millis.reduce(0, +) / Double(max(1, tokens.reduce(0, +)))
+            if perToken > decodeMs {
+                remaining = pause
+                pause = min(pause * 2, Self.maxPause)
+                tokens.removeAll()
+                millis.removeAll()
+            } else {
+                pause = Self.firstPause
+            }
+        }
+
+        /// Whether the next step is a plain one, counting it if so.
+        mutating func takeStep() -> Bool {
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+
     struct Tally {
         var plainTokens = 0
         var plainNanos: UInt64 = 0
@@ -293,6 +349,9 @@ public enum DFlashRunCommand {
         var mismatches = 0
         /// Verify blocks refused because they could not run exactly.
         var inexactFallbacks = 0
+        /// Plain decode steps taken while stepping aside (not passes).
+        var asideSteps = 0
+        var asideNanos: UInt64 = 0
 
         mutating func merge(_ o: Tally) {
             plainTokens += o.plainTokens
@@ -308,6 +367,8 @@ public enum DFlashRunCommand {
             decodeNanos += o.decodeNanos
             mismatches += o.mismatches
             inexactFallbacks += o.inexactFallbacks
+            asideSteps += o.asideSteps
+            asideNanos += o.asideNanos
         }
 
         var line: String {
@@ -318,13 +379,15 @@ public enum DFlashRunCommand {
             let p = Double(max(1, passes))
             return "plain_tok_s=\(f2(plainRate))\tspec_tok_s=\(f2(specRate))"
                 + "\tspeedup=\(f2(specRate / max(1e-9, plainRate)))"
-                + "\tpasses=\(passes)\ttau=\(f2(Double(specTokens) / p))"
+                + "\tpasses=\(passes)\ttau=\(f2(Double(specTokens - asideSteps) / p))"
                 + "\tmean_rows=\(f2(Double(rows) / p))"
                 + "\tdecode_steps=\(passes - verifyPasses)"
                 + "\tms_per_pass draft=\(f2(ms(draftNanos) / p))"
                 + " verify=\(f2(ms(verifyNanos) / Double(max(1, verifyPasses))))"
                 + " commit=\(f2(ms(commitNanos) / Double(max(1, verifyPasses))))"
                 + " decode=\(f2(ms(decodeNanos) / Double(max(1, passes - verifyPasses))))"
+                + "\taside_steps=\(asideSteps)"
+                + " aside_ms=\(f2(ms(asideNanos) / Double(max(1, asideSteps))))"
                 + "\tinexact_fallbacks=\(inexactFallbacks)\tmismatched_prompts=\(mismatches)"
         }
     }
@@ -436,6 +499,50 @@ public enum DFlashRunCommand {
     /// One prompt's two runs, plain greedy decode then speculative: the
     /// tally, where (if anywhere) the speculative tokens first differ, the
     /// plain token count and the plain tokens' `tokenHash`.
+    /// Plain greedy decode of `ids` on the server's completion path: the
+    /// tokens, and the decode seconds after the first.
+    static func plainGreedy(
+        _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded
+    ) async throws -> ([Int32], Double) {
+        await loaded.runner.resetSequence(slot: 0)
+        let scratch = try RawCompletionScratch(
+            context: loaded.context, vocab: loaded.vocab, samplingVocab: loaded.samplingVocab,
+            logitSoftcap: loaded.softcap)
+        let config = GenerationConfig(
+            maxNewTokens: o.maxNew, temperature: 0, topK: nil, topP: nil, presencePenalty: 0,
+            minP: 0, repetitionPenalty: 1, seed: 0)
+        var plain: [Int32] = []
+        let result = try await runRawCompletion(
+            producer: loaded.runner, tokenizer: loaded.tokenizer, promptIds: ids, config: config,
+            context: loaded.context, scratch: scratch, prefillConfig: loaded.prefill
+        ) { progress in
+            if case .token(_, let id, _) = progress { plain.append(id) }
+        }
+        return (plain, result.decodeSeconds)
+    }
+
+    /// One plain decode step taken while stepping aside, after `token` at
+    /// `position`. Its features wait in row `pendingContext` for the next
+    /// draft; the rows go to the drafter early only if they fill.
+    static func asideStep(
+        token: Int32, position: Int, runner: RealForwardRunner, drafter: DFlashDrafter,
+        pendingContext: inout Int, tally: inout Tally, online: inout OnlineCost?
+    ) async throws -> Int32 {
+        if pendingContext == drafter.contextRowCapacity {
+            try drafter.appendContext(rows: pendingContext)
+            pendingContext = 0
+        }
+        let started = now()
+        let pick = try await runner.decodeSpeculativeStep(
+            token: token, position: position, featureRow: pendingContext)
+        let nanos = now() - started
+        tally.asideSteps += 1
+        tally.asideNanos += nanos
+        online?.record(rows: 1, ms: ms(nanos))
+        pendingContext += 1
+        return pick
+    }
+
     static func runPrompt(
         _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded,
         drafter: DFlashDrafter, online: inout OnlineCost?
@@ -444,25 +551,12 @@ public enum DFlashRunCommand {
         var tally = Tally()
 
         // 1. Plain greedy decode.
-        await runner.resetSequence(slot: 0)
-        let scratch = try RawCompletionScratch(
-            context: loaded.context, vocab: loaded.vocab, samplingVocab: loaded.samplingVocab,
-            logitSoftcap: loaded.softcap)
-        let config = GenerationConfig(
-            maxNewTokens: o.maxNew, temperature: 0, topK: nil, topP: nil, presencePenalty: 0,
-            minP: 0, repetitionPenalty: 1, seed: 0)
-        var plain: [Int32] = []
-        let plainResult = try await runRawCompletion(
-            producer: runner, tokenizer: loaded.tokenizer, promptIds: ids, config: config,
-            context: loaded.context, scratch: scratch, prefillConfig: loaded.prefill
-        ) { progress in
-            if case .token(_, let id, _) = progress { plain.append(id) }
-        }
+        let (plain, plainSeconds) = try await plainGreedy(ids, options: o, loaded: loaded)
         tally.plainTokens = plain.count
-        tally.plainNanos = UInt64(plainResult.decodeSeconds * 1e9)
+        tally.plainNanos = UInt64(plainSeconds * 1e9)
         var decodeMs = o.decodeMs ?? 0
         if o.autoDecode, !plain.isEmpty {
-            decodeMs = plainResult.decodeSeconds * 1000 / Double(plain.count)
+            decodeMs = plainSeconds * 1000 / Double(plain.count)
             online?.decodeMs = decodeMs
         }
 
@@ -493,8 +587,19 @@ public enum DFlashRunCommand {
         case .block(let k): headRows = k - 1
         case .evict: headRows = o.maxRows - 1
         }
+        var aside = StepAside()
         while !stopped {
+            if o.stepAside, aside.takeStep() {
+                next = try await asideStep(
+                    token: next, position: position, runner: runner, drafter: drafter,
+                    pendingContext: &pendingContext, tally: &tally, online: &online)
+                position += 1
+                emit(next)
+                continue
+            }
             tally.passes += 1
+            // A prompt's first pass carries one-time costs; it doesn't count.
+            let counts = tally.passes > 1
             // Draft, after handing the drafter the positions the last pass kept.
             let t0 = now()
             let top = try drafter.appendAndDraft(
@@ -523,6 +628,11 @@ public enum DFlashRunCommand {
                 let stepNanos = now() - stepStarted
                 tally.decodeNanos += stepNanos
                 online?.record(rows: 1, ms: ms(stepNanos))
+                if counts {
+                    // Against a plain step's time as the cost model has it now.
+                    let plainMs = online?.stepMs(rows: 1) ?? decodeMs
+                    aside.record(tokens: 1, ms: ms(now() - t0), decodeMs: plainMs)
+                }
                 position += 1
                 pendingContext = 1
                 next = pick
@@ -537,6 +647,10 @@ public enum DFlashRunCommand {
             tally.verifyNanos += t2 - t1
             tally.commitNanos += now() - t2
             online?.record(rows: rows, ms: ms(now() - t1))
+            if counts {
+                let plainMs = online?.stepMs(rows: 1) ?? decodeMs
+                aside.record(tokens: accepted + 1, ms: ms(now() - t0), decodeMs: plainMs)
+            }
             position += accepted + 1
             pendingContext = accepted + 1
             next = picks[accepted]

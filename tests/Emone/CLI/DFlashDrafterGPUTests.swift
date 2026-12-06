@@ -546,6 +546,17 @@ import Testing
         #expect(auto?.autoDecode == true)
         #expect(auto?.decodeMs == nil)
         #expect(auto?.onlineCost == true)
+        #expect(auto?.stepAside == true, "stepping aside is on by default")
+        let still = DFlashRunCommand.parse([
+            "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+            "--decode-ms", "17", "--step-aside", "off",
+        ])
+        #expect(still?.stepAside == false)
+        #expect(
+            DFlashRunCommand.parse([
+                "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
+                "--decode-ms", "17", "--step-aside", "yes",
+            ]) == nil)
         #expect(
             DFlashRunCommand.parse([
                 "--model", "m", "--drafter", "d", "--prompts", "p", "--cost", "1:17,16:109",
@@ -620,6 +631,49 @@ import Testing
         online.recordDraft(ms: 5)
         #expect(abs(online.passMs(rows: 4) - 44) < 1e-9)
         #expect(abs(online.passMs(rows: 1) - (4 + (14 * 4 + 18) / 5)) < 1e-9)
+    }
+
+    /// A full window of passes slower per token than a plain step pauses
+    /// drafting; each losing window after a pause doubles the next pause, up
+    /// to the cap; a winning window resets it. No decode time, no pause.
+    @Test func stepsAsideWhileDraftingLoses() {
+        typealias Aside = DFlashRunCommand.StepAside
+        var aside = Aside()
+        func lose(_ passes: Int = Aside.window) {
+            // 2 tokens in 30 ms: 15 ms a token against a 10 ms plain step.
+            for _ in 0..<passes { aside.record(tokens: 2, ms: 30, decodeMs: 10) }
+        }
+        lose(Aside.window - 1)
+        #expect(aside.remaining == 0, "a window not yet full decides nothing")
+        lose(1)
+        #expect(aside.remaining == Aside.firstPause)
+        #expect(aside.pause == 2 * Aside.firstPause)
+        var steps = 0
+        while aside.takeStep() { steps += 1 }
+        #expect(steps == Aside.firstPause)
+        // The window starts afresh after a pause: one more losing pass decides
+        // nothing; a full losing window pauses twice as long.
+        lose(1)
+        #expect(aside.remaining == 0)
+        lose(Aside.window - 1)
+        #expect(aside.remaining == 2 * Aside.firstPause)
+        while aside.takeStep() {}
+        // 4 tokens in 30 ms (7.5 a token) wins: no pause, and the next is short.
+        for _ in 0..<Aside.window { aside.record(tokens: 4, ms: 30, decodeMs: 10) }
+        #expect(aside.remaining == 0)
+        #expect(aside.pause == Aside.firstPause)
+        // Losing for good: the pause grows to the cap and stays there.
+        for _ in 0..<12 {
+            lose()
+            while aside.takeStep() {}
+        }
+        #expect(aside.pause == Aside.maxPause)
+        lose()
+        #expect(aside.remaining == Aside.maxPause)
+        // No decode time to compare against: never.
+        var blind = Aside()
+        for _ in 0..<(3 * Aside.window) { blind.record(tokens: 1, ms: 100, decodeMs: 0) }
+        #expect(blind.remaining == 0)
     }
 
     @Test func findsTheFirstDifference() {

@@ -295,8 +295,10 @@ public final class SpeculativeBlockSession: @unchecked Sendable {
     var verifyingRows = 0
     /// Set while a prefill or verify captures features: row = position - base.
     var captureBase: Int?
-    /// Set while a decode step captures its features into row 0.
+    /// Set while a decode step captures its features, into row
+    /// `decodeFeatureRow`.
     var decodeCapture = false
+    var decodeFeatureRow = 0
     /// Prefill capture command buffers not yet awaited.
     var pendingCaptures: [MTLCommandBuffer] = []
 
@@ -466,7 +468,7 @@ extension RealForwardRunner {
     }
 
     /// The decode hook, at the top of layer `layer`: the residual entering it
-    /// is layer `layer - 1`'s output, captured into feature row 0 on the
+    /// is layer `layer - 1`'s output, captured into the step's feature row on the
     /// layer's own command buffer, ahead of the entry norm that reads it.
     func encodeSpeculativeDecodeCapture(
         commandBuffer: MTLCommandBuffer, layer: Int, hidden: MTLBuffer
@@ -476,8 +478,8 @@ extension RealForwardRunner {
         else { return }
         try session.kernels.encodeCapture(
             commandBuffer, source: hidden, rows: 1, hidden: cfg.hiddenSize,
-            into: session.features, row: 0, rowStride: session.featureWidth,
-            column: slot * cfg.hiddenSize)
+            into: session.features, row: session.decodeFeatureRow,
+            rowStride: session.featureWidth, column: slot * cfg.hiddenSize)
     }
 
     private func awaitSpeculativeCapture(_ session: SpeculativeBlockSession) throws {
@@ -721,14 +723,25 @@ extension RealForwardRunner {
         }
     }
 
-    /// One ordinary decode step that also captures its features into row 0,
-    /// returning the greedy pick after it.
-    public func decodeSpeculativeStep(token: Int32, position: Int) async throws -> Int32 {
+    /// One ordinary decode step that also captures its features into
+    /// `featureRow` (steps taken without drafting fill rows one after
+    /// another for the next draft), returning the greedy pick after it.
+    public func decodeSpeculativeStep(
+        token: Int32, position: Int, featureRow: Int = 0
+    ) async throws -> Int32 {
         guard let session = speculativeBlock else {
             throw SpeculativeBlockError.unsupported("no session")
         }
+        guard (0..<session.featureRowCapacity).contains(featureRow) else {
+            throw SpeculativeBlockError.unsupported(
+                "feature row \(featureRow) exceeds \(session.featureRowCapacity)")
+        }
         session.decodeCapture = true
-        defer { session.decodeCapture = false }
+        session.decodeFeatureRow = featureRow
+        defer {
+            session.decodeCapture = false
+            session.decodeFeatureRow = 0
+        }
         try await produce(token: token, position: position, into: session.rowLogits[0])
         guard let cb = ctx.queue.makeCommandBuffer() else {
             throw ModelError.residentBufferWrapFailed
