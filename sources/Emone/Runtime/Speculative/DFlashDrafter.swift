@@ -29,25 +29,45 @@ public final class DFlashDrafter {
     private let kernels: SpeculativeKernels
     private let device: MTLDevice
 
+    /// 4-bit affine weights `[n, k]` in the target's own format: eight values
+    /// a little-endian word, low nibble first, and a bf16 scale and bias per
+    /// 64 values along K of each row.
+    struct Q4Weight {
+        /// `[n, k / 8]` words.
+        let packed: MTLBuffer
+        /// `[n, k / 64]` bf16 bits each.
+        let scales: MTLBuffer
+        let biases: MTLBuffer
+    }
+
+    /// A projection's weight `[n, k]`: the checkpoint's bf16, which products
+    /// of any height take, and under `WeightFormat.q4` a 4-bit copy made
+    /// from it at load, which products of at most 16 rows take. A projection
+    /// only a block multiplies keeps no bf16 once it has the copy.
+    struct Projection {
+        let bf16: MTLBuffer?
+        let q4: Q4Weight?
+    }
+
     private struct Layer {
         let inputNorm: MTLBuffer
         let postNorm: MTLBuffer
-        let q: MTLBuffer
-        let k: MTLBuffer
-        let v: MTLBuffer
-        let o: MTLBuffer
+        let q: Projection
+        let k: Projection
+        let v: Projection
+        let o: Projection
         let qNorm: MTLBuffer
         let kNorm: MTLBuffer
-        let gate: MTLBuffer
-        let up: MTLBuffer
-        let down: MTLBuffer
+        let gate: Projection
+        let up: Projection
+        let down: Projection
         /// fp16 `[maxContext + block, kvHeads * headDim]`.
         let keys: MTLBuffer
         let values: MTLBuffer
     }
 
     private let layers: [Layer]
-    private let fc: MTLBuffer
+    private let fc: Projection
     private let hiddenNorm: MTLBuffer
     private let finalNorm: MTLBuffer
 
@@ -118,6 +138,46 @@ public final class DFlashDrafter {
     }
     public internal(set) var attentionLayout = AttentionLayout.configured
 
+    /// What the drafter's projections multiply with (`EMONE_DFLASH_WEIGHTS`).
+    public enum WeightFormat: String, Sendable, CaseIterable {
+        /// The checkpoint's bf16 (the default).
+        case bf16
+        /// 4-bit affine, group 64, made from the bf16 at load (the target's
+        /// own format): a quarter of the bytes a pass reads. Drafts can
+        /// differ from bf16's; the output cannot, since the target verifies
+        /// every one.
+        case q4
+
+        /// `EMONE_DFLASH_WEIGHTS`, else `bf16`.
+        public static let configured =
+            Self(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_WEIGHTS"] ?? "")
+            ?? .bf16
+    }
+    public let weightFormat: WeightFormat
+    /// How many of the projections have a 4-bit copy (`fc` and seven a
+    /// layer, where the kernel takes their shapes).
+    public let quantizedProjections: Int
+
+    /// How many vocabulary ids the draft head scores: ids `0 ..< headVocab`
+    /// (`EMONE_DFLASH_HEAD_VOCAB`, rounded down to a multiple of 64; the
+    /// whole head by default). Byte-pair merges number the frequent tokens
+    /// first, so a prefix of the head covers most of what the target emits
+    /// for a fraction of the head's reads and arithmetic; a draft can never
+    /// propose an id past it, so where the target emits one the verify
+    /// rejects that draft. The output is the target's either way.
+    public internal(set) var headVocab: Int
+
+    /// `EMONE_DFLASH_HEAD_VOCAB` for a head of `vocab` ids: a multiple of 64
+    /// in `64 ... vocab`, else the whole head.
+    static func configuredHeadVocab(
+        vocab: Int, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        guard let text = environment["EMONE_DFLASH_HEAD_VOCAB"], let asked = Int(text),
+            asked >= 64, asked < vocab
+        else { return vocab }
+        return asked / 64 * 64
+    }
+
     /// `EMONE_DFLASH_SPLIT=1`: each phase of a pass (context, embed,
     /// attention projections, attention, output projection, MLP, head,
     /// top-1) on its own command buffer, waited on, its GPU time added to
@@ -146,15 +206,17 @@ public final class DFlashDrafter {
     /// the draft picks to ids the tokenizer can decode.
     public init(
         directory: URL, runner: RealForwardRunner, session: SpeculativeBlockSession,
-        maxContext: Int, samplingVocab: Int
+        maxContext: Int, samplingVocab: Int, weights: WeightFormat = .configured
     ) throws {
         let config = try DFlashDrafterConfig.read(directory.appendingPathComponent("config.json"))
         self.config = config
+        self.weightFormat = weights
         self.runner = runner
         self.session = session
         self.kernels = session.kernels
         self.maxContext = maxContext
         self.samplingVocab = min(samplingVocab, runner.cfg.vocabSize)
+        self.headVocab = Self.configuredHeadVocab(vocab: runner.cfg.vocabSize)
         let device = runner.speculativeContext.device
         self.device = device
         guard config.hidden == runner.cfg.hiddenSize else {
@@ -221,9 +283,22 @@ public final class DFlashDrafter {
             made.label = "dflash.\(label)"
             return made
         }
+        /// `[n, k]`, with a 4-bit copy under `q4` where the kernel takes the
+        /// shape; the bf16 kept only for products past 16 rows (`wide`).
+        let q4Runs =
+            session.kernels.gemmQ4Skinny.maxTotalThreadsPerThreadgroup >= Self.skinnyThreads
+        func projection(_ name: String, n: Int, k: Int, wide: Bool) throws -> Projection {
+            let bf16 = try weight(name, n * k)
+            guard weights == .q4, q4Runs, Self.q4Accepts(n: n, k: k) else {
+                return Projection(bf16: bf16, q4: nil)
+            }
+            let q4 = try Self.quantizeQ4(bf16, n: n, k: k, device: device, label: name)
+            return Projection(bf16: wide ? bf16 : nil, q4: q4)
+        }
         let half = MemoryLayout<Float16>.stride
         let cacheRows = maxContext + config.blockSize
-        fc = try weight("fc.weight", h * featureWidth)
+        // `fc`, `k_proj` and `v_proj` also take a prefill span's context rows.
+        fc = try projection("fc.weight", n: h, k: featureWidth, wide: true)
         hiddenNorm = try weight("hidden_norm.weight", h)
         finalNorm = try weight("norm.weight", h)
         layers = try (0..<config.layers).map { l in
@@ -231,18 +306,25 @@ public final class DFlashDrafter {
             return Layer(
                 inputNorm: try weight(p + "input_layernorm.weight", h),
                 postNorm: try weight(p + "post_attention_layernorm.weight", h),
-                q: try weight(p + "self_attn.q_proj.weight", qDim * h),
-                k: try weight(p + "self_attn.k_proj.weight", kvDim * h),
-                v: try weight(p + "self_attn.v_proj.weight", kvDim * h),
-                o: try weight(p + "self_attn.o_proj.weight", h * qDim),
+                q: try projection(p + "self_attn.q_proj.weight", n: qDim, k: h, wide: false),
+                k: try projection(p + "self_attn.k_proj.weight", n: kvDim, k: h, wide: true),
+                v: try projection(p + "self_attn.v_proj.weight", n: kvDim, k: h, wide: true),
+                o: try projection(p + "self_attn.o_proj.weight", n: h, k: qDim, wide: false),
                 qNorm: try weight(p + "self_attn.q_norm.weight", config.headDim),
                 kNorm: try weight(p + "self_attn.k_norm.weight", config.headDim),
-                gate: try weight(p + "mlp.gate_proj.weight", f * h),
-                up: try weight(p + "mlp.up_proj.weight", f * h),
-                down: try weight(p + "mlp.down_proj.weight", h * f),
+                gate: try projection(p + "mlp.gate_proj.weight", n: f, k: h, wide: false),
+                up: try projection(p + "mlp.up_proj.weight", n: f, k: h, wide: false),
+                down: try projection(p + "mlp.down_proj.weight", n: h, k: f, wide: false),
                 keys: try scratch(cacheRows * kvDim * half, "keys\(l)"),
                 values: try scratch(cacheRows * kvDim * half, "values\(l)"))
         }
+        quantizedProjections =
+            (fc.q4 == nil ? 0 : 1)
+            + layers.reduce(0) { total, layer in
+                total
+                    + [layer.q, layer.k, layer.v, layer.o, layer.gate, layer.up, layer.down]
+                    .filter { $0.q4 != nil }.count
+            }
         // A block's rows run the layers; a span of context rows only runs
         // `fc`, `hidden_norm` and the K/V projections.
         let block = config.blockSize
@@ -320,11 +402,23 @@ public final class DFlashDrafter {
         return ((steps + per - 1) / per, per * 32)
     }
 
+    /// `y = x * weight^T (+ y)`: a product of at most 16 rows on the 4-bit
+    /// copy where the projection has one, else on its bf16.
     private func encodeGEMM(
-        _ cb: MTLCommandBuffer, weight: MTLBuffer, x: MTLBuffer, xOffset: Int = 0,
+        _ cb: MTLCommandBuffer, weight projection: Projection, x: MTLBuffer, xOffset: Int = 0,
         xStride: Int, y: MTLBuffer, yOffset: Int = 0, yStride: Int,
         n: Int, k: Int, m: Int, addResidual: Bool = false
     ) throws {
+        if let q4 = projection.q4, m <= 16, xStride % 8 == 0, xOffset % 16 == 0 {
+            try Self.encodeQ4SkinnyGEMM(
+                cb, kernels: kernels, weight: q4, x: x, xOffset: xOffset, xStride: xStride,
+                y: y, yOffset: yOffset, yStride: yStride, n: n, k: k, m: m,
+                addResidual: addResidual)
+            return
+        }
+        guard let weight = projection.bf16 else {
+            throw Failure.shape("a \(m)-row product of \(n) x \(k) has no bf16 weights")
+        }
         if skinny, m <= 16, n % Self.skinnyColumns == 0, k % 32 == 0, xStride % 8 == 0,
             xOffset % 16 == 0,
             kernels.gemmSkinny.maxTotalThreadsPerThreadgroup >= Self.skinnyThreads
@@ -396,6 +490,120 @@ public final class DFlashDrafter {
             MTLSize(width: n / Self.skinnyColumns, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.skinnyThreads, height: 1, depth: 1))
         encoder.releaseEncoder()
+    }
+
+    /// Whether `dflash_gemm_q4_skinny` takes a `[n, k]` weight.
+    static func q4Accepts(n: Int, k: Int) -> Bool {
+        Quantization.groupSize == 64 && n > 0 && n % skinnyColumns == 0 && k > 0 && k % 64 == 0
+    }
+
+    /// A block's product (M <= 16) on `dflash_gemm_q4_skinny`: one
+    /// threadgroup per 32 output columns. Y may be the residual (in place).
+    static func encodeQ4SkinnyGEMM(
+        _ cb: MTLCommandBuffer, kernels: SpeculativeKernels, weight: Q4Weight, x: MTLBuffer,
+        xOffset: Int, xStride: Int, y: MTLBuffer, yOffset: Int, yStride: Int,
+        n: Int, k: Int, m: Int, addResidual: Bool
+    ) throws {
+        precondition(q4Accepts(n: n, k: k) && (1...16).contains(m), "q4 product \(m) x \(n) x \(k)")
+        guard let encoder = cb.timedComputeEncoder() else { throw MetalError.commandEncoderFailed }
+        encoder.setComputePipelineState(kernels.gemmQ4Skinny)
+        encoder.setBuffer(weight.packed, offset: 0, index: 0)
+        encoder.setBuffer(x, offset: xOffset, index: 1)
+        encoder.setBuffer(y, offset: yOffset, index: 2)
+        encoder.setBuffer(y, offset: yOffset, index: 3)
+        var p = (
+            UInt32(n), UInt32(k), UInt32(m), UInt32(xStride), UInt32(yStride),
+            UInt32(addResidual ? 1 : 0)
+        )
+        encoder.setBytes(&p.0, length: 4, index: 4)
+        encoder.setBytes(&p.1, length: 4, index: 5)
+        encoder.setBytes(&p.2, length: 4, index: 6)
+        encoder.setBytes(&p.3, length: 4, index: 7)
+        encoder.setBytes(&p.4, length: 4, index: 8)
+        encoder.setBytes(&p.5, length: 4, index: 9)
+        encoder.setBuffer(weight.scales, offset: 0, index: 10)
+        encoder.setBuffer(weight.biases, offset: 0, index: 11)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: n / Self.skinnyColumns, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: Self.skinnyThreads, height: 1, depth: 1))
+        encoder.releaseEncoder()
+    }
+
+    /// `[n, k]` bf16 weights (`bf16`, shared) as 4-bit affine, each row as
+    /// `Quantization.quantizeInt4Affine` makes one: per group of 64, scale
+    /// `(max - min) / 15` (1 for a constant group) and bias `min`, both
+    /// rounded to bf16, then `q = round((w - bias) / scale)` in `0 ... 15`.
+    static func quantizeQ4(
+        _ bf16: MTLBuffer, n: Int, k: Int, device: MTLDevice, label: String
+    ) throws -> Q4Weight {
+        precondition(q4Accepts(n: n, k: k) && bf16.length >= n * k * 2)
+        let groups = k / Quantization.groupSize
+        func shared(_ bytes: Int, _ suffix: String) throws -> MTLBuffer {
+            guard let made = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                throw MetalError.bufferAllocationFailed("dflash.\(label).\(suffix)")
+            }
+            made.label = "dflash.\(label).\(suffix)"
+            return made
+        }
+        let packed = try shared(n * k / 2, "q4")
+        let scales = try shared(n * groups * 2, "scales")
+        let biases = try shared(n * groups * 2, "biases")
+        quantizeQ4(
+            bits: UnsafePointer(bf16.contents().bindMemory(to: UInt16.self, capacity: n * k)),
+            n: n, k: k,
+            packed: packed.contents().bindMemory(to: UInt32.self, capacity: n * k / 8),
+            scales: scales.contents().bindMemory(to: UInt16.self, capacity: n * groups),
+            biases: biases.contents().bindMemory(to: UInt16.self, capacity: n * groups))
+        return Q4Weight(packed: packed, scales: scales, biases: biases)
+    }
+
+    /// The quantizer on raw memory: `bits` `[n, k]` bf16 into `packed`
+    /// `[n, k / 8]` and `scales` / `biases` `[n, k / 64]`, rows in parallel.
+    static func quantizeQ4(
+        bits: UnsafePointer<UInt16>, n: Int, k: Int, packed: UnsafeMutablePointer<UInt32>,
+        scales: UnsafeMutablePointer<UInt16>, biases: UnsafeMutablePointer<UInt16>
+    ) {
+        let group = Quantization.groupSize
+        let groups = k / group
+        let rowsPerTask = 32
+        // `concurrentPerform` returns only after every iteration has finished,
+        // so the buffers outlive the closure; Swift cannot see that through
+        // the call and unsafe pointers are not `Sendable`, which is what these
+        // bindings record. Each task writes its own rows only.
+        nonisolated(unsafe) let bits = bits
+        nonisolated(unsafe) let packed = packed
+        nonisolated(unsafe) let scales = scales
+        nonisolated(unsafe) let biases = biases
+        DispatchQueue.concurrentPerform(iterations: (n + rowsPerTask - 1) / rowsPerTask) { task in
+            for row in (task * rowsPerTask)..<min(n, (task + 1) * rowsPerTask) {
+                for g in 0..<groups {
+                    let values = bits + row * k + g * group
+                    var low = Float.infinity
+                    var high = -Float.infinity
+                    for i in 0..<group {
+                        let w = Quantization.bf16ToFloat(values[i])
+                        if w < low { low = w }
+                        if w > high { high = w }
+                    }
+                    let scaleBits = Quantization.bf16Bits(high == low ? 1 : (high - low) / 15.0)
+                    let biasBits = Quantization.bf16Bits(low)
+                    scales[row * groups + g] = scaleBits
+                    biases[row * groups + g] = biasBits
+                    let scale = Quantization.bf16ToFloat(scaleBits)
+                    let bias = Quantization.bf16ToFloat(biasBits)
+                    let inverse = scale == 0 ? Float(0) : 1.0 / scale
+                    for word in 0..<(group / 8) {
+                        var packedWord: UInt32 = 0
+                        for j in 0..<8 {
+                            let w = Quantization.bf16ToFloat(values[word * 8 + j])
+                            let q = max(0, min(15, Int(((w - bias) * inverse).rounded())))
+                            packedWord |= UInt32(q) << (4 * j)
+                        }
+                        packed[(row * k + g * group) / 8 + word] = packedWord
+                    }
+                }
+            }
+        }
     }
 
     /// The split-K product: partial tiles per K range, then their in-order
@@ -626,7 +834,8 @@ public final class DFlashDrafter {
             try encodeNorm(
                 cb, x: x, xOffset: rowBytes, weight: finalNorm, y: normed, rows: headRows)
             try runner.encodeLMHeadRows(
-                commandBuffer: cb, x: normed, rows: headRows, logits: blockLogits)
+                commandBuffer: cb, x: normed, rows: headRows, logits: blockLogits,
+                vocab: headVocab)
         }
         try phase("top1", cb) { cb in
             guard let encoder = cb.timedComputeEncoder() else {
@@ -636,7 +845,8 @@ public final class DFlashDrafter {
             encoder.setBuffer(blockLogits, offset: 0, index: 0)
             encoder.setBuffer(topIDs, offset: 0, index: 1)
             encoder.setBuffer(topProbs, offset: 0, index: 2)
-            var p = (UInt32(samplingVocab), UInt32(runner.cfg.vocabSize))
+            // Rows of `headVocab` logits; picks among the decodable ids.
+            var p = (UInt32(min(samplingVocab, headVocab)), UInt32(headVocab))
             encoder.setBytes(&p.0, length: 4, index: 3)
             encoder.setBytes(&p.1, length: 4, index: 4)
             let threads = min(1024, kernels.top1.maxTotalThreadsPerThreadgroup) / 32 * 32

@@ -33,6 +33,7 @@ final class SpeculativeKernels {
     let gemmSplitK: MTLComputePipelineState
     let splitKReduce: MTLComputePipelineState
     let gemmSkinny: MTLComputePipelineState
+    let gemmQ4Skinny: MTLComputePipelineState
     let argmaxTiles: MTLComputePipelineState
     let argmaxRows: MTLComputePipelineState
     /// Ids one `spec_argmax_tiles` threadgroup scans.
@@ -69,6 +70,7 @@ final class SpeculativeKernels {
         gemmSplitK = try make("dflash_gemm_bf16_splitk")
         splitKReduce = try make("dflash_splitk_reduce")
         gemmSkinny = try make("dflash_gemm_bf16_skinny")
+        gemmQ4Skinny = try make("dflash_gemm_q4_skinny")
         argmaxTiles = try make("spec_argmax_tiles")
         argmaxRows = try make("spec_argmax_rows")
         headRows = try (1...Self.headRowsPerPass).map { rows in
@@ -839,10 +841,14 @@ extension RealForwardRunner {
     /// otherwise.
     func encodeLMHeadRows(
         commandBuffer: MTLCommandBuffer, x: MTLBuffer, xOffset: Int = 0, rows: Int,
-        logits: MTLBuffer
+        logits: MTLBuffer, vocab: Int? = nil
     ) throws {
         let lm = try model.lmHead()
         let bits = model.lmHeadWeightBits
+        // The head's rows are the vocabulary in id order, so its first `n`
+        // rows (and their scales) are the logits of ids 0 ..< n.
+        let n = vocab ?? cfg.vocabSize
+        precondition((1...cfg.vocabSize).contains(n), "head width \(n)")
         let mode = speculativeBlock?.draftHeadMode.resolved(rows: rows) ?? .exact
         if mode == .qmm16, bits == 4, let session = speculativeBlock {
             let encoded = try session.encodeDraftHead16(
@@ -850,7 +856,7 @@ extension RealForwardRunner {
                 scales: lm.buffer, scalesOffset: Int(lm.scaleOffset),
                 biases: lm.buffer, biasesOffset: Int(lm.biasOffset),
                 x: x, xOffset: xOffset, rows: rows, logits: logits,
-                n: cfg.vocabSize, k: cfg.hiddenSize)
+                n: n, k: cfg.hiddenSize)
             if encoded { return }
         }
         if mode == .rows, let kernels = speculativeBlock?.kernels,
@@ -861,11 +867,11 @@ extension RealForwardRunner {
                 scales: lm.buffer, scalesOffset: Int(lm.scaleOffset),
                 biases: lm.buffer, biasesOffset: Int(lm.biasOffset),
                 x: x, xOffset: xOffset, rows: rows, logits: logits,
-                n: cfg.vocabSize, k: cfg.hiddenSize)
+                n: n, k: cfg.hiddenSize)
             return
         }
         if mode == .qmm, rows >= 2, let qmm = speculativeBlock?.draftHead,
-            qmm.accepts(bits: bits, n: cfg.vocabSize, k: cfg.hiddenSize)
+            qmm.accepts(bits: bits, n: n, k: cfg.hiddenSize)
         {
             try qmm.encode(
                 commandBuffer: commandBuffer,
@@ -873,7 +879,7 @@ extension RealForwardRunner {
                 scales: lm.buffer, scalesOffset: Int(lm.scaleOffset),
                 biases: lm.buffer, biasesOffset: Int(lm.biasOffset),
                 x: x, xOffset: xOffset, y: logits,
-                t: rows, n: cfg.vocabSize, k: cfg.hiddenSize, bits: bits)
+                t: rows, n: n, k: cfg.hiddenSize, bits: bits)
             return
         }
         try prefillFinalRowHead.encodeHeadRows(
@@ -881,7 +887,7 @@ extension RealForwardRunner {
             weights: lm.buffer, weightsOffset: Int(lm.offset),
             scales: lm.buffer, scalesOffset: Int(lm.scaleOffset),
             biases: lm.buffer, biasesOffset: Int(lm.biasOffset),
-            logits: logits, d: UInt32(cfg.hiddenSize), vocab: UInt32(cfg.vocabSize))
+            logits: logits, d: UInt32(cfg.hiddenSize), vocab: UInt32(n))
     }
 
     /// The Metal context this runner encodes on, for a drafter that shares

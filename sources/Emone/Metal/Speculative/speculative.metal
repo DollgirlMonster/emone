@@ -370,6 +370,184 @@ kernel void dflash_gemm_bf16_skinny(
 }
 
 // ----------------------------------------------------------------------------
+// The skinny product with W in 4-bit affine form (`EMONE_DFLASH_WEIGHTS=q4`),
+// made from the checkpoint's bf16 at load as the target's weights are made:
+// eight values a word, low nibble first, and a bf16 scale and bias per 64
+// values along K of each row, w = q * scale + bias. The layout is
+// dflash_gemm_bf16_skinny's with 64-wide K steps, one quantization group
+// each: a lane loads sixteen consecutive values of one W row (two words) and
+// that group's scale and bias, and the fragments take K as
+//
+//   step s (0 ... 7), fragment column (A) or row (B) 2p + e  ->  k = k0 + 16p + 2s + e
+//
+// so of each X row a lane reads sixteen halves and keeps every other one.
+// K must be a multiple of 64 and N of 32, each row stride of X a multiple of
+// 8 and X 16-byte aligned; rows of X past M read as zero.
+// ----------------------------------------------------------------------------
+kernel void dflash_gemm_q4_skinny(
+    device const uint*   W       [[buffer(0)]],   // [N, K / 8] packed
+    device const half*   X       [[buffer(1)]],   // [M, xStride]
+    device half*         Y       [[buffer(2)]],   // [M, yStride]
+    device const half*   R       [[buffer(3)]],   // residual, [M, yStride]
+    constant uint&       N       [[buffer(4)]],
+    constant uint&       K       [[buffer(5)]],
+    constant uint&       M       [[buffer(6)]],
+    constant uint&       xStride [[buffer(7)]],
+    constant uint&       yStride [[buffer(8)]],
+    constant uint&       addResidual [[buffer(9)]],
+    device const ushort* S       [[buffer(10)]],  // [N, K / 64] bf16 bits
+    device const ushort* B       [[buffer(11)]],  // [N, K / 64] bf16 bits
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float tiles[kSkinnySlices * kSkinnyRows * kSkinnyCols];
+    const uint n0 = tg * kSkinnyCols;
+    // This lane's (row, column) in an 8 x 8 fragment, as in the bf16 kernel.
+    const uint qid = lane / 4u;
+    const uint fm = (qid & 4u) + (lane / 2u) % 4u;
+    const uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+
+    const uint chunks = K / 64u;
+    const uint per = (chunks + kSkinnySlices - 1u) / kSkinnySlices;
+    const uint cBegin = min(chunks, sg * per);
+    const uint cEnd = min(chunks, cBegin + per);
+
+    // A: W row n0 + 8 f + fm, columns 2p + e with p = fn / 2 -> k0 + 8 fn + 2 s + e,
+    // i.e. words (k0 + 8 fn) / 8 and the one after.
+    const uint wordsPerRow = K / 8u;
+    const uint groupsPerRow = K / 64u;
+    device const uint* wRow = W + ulong(n0 + fm) * wordsPerRow + fn;
+    device const ushort* sRow = S + ulong(n0 + fm) * groupsPerRow;
+    device const ushort* bRow = B + ulong(n0 + fm) * groupsPerRow;
+    // B: fragment row fm -> k0 + 8 (fm & ~1) + 2 s + (fm & 1), for X rows
+    // fn + e (first eight rows) and 8 + fn + e (second eight).
+    const uint xk = 8u * (fm & ~1u);
+    const uint xe = fm & 1u;
+    device const half* xRows[2][2];
+    bool xLive[2][2];
+    _Pragma("clang loop unroll(full)")
+    for (uint h = 0; h < 2u; ++h) {
+        _Pragma("clang loop unroll(full)")
+        for (uint e = 0; e < 2u; ++e) {
+            const uint m = 8u * h + fn + e;
+            xLive[h][e] = m < M;
+            xRows[h][e] = X + (xLive[h][e] ? m * xStride : 0u) + xk;
+        }
+    }
+
+    simdgroup_float8x8 acc[kSkinnyFrags][2];
+    _Pragma("clang loop unroll(full)")
+    for (uint f = 0; f < kSkinnyFrags; ++f) {
+        acc[f][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[f][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint2 w[kSkinnyFrags];
+    float scale[kSkinnyFrags];
+    float bias[kSkinnyFrags];
+    if (cBegin < cEnd) {
+        _Pragma("clang loop unroll(full)")
+        for (uint f = 0; f < kSkinnyFrags; ++f) {
+            const ulong row = ulong(8u * f);
+            w[f] = *reinterpret_cast<device const uint2*>(
+                wRow + row * wordsPerRow + cBegin * 8u);
+            scale[f] = as_type<float>(uint(sRow[row * groupsPerRow + cBegin]) << 16);
+            bias[f] = as_type<float>(uint(bRow[row * groupsPerRow + cBegin]) << 16);
+        }
+    }
+    for (uint c = cBegin; c < cEnd; ++c) {
+        const uint k0 = c * 64u;
+        // The next step's weights are in flight while this one multiplies.
+        uint2 wNext[kSkinnyFrags];
+        float scaleNext[kSkinnyFrags];
+        float biasNext[kSkinnyFrags];
+        _Pragma("clang loop unroll(full)")
+        for (uint f = 0; f < kSkinnyFrags; ++f) {
+            const ulong row = ulong(8u * f);
+            const bool more = c + 1u < cEnd;
+            wNext[f] = more
+                ? *reinterpret_cast<device const uint2*>(
+                      wRow + row * wordsPerRow + (c + 1u) * 8u)
+                : uint2(0u);
+            scaleNext[f] = more
+                ? as_type<float>(uint(sRow[row * groupsPerRow + c + 1u]) << 16) : 0.0f;
+            biasNext[f] = more
+                ? as_type<float>(uint(bRow[row * groupsPerRow + c + 1u]) << 16) : 0.0f;
+        }
+        // Of each X row's sixteen values the lane keeps elements xe, 2 + xe,
+        // ..., 14 + xe: element s for step s.
+        float xv[2][2][8];
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2u; ++h) {
+            _Pragma("clang loop unroll(full)")
+            for (uint e = 0; e < 2u; ++e) {
+                _Pragma("clang loop unroll(full)")
+                for (uint q = 0; q < 4u; ++q) {
+                    float4 v = float4(0.0f);
+                    if (xLive[h][e]) {
+                        v = float4(*reinterpret_cast<device const half4*>(
+                            xRows[h][e] + k0 + 4u * q));
+                    }
+                    xv[h][e][2u * q] = xe == 0u ? v.x : v.y;
+                    xv[h][e][2u * q + 1u] = xe == 0u ? v.z : v.w;
+                }
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0; s < 8u; ++s) {
+            simdgroup_float8x8 b[2];
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 2u; ++h) {
+                b[h].thread_elements()[0] = xv[h][0][s];
+                b[h].thread_elements()[1] = xv[h][1][s];
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint f = 0; f < kSkinnyFrags; ++f) {
+                const uint u = s < 4u ? w[f].x : w[f].y;
+                const uint shift = 8u * (s % 4u);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float((u >> shift) & 0xFu) * scale[f] + bias[f];
+                a.thread_elements()[1] = float((u >> (shift + 4u)) & 0xFu) * scale[f] + bias[f];
+                simdgroup_multiply_accumulate(acc[f][0], a, b[0], acc[f][0]);
+                simdgroup_multiply_accumulate(acc[f][1], a, b[1], acc[f][1]);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint f = 0; f < kSkinnyFrags; ++f) {
+            w[f] = wNext[f];
+            scale[f] = scaleNext[f];
+            bias[f] = biasNext[f];
+        }
+    }
+
+    // acc[f][h] holds Y^T: (fm, fn + e) is column n0 + 8 f + fm of row
+    // 8 h + fn + e. Each slice's tile as [row][column], then the sum.
+    threadgroup float* mine = tiles + sg * (kSkinnyRows * kSkinnyCols);
+    _Pragma("clang loop unroll(full)")
+    for (uint f = 0; f < kSkinnyFrags; ++f) {
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2u; ++h) {
+            const uint col = 8u * f + fm;
+            const uint row = 8u * h + fn;
+            mine[row * kSkinnyCols + col] = acc[f][h].thread_elements()[0];
+            mine[(row + 1u) * kSkinnyCols + col] = acc[f][h].thread_elements()[1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < kSkinnyRows * kSkinnyCols; i += kSkinnySlices * 32u) {
+        const uint row = i / kSkinnyCols;
+        if (row >= M) continue;
+        float y = 0.0f;
+        for (uint t = 0; t < kSkinnySlices; ++t) y += tiles[t * (kSkinnyRows * kSkinnyCols) + i];
+        const uint n = n0 + i % kSkinnyCols;
+        if (addResidual != 0u) y += float(R[row * yStride + n]);
+        Y[row * yStride + n] = half(y);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // The drafter's head on several rows at once: Y[r, n] = X[r] . W[n] for the
 // target's 4-bit affine head (eight values a word, low nibble first; a bf16
 // scale and bias per `groupSize` values along K, per output row). Every weight

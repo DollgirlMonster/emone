@@ -35,13 +35,17 @@ public enum DFlashRunCommand {
           prior.
           --max-rows: the most rows a pass verifies (2 ... 16).
           --step-aside (on by default): when the last 8 drafted passes cost more
-          per token than a plain decode step, decode plainly for a while (16
-          steps, doubling while drafting keeps losing, up to 512), then draft
-          again. Needs a decode time (--decode-ms).
+          per token than a plain decode step, or 3 or more already cost two plain
+          steps more than plain decode, decode plainly for a while (16 steps,
+          doubling while drafting keeps losing, up to 512), then draft again,
+          3 passes deciding. EMONE_DFLASH_ASIDE=classic: only a full window of
+          8 decides. Needs a decode time (--decode-ms).
           Needs EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off. EMONE_DFLASH_SPLIT=1
           times the drafter phase by phase and the verify head apart from its
           picks; EMONE_DFLASH_HEAD=auto|rows|qmm16|qmm|exact and
           EMONE_DFLASH_SPLITK=0 pick the draft head and turn split-K off;
+          EMONE_DFLASH_HEAD_VOCAB=<ids> drafts over ids below it only;
+          EMONE_DFLASH_WEIGHTS=q4 runs the drafter's block on 4-bit weights;
           EMONE_DFLASH_PICKS=sampler takes verify picks one sampler pass a row.
         """
 
@@ -269,10 +273,13 @@ public enum DFlashRunCommand {
         let decodeSetting = o.autoDecode ? "auto" : (o.decodeMs.map { f2($0) } ?? "-")
         var header = "# drafter: \(c.layers) layers, hidden \(c.hidden), block \(c.blockSize), "
         header += "target layers \(c.targetLayerIDs); policy \(o.policy), max rows \(o.maxRows); "
-        header += "head \(session.draftHeadMode.rawValue), split-K \(drafter.splitK), "
+        header += "head \(session.draftHeadMode.rawValue) over \(drafter.headVocab) ids, "
+        header += "split-K \(drafter.splitK), weights \(drafter.weightFormat.rawValue) "
+        header += "(\(drafter.quantizedProjections) projections 4-bit), "
         header += "verify picks \(session.verifyPicksMode.rawValue), "
         header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
-        header += "decode-ms \(decodeSetting)"
+        header += "decode-ms \(decodeSetting), "
+        header += "step aside \(o.stepAside ? DFlashStepAside.Rule.configured.rawValue : "off")"
         say(header)
         // A verify block is decode's arithmetic only on the resident expert
         // path, so every routed expert is read in before anything is timed
@@ -315,12 +322,14 @@ public enum DFlashRunCommand {
                 say("# prompt \(index) skipped: \(ids.count) tokens is too long")
                 continue
             }
-            let (tally, firstMismatch, n, plainHash) = try await runPrompt(
+            let (tally, firstMismatch, plain) = try await runPrompt(
                 ids, options: o, loaded: loaded, decoder: decoder)
             total.merge(tally)
             let match = firstMismatch.map { "differ_at=\($0)" } ?? "identical"
-            let hash = String(plainHash, radix: 16)
-            say("\(index)\t\(ids.count)\t\(n)\t\(tally.line)\t\(match)\tplain_fnv=\(hash)")
+            let hash = String(tokenHash(plain), radix: 16)
+            say(
+                "\(index)\t\(ids.count)\t\(plain.count)\t\(tally.line)\t\(match)"
+                    + "\tplain_fnv=\(hash)\t\(idsPast(plain))")
         }
         say("SUMMARY\t" + total.line)
         if let online = decoder.online {
@@ -384,13 +393,21 @@ public enum DFlashRunCommand {
         return (plain, result.decodeSeconds)
     }
 
+    /// How many of `tokens` lie past each draft head width worth trying
+    /// (`EMONE_DFLASH_HEAD_VOCAB`): drafts a head that narrow can never make.
+    static func idsPast(_ tokens: [Int32]) -> String {
+        [32_768, 65_536, 131_072].map { width in
+            "past\(width / 1024)k=\(tokens.filter { Int($0) >= width }.count)"
+        }.joined(separator: " ")
+    }
+
     /// One prompt's two runs, plain greedy decode then speculative: the
-    /// tally, where (if anywhere) the speculative tokens first differ, the
-    /// plain token count and the plain tokens' `tokenHash`.
+    /// tally, where (if anywhere) the speculative tokens first differ, and
+    /// the plain tokens.
     static func runPrompt(
         _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded,
         decoder: DFlashSpeculativeDecoder
-    ) async throws -> (Tally, Int?, Int, UInt64) {
+    ) async throws -> (Tally, Int?, [Int32]) {
         var tally = Tally()
 
         // 1. Plain greedy decode.
@@ -429,6 +446,6 @@ public enum DFlashRunCommand {
         tally.add(decoder.stats.since(before))
         let firstMismatch = firstDifference(out, plain)
         if firstMismatch != nil { tally.mismatches = 1 }
-        return (tally, firstMismatch, plain.count, tokenHash(plain))
+        return (tally, firstMismatch, plain)
     }
 }

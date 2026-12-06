@@ -172,26 +172,54 @@ public struct DFlashOnlineCost: Sendable {
     }
 }
 
-/// Stepping aside: when the last `window` drafted passes cost more per token
-/// than a plain decode step (at long context the drafter and the verify cost
-/// more and drafts land less often), decode plainly for `pause` steps, then
-/// draft again. The window after a pause decides again: losing doubles the
-/// next pause, up to `maxPause`, so a stretch where drafting never pays costs
-/// one window of passes per pause; a full window that wins puts the pause back
-/// to `firstPause`. A plain step is decode's own, so the tokens are the same
-/// either way.
+/// Stepping aside: when recent drafted passes cost more per token than a
+/// plain decode step (at long context the drafter and the verify cost more,
+/// and in free-running text the drafts land less often), decode plainly for
+/// `pause` steps, then draft again. A plain step is decode's own, so the
+/// tokens are the same either way.
+///
+/// What decides, by `Rule`:
+/// - `early` (the default): the last `window` passes losing at all, or as
+///   few as `probe` of them already `earlyExcess` plain steps behind plain
+///   decode; after a pause, the first `probe` passes losing at all.
+/// - `classic` (`EMONE_DFLASH_ASIDE=classic`): only a full window, and a
+///   full window again after every pause.
+///
+/// Each pause that drafting loses again after doubles the next one, up to
+/// `maxPause`, so a stretch where drafting never pays costs a few passes
+/// per pause; a full window that wins puts the pause back to `firstPause`.
 public struct DFlashStepAside: Sendable {
+    public enum Rule: String, Sendable, CaseIterable {
+        case early
+        case classic
+
+        /// `EMONE_DFLASH_ASIDE`, else `early`.
+        public static let configured =
+            Self(rawValue: ProcessInfo.processInfo.environment["EMONE_DFLASH_ASIDE"] ?? "")
+            ?? .early
+    }
+
     public static let window = 8
+    /// Passes that decide early, and after a pause.
+    public static let probe = 3
+    /// How far behind plain decode, in plain steps, `probe` or more passes
+    /// may fall before a window is cut short.
+    public static let earlyExcess = 2.0
     public static let firstPause = 16
     public static let maxPause = 512
+    public let rule: Rule
     /// The next pause's length.
     public private(set) var pause = firstPause
     /// Plain steps still to take before drafting again.
     public private(set) var remaining = 0
+    /// Drafting again after a pause, the probe not yet decided.
+    public private(set) var probing = false
     private var tokens: [Int] = []
     private var millis: [Double] = []
 
-    public init() {}
+    public init(rule: Rule = .configured) {
+        self.rule = rule
+    }
 
     /// One drafted pass: `count` tokens committed in `ms`, against a plain
     /// step's `decodeMs` (0: unknown, so never step aside).
@@ -202,14 +230,37 @@ public struct DFlashStepAside: Sendable {
             tokens.removeFirst()
             millis.removeFirst()
         }
-        guard decodeMs > 0, tokens.count == Self.window else { return }
-        let perToken = millis.reduce(0, +) / Double(max(1, tokens.reduce(0, +)))
-        if perToken > decodeMs {
+        guard decodeMs > 0 else { return }
+        let passes = tokens.count
+        // Milliseconds these passes took beyond what plain decode would have
+        // taken for their tokens.
+        let excess = millis.reduce(0, +) - decodeMs * Double(tokens.reduce(0, +))
+        let full = passes == Self.window
+        let losing: Bool
+        switch rule {
+        case .classic:
+            guard full else { return }
+            losing = excess > 0
+        case .early:
+            if probing {
+                guard passes >= Self.probe else { return }
+                losing = excess > 0
+                if !losing { probing = false }
+            } else if full {
+                losing = excess > 0
+            } else if passes >= Self.probe, excess > Self.earlyExcess * decodeMs {
+                losing = true
+            } else {
+                return
+            }
+        }
+        if losing {
             remaining = pause
             pause = min(pause * 2, Self.maxPause)
             tokens.removeAll()
             millis.removeAll()
-        } else {
+            probing = rule == .early
+        } else if full {
             pause = Self.firstPause
         }
     }

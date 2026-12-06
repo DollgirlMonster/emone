@@ -39,11 +39,14 @@ extension ServerModelSession {
         await runner.warmResidentExpertsWhileIdle()
         let ready = try await runner.speculativeVerifyReady(rows: 2)
         let warmSeconds = String(format: "%.1f", Date().timeIntervalSince(started))
-        print(
-            "Emone dflash drafter=\(directory.lastPathComponent) layers=\(config.layers) "
-                + "block=\(config.blockSize) context=\(drafter.maxContext) "
-                + "warm_experts=\(runner.totalResidentWarmedExperts &- warmedBefore) "
-                + "warm_s=\(warmSeconds) resident=\(ready ? "yes" : "no")")
+        var line = "Emone dflash drafter=\(directory.lastPathComponent) layers=\(config.layers) "
+        line += "block=\(config.blockSize) context=\(drafter.maxContext) "
+        line += "weights=\(drafter.weightFormat.rawValue) "
+        line += "q4_projections=\(drafter.quantizedProjections) head_vocab=\(drafter.headVocab) "
+        line += "aside=\(DFlashStepAside.Rule.configured.rawValue) "
+        line += "warm_experts=\(runner.totalResidentWarmedExperts &- warmedBefore) "
+        line += "warm_s=\(warmSeconds) resident=\(ready ? "yes" : "no")"
+        print(line)
         if !ready {
             FileHandle.standardError.write(
                 Data(

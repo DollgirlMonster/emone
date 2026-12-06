@@ -17,18 +17,21 @@ import Testing
     /// layout.
     enum Variant: String, CaseIterable, Sendable {
         case rowsSplit, qmm16Split, qmmWhole, exactSplit, qmm16Skinny, qmm16PerHead, qmm16Group2
+        /// 4-bit projections, on weights the 4-bit format holds exactly.
+        case qmm16Q4
 
         var head: SpeculativeBlockSession.DraftHeadMode {
             switch self {
             case .rowsSplit: .rows
-            case .qmm16Split, .qmm16Skinny, .qmm16PerHead, .qmm16Group2: .qmm16
+            case .qmm16Split, .qmm16Skinny, .qmm16PerHead, .qmm16Group2, .qmm16Q4: .qmm16
             case .qmmWhole: .qmm
             case .exactSplit: .exact
             }
         }
 
         var splitK: Bool { self != .qmmWhole }
-        var skinny: Bool { self == .qmm16Skinny }
+        var skinny: Bool { self == .qmm16Skinny || self == .qmm16Q4 }
+        var weights: DFlashDrafter.WeightFormat { self == .qmm16Q4 ? .q4 : .bf16 }
         var attention: DFlashDrafter.AttentionLayout {
             switch self {
             case .qmm16PerHead: .head
@@ -44,7 +47,10 @@ import Testing
 
     /// Weights on a 1/1024 grid within +-0.125 and norm weights on a 1/128
     /// grid near 1: exact in bf16, so the GPU's bf16 copy is the CPU's fp32.
-    static func drafterDirectory(layerTypes: [String]) throws -> URL {
+    /// `q4Exact`: each run of 64 weights along a row is instead 16 levels
+    /// from its lowest, a power-of-two step apart, with both ends present,
+    /// so the 4-bit copy holds them exactly too.
+    static func drafterDirectory(layerTypes: [String], q4Exact: Bool = false) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dflash-gpu-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -91,8 +97,27 @@ import Testing
         for (name, shape) in shapes {
             let count = shape.reduce(1, *)
             let isNorm = name.hasSuffix("norm.weight")
-            let values: [Float] = (0..<count).map { _ in
+            var values: [Float] = (0..<count).map { _ in
                 isNorm ? 1 + Float(next(16)) / 128 : Float(next(128)) / 1024
+            }
+            if q4Exact, !isNorm {
+                let k = shape.last ?? count
+                var low: Float = 0
+                var step: Float = 0
+                for i in 0..<count {
+                    let column = i % k
+                    if column % 64 == 0 {
+                        low = Float(next(48)) / 1024
+                        step = Float(1 + abs(next(1))) / 1024
+                    }
+                    let level: Int
+                    switch column % 64 {
+                    case 0: level = 0
+                    case 1: level = 15
+                    default: level = min(15, next(8) + 8)
+                    }
+                    values[i] = low + Float(level) * step
+                }
             }
             header[name] = [
                 "dtype": "F32", "shape": shape,
@@ -221,6 +246,63 @@ import Testing
         #expect(worst <= 0.01 * scale, "worst difference \(worst) against logits up to \(scale)")
     }
 
+    /// A head over the first ids only (`EMONE_DFLASH_HEAD_VOCAB`): each
+    /// head's logits for those ids are its full-width logits' first columns,
+    /// bit for bit, in rows `vocab` wide.
+    @Test(arguments: [SpeculativeBlockSession.DraftHeadMode.rows, .qmm16, .exact])
+    func narrowHeadIsTheFullHeadsPrefix(mode: SpeculativeBlockSession.DraftHeadMode) throws {
+        let (toy, ctx, runner, session) = try Self.toySession(maxRows: 4)
+        defer { try? FileManager.default.removeItem(at: toy) }
+        session.draftHeadMode = mode
+        let vocab = runner.cfg.vocabSize
+        let narrow = vocab / 2
+        let h = runner.cfg.hiddenSize
+        let rows = 5
+        let values = (0..<(rows * h)).map { Float16(cos(Float($0) * 0.43) * 1.5) }
+        let x = try #require(
+            values.withUnsafeBytes { raw in
+                raw.baseAddress.flatMap {
+                    ctx.device.makeBuffer(
+                        bytes: $0, length: raw.count, options: .storageModeShared)
+                }
+            })
+        func logits(_ width: Int?) throws -> [UInt16] {
+            let n = width ?? vocab
+            let out = try #require(
+                ctx.device.makeBuffer(
+                    length: rows * n * MemoryLayout<Float16>.stride, options: .storageModeShared))
+            let cb = try #require(ctx.queue.makeCommandBuffer())
+            try runner.encodeLMHeadRows(
+                commandBuffer: cb, x: x, rows: rows, logits: out, vocab: width)
+            cb.commitEncoded()
+            cb.waitUntilCompleted()
+            #expect(cb.error == nil)
+            let base = out.contents().bindMemory(to: UInt16.self, capacity: rows * n)
+            return Array(UnsafeBufferPointer(start: base, count: rows * n))
+        }
+        let full = try logits(nil)
+        let prefix = try logits(narrow)
+        for r in 0..<rows {
+            #expect(
+                Array(prefix[(r * narrow)..<((r + 1) * narrow)])
+                    == Array(full[(r * vocab)..<(r * vocab + narrow)]), "row \(r)")
+        }
+    }
+
+    @Test func readsTheDraftHeadWidth() {
+        func width(_ text: String?) -> Int {
+            DFlashDrafter.configuredHeadVocab(
+                vocab: 248_320, environment: text.map { ["EMONE_DFLASH_HEAD_VOCAB": $0] } ?? [:])
+        }
+        #expect(width(nil) == 248_320)
+        #expect(width("32768") == 32_768)
+        #expect(width("40000") == 39_936)
+        #expect(width("248320") == 248_320)
+        #expect(width("999999") == 248_320)
+        #expect(width("32") == 248_320)
+        #expect(width("lots") == 248_320)
+    }
+
     /// The skinny product against a double-precision reference: K long
     /// enough that every slice walks several steps (and an uneven split),
     /// rows short of 16, and the residual added in place. Weights and inputs
@@ -260,6 +342,122 @@ import Testing
             for c in 0..<n {
                 var sum = residual ? Double(start[r * n + c]) : 0
                 for i in 0..<k { sum += Double(inputs[r * k + i]) * Double(weights[c * k + i]) }
+                worst = max(worst, abs(Double(out[r * n + c]) - sum))
+                largest = max(largest, abs(sum))
+            }
+        }
+        #expect(largest > 0.5)
+        // fp16 output: half an ulp of the largest value, with room for fp32 sums.
+        #expect(worst <= largest / 1024 + 1e-3, "worst \(worst) against values up to \(largest)")
+    }
+
+    /// The drafter's load-time quantizer makes the fixture quantizer's rows
+    /// bit for bit: packed nibbles, scales and biases, over groups that are
+    /// spread out, narrow, constant and all negative.
+    @Test func quantizesAsTheFixtureQuantizerDoes() {
+        let n = 3
+        let k = 256
+        var state: UInt64 = 0xC0FFEE
+        func random() -> Float {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(Int((state >> 33) % 2001) - 1000) / 997
+        }
+        var values = (0..<(n * k)).map { _ in random() }
+        for i in 64..<128 { values[i] = values[i] * 1e-3 + 0.25 }  // narrow
+        for i in 128..<192 { values[i] = -0.375 }  // constant
+        for i in 192..<256 { values[i] = -abs(values[i]) - 2 }  // all negative
+        let bits = values.map { Quantization.bf16Bits($0) }
+        let groups = k / Quantization.groupSize
+        let source = UnsafeMutablePointer<UInt16>.allocate(capacity: n * k)
+        let packedWords = UnsafeMutablePointer<UInt32>.allocate(capacity: n * k / 8)
+        let scaleBits = UnsafeMutablePointer<UInt16>.allocate(capacity: n * groups)
+        let biasBits = UnsafeMutablePointer<UInt16>.allocate(capacity: n * groups)
+        defer {
+            source.deallocate()
+            packedWords.deallocate()
+            scaleBits.deallocate()
+            biasBits.deallocate()
+        }
+        source.initialize(from: bits, count: n * k)
+        packedWords.initialize(repeating: 0, count: n * k / 8)
+        scaleBits.initialize(repeating: 0, count: n * groups)
+        biasBits.initialize(repeating: 0, count: n * groups)
+        DFlashDrafter.quantizeQ4(
+            bits: source, n: n, k: k, packed: packedWords, scales: scaleBits, biases: biasBits)
+        let packed = Array(UnsafeBufferPointer(start: packedWords, count: n * k / 8))
+        let scales = Array(UnsafeBufferPointer(start: scaleBits, count: n * groups))
+        let biases = Array(UnsafeBufferPointer(start: biasBits, count: n * groups))
+        for row in 0..<n {
+            let floats = bits[(row * k)..<((row + 1) * k)].map { Quantization.bf16ToFloat($0) }
+            let reference = Quantization.quantizeInt4Affine(floats)
+            let words = packed[(row * k / 8)..<((row + 1) * k / 8)]
+            let bytes = words.flatMap { word in (0..<4).map { UInt8((word >> (8 * $0)) & 0xFF) } }
+            #expect(bytes == reference.packed, "row \(row) packed")
+            #expect(Array(scales[(row * groups)..<((row + 1) * groups)]) == reference.scales)
+            #expect(Array(biases[(row * groups)..<((row + 1) * groups)]) == reference.biases)
+        }
+    }
+
+    /// The 4-bit skinny product against a double-precision reference on the
+    /// dequantized weights: K long enough that every slice walks several
+    /// steps, an uneven split that leaves slices empty, one group, rows short
+    /// of 16, and the residual added in place.
+    @Test(
+        arguments: [(64, 2_048, 16, false), (96, 1_088, 5, true), (32, 64, 1, true)])
+    func q4SkinnyGEMMMatchesTheReference(n: Int, k: Int, m: Int, residual: Bool) throws {
+        let ctx = try MetalContext()
+        let device = ctx.device
+        let kernels = try SpeculativeKernels(device: device)
+        let weights = (0..<(n * k)).map { Float((($0 * 37 + 11) % 257) - 128) / 1024 }
+        let inputs = (0..<(m * k)).map { Float((($0 * 53 + 5) % 129) - 64) / 64 }
+        let start = (0..<(m * n)).map { Float((($0 * 29 + 3) % 33) - 16) / 8 }
+        func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+            try #require(
+                values.withUnsafeBytes { raw in
+                    raw.baseAddress.flatMap {
+                        device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared)
+                    }
+                })
+        }
+        let bf16 = try buffer(weights.map { UInt16($0.bitPattern >> 16) })
+        #expect(DFlashDrafter.q4Accepts(n: n, k: k))
+        let q4 = try DFlashDrafter.quantizeQ4(bf16, n: n, k: k, device: device, label: "test")
+        let x = try buffer(inputs.map { Float16($0) })
+        let y = try buffer(start.map { Float16($0) })
+        let cb = try #require(ctx.queue.makeCommandBuffer())
+        try DFlashDrafter.encodeQ4SkinnyGEMM(
+            cb, kernels: kernels, weight: q4, x: x, xOffset: 0, xStride: k, y: y, yOffset: 0,
+            yStride: n, n: n, k: k, m: m, addResidual: residual)
+        cb.commitEncoded()
+        cb.waitUntilCompleted()
+        #expect(cb.error == nil)
+        // The weights the kernel multiplies: q * scale + bias per group.
+        let groups = k / Quantization.groupSize
+        let words = q4.packed.contents().bindMemory(to: UInt32.self, capacity: n * k / 8)
+        let scales = q4.scales.contents().bindMemory(to: UInt16.self, capacity: n * groups)
+        let biases = q4.biases.contents().bindMemory(to: UInt16.self, capacity: n * groups)
+        var dequantized = [Double](repeating: 0, count: n * k)
+        var quantizationError = 0.0
+        for c in 0..<n {
+            for i in 0..<k {
+                let q = (words[(c * k + i) / 8] >> (4 * UInt32(i % 8))) & 0xF
+                let g = c * groups + i / Quantization.groupSize
+                let w =
+                    Double(q) * Double(Quantization.bf16ToFloat(scales[g]))
+                    + Double(Quantization.bf16ToFloat(biases[g]))
+                dequantized[c * k + i] = w
+                quantizationError = max(quantizationError, abs(w - Double(weights[c * k + i])))
+            }
+        }
+        // Half a step of the widest group (0.25 / 15) at most.
+        #expect(quantizationError <= 0.25 / 30 + 1e-6, "quantization error \(quantizationError)")
+        let out = y.contents().bindMemory(to: Float16.self, capacity: m * n)
+        var worst = 0.0
+        var largest = 0.0
+        for r in 0..<m {
+            for c in 0..<n {
+                var sum = residual ? Double(start[r * n + c]) : 0
+                for i in 0..<k { sum += Double(inputs[r * k + i]) * dequantized[c * k + i] }
                 worst = max(worst, abs(Double(out[r * n + c]) - sum))
                 largest = max(largest, abs(sum))
             }
@@ -459,7 +657,8 @@ import Testing
         ], Variant.allCases)
     func gpuDrafterMatchesTheCPUReference(layerTypes: [String], variant: Variant) throws {
         let toy = try QwenToySynthetic.write(weightBits: 4)
-        let drafterDir = try Self.drafterDirectory(layerTypes: layerTypes)
+        let drafterDir = try Self.drafterDirectory(
+            layerTypes: layerTypes, q4Exact: variant.weights == .q4)
         defer {
             try? FileManager.default.removeItem(at: toy)
             try? FileManager.default.removeItem(at: drafterDir)
@@ -479,7 +678,9 @@ import Testing
         session.draftHeadMode = variant.head
         let gpu = try DFlashDrafter(
             directory: drafterDir, runner: runner, session: session, maxContext: 64,
-            samplingVocab: vocab)
+            samplingVocab: vocab, weights: variant.weights)
+        // `fc` and every layer's projections but `down_proj` (K = 96).
+        #expect(gpu.quantizedProjections == (variant.weights == .q4 ? 1 + 6 * layerTypes.count : 0))
         // The toy's widths are a few K steps: let every product split.
         gpu.splitK = variant.splitK
         gpu.splitKMinSteps = 1
@@ -633,12 +834,13 @@ import Testing
         #expect(abs(online.passMs(rows: 1) - (4 + (14 * 4 + 18) / 5)) < 1e-9)
     }
 
-    /// A full window of passes slower per token than a plain step pauses
-    /// drafting; each losing window after a pause doubles the next pause, up
-    /// to the cap; a winning window resets it. No decode time, no pause.
+    /// The classic rule: a full window of passes slower per token than a
+    /// plain step pauses drafting; each losing window after a pause doubles
+    /// the next pause, up to the cap; a winning window resets it. No decode
+    /// time, no pause.
     @Test func stepsAsideWhileDraftingLoses() {
         typealias Aside = DFlashRunCommand.StepAside
-        var aside = Aside()
+        var aside = Aside(rule: .classic)
         func lose(_ passes: Int = Aside.window) {
             // 2 tokens in 30 ms: 15 ms a token against a 10 ms plain step.
             for _ in 0..<passes { aside.record(tokens: 2, ms: 30, decodeMs: 10) }
@@ -671,7 +873,55 @@ import Testing
         lose()
         #expect(aside.remaining == Aside.maxPause)
         // No decode time to compare against: never.
-        var blind = Aside()
+        var blind = Aside(rule: .classic)
+        for _ in 0..<(3 * Aside.window) { blind.record(tokens: 1, ms: 100, decodeMs: 0) }
+        #expect(blind.remaining == 0)
+    }
+
+    /// The early rule: a few passes far behind plain decode pause drafting
+    /// without waiting for a full window, one a little behind still waits for
+    /// it, and after a pause a short probe decides; a probe that wins goes
+    /// back to drafting with the pause kept, until a full window wins.
+    @Test func stepsAsideEarlyWhereDraftingLosesBadly() {
+        typealias Aside = DFlashRunCommand.StepAside
+        func record(_ aside: inout Aside, passes: Int, tokens: Int, ms: Double) {
+            for _ in 0..<passes { aside.record(tokens: tokens, ms: ms, decodeMs: 10) }
+        }
+        // 2 tokens in 30 ms: each pass a plain step (10 ms) behind.
+        var aside = Aside(rule: .early)
+        record(&aside, passes: Aside.probe - 1, tokens: 2, ms: 30)
+        #expect(aside.remaining == 0, "two steps behind is not past the margin")
+        record(&aside, passes: 1, tokens: 2, ms: 30)
+        #expect(aside.remaining == Aside.firstPause)
+        #expect(aside.pause == 2 * Aside.firstPause)
+        #expect(aside.probing)
+        while aside.takeStep() {}
+        // After the pause the probe decides on any loss at all.
+        record(&aside, passes: Aside.probe - 1, tokens: 2, ms: 21)
+        #expect(aside.remaining == 0)
+        record(&aside, passes: 1, tokens: 2, ms: 21)
+        #expect(aside.remaining == 2 * Aside.firstPause)
+        #expect(aside.pause == 4 * Aside.firstPause)
+        while aside.takeStep() {}
+        // A winning probe (4 tokens in 30 ms) drafts on, the pause kept ...
+        record(&aside, passes: Aside.probe, tokens: 4, ms: 30)
+        #expect(aside.remaining == 0)
+        #expect(!aside.probing)
+        #expect(aside.pause == 4 * Aside.firstPause)
+        // ... until a full window wins.
+        record(&aside, passes: Aside.window - Aside.probe, tokens: 4, ms: 30)
+        #expect(aside.remaining == 0)
+        #expect(aside.pause == Aside.firstPause)
+
+        // A pass 1 ms behind: only a full window decides.
+        var mild = Aside(rule: .early)
+        record(&mild, passes: Aside.window - 1, tokens: 2, ms: 21)
+        #expect(mild.remaining == 0)
+        record(&mild, passes: 1, tokens: 2, ms: 21)
+        #expect(mild.remaining == Aside.firstPause)
+
+        // No decode time to compare against: never.
+        var blind = Aside(rule: .early)
         for _ in 0..<(3 * Aside.window) { blind.record(tokens: 1, ms: 100, decodeMs: 0) }
         #expect(blind.remaining == 0)
     }
