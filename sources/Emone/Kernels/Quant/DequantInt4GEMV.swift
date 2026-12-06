@@ -47,12 +47,18 @@ final class DequantInt4GEMV {
         var shape: Shape?
         var rows: Int
         var inputs: Int
+        /// `dequant_int4_gemv_kx_simd` (inputs streamed) instead of `kr`.
+        var streamed = false
     }
     private let context: MetalContext
     private let foldedShapes: Set<Shape>
     /// The caller's `additionalShapes`, the ones `prepareSharedRowsKR` makes.
     private let callerShapes: [Shape]
     private var krPipelines: [KRKey: MTLComputePipelineState] = [:]
+    /// `streamFromDefault` and `streamRowsDefault` for this instance (tests
+    /// set them).
+    var streamFrom: Int? = DequantInt4GEMV.streamFromDefault
+    var streamRows: Int? = DequantInt4GEMV.streamRowsDefault
     private let krLock = NSLock()
     /// Inputs per weight read (`kInt4RowsBlock` in dequant_int4.metal).
     static let sharedRowsBlock = 8
@@ -100,6 +106,30 @@ final class DequantInt4GEMV {
     /// count checked in every input loop) made the kernel 1.7 to 3 times
     /// slower at two inputs and up, so the remainder keeps its own dispatch.
     static let krBlock = 4
+
+    /// The most inputs `dequant_int4_gemv_kx_simd` takes in one block
+    /// (`kInt4KXInputsMax`): a verify pass's every row.
+    static let kxBlock = 16
+
+    /// `EMONE_VERIFY_ROWS_STREAM=<n>` (n >= 2): a `kr` call of n to `kxBlock`
+    /// inputs runs as one `dequant_int4_gemv_kx_simd` dispatch over all of
+    /// them, each weight row read once, instead of blocks of `krBlock` that
+    /// read it once per block. Unset: off. The same bits either way.
+    static let streamFromDefault: Int? =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_STREAM"]
+        .flatMap { Int($0) }.map { max(2, $0) }
+    /// `EMONE_VERIFY_ROWS_STREAM_K=<k>` (1 ... 4): rows per simdgroup of the
+    /// streamed kernel; unset, the `kr` rule's.
+    static let streamRowsDefault: Int? =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_STREAM_K"]
+        .flatMap { Int($0) }.flatMap { (1...4).contains($0) ? $0 : nil }
+
+    /// Whether `count` inputs take one streamed dispatch, streaming from
+    /// `from` inputs.
+    static func streams(count: Int, from: Int?) -> Bool {
+        guard let from, from <= kxBlock else { return false }
+        return (from...kxBlock).contains(count)
+    }
 
     /// The `kr` kernel with two rows per simdgroup on projections of at
     /// least 2048 rows and one below. Measured (M1 Max, 3935c43, every output
@@ -232,6 +262,19 @@ final class DequantInt4GEMV {
             }
             for rows in [1, 2] {
                 _ = try krPipeline(shape: nil, rows: rows, inputs: inputs)
+            }
+        }
+        // And the streamed ones under EMONE_VERIFY_ROWS_STREAM.
+        for inputs in 2...Self.kxBlock where Self.streams(count: inputs, from: streamFrom) {
+            for shape in callerShapes {
+                if let rows = Self.sharedRowsKernel(m: shape.m, n: shape.n).krRows {
+                    _ = try krPipeline(
+                        m: shape.m, n: shape.n, rows: streamRows ?? rows,
+                        inputs: inputs, streamed: true)
+                }
+            }
+            for rows in streamRows.map({ [$0] }) ?? [1, 2] {
+                _ = try krPipeline(shape: nil, rows: rows, inputs: inputs, streamed: true)
             }
         }
     }
@@ -405,8 +448,9 @@ final class DequantInt4GEMV {
 
     /// `encodeSharedRows` on `dequant_int4_gemv_kr_simd`: the inputs in
     /// blocks of `krBlock`, then the remainder as one smaller block, each
-    /// dispatch on the pipeline sized to its block. The caller has checked
-    /// the layout.
+    /// dispatch on the pipeline sized to its block; or, when `streams`, all
+    /// of them as one block of `dequant_int4_gemv_kx_simd`. The caller has
+    /// checked the layout.
     private func encodeSharedRowsKR(
         commandBuffer: MTLCommandBuffer,
         weights: MTLBuffer, weightsOffset: Int,
@@ -416,12 +460,15 @@ final class DequantInt4GEMV {
         m: UInt32, n: UInt32, rowsPerSimd: Int
     ) throws {
         let half = MemoryLayout<Float16>.stride
-        let block = Self.krBlock
+        let streamed = Self.streams(count: rows.count, from: streamFrom)
+        let block = streamed ? rows.count : Self.krBlock
+        let k = streamed ? (streamRows ?? rowsPerSimd) : rowsPerSimd
         let remainder = rows.count % block
         let runs = [(rows.count / block, block), (remainder > 0 ? 1 : 0, remainder)]
         var done = 0
         for (blocks, inputs) in runs where blocks > 0 {
-            let pipeline = try krPipeline(m: m, n: n, rows: rowsPerSimd, inputs: inputs)
+            let pipeline = try krPipeline(
+                m: m, n: n, rows: k, inputs: inputs, streamed: streamed)
             guard let encoder = commandBuffer.timedComputeEncoder() else {
                 throw MetalError.commandEncoderFailed
             }
@@ -440,7 +487,7 @@ final class DequantInt4GEMV {
             encoder.setBytes(&params.2, length: 4, index: 7)
             encoder.setBytes(&params.3, length: 4, index: 8)
             encoder.setBytes(&params.4, length: 4, index: 9)
-            let outputRows = Self.rowsPerThreadgroup * rowsPerSimd
+            let outputRows = Self.rowsPerThreadgroup * k
             encoder.dispatchThreadgroups(
                 MTLSize(
                     width: (Int(m) + outputRows - 1) / outputRows,
@@ -456,18 +503,19 @@ final class DequantInt4GEMV {
     /// shapes, else the generic one), rows per simdgroup and inputs per
     /// dispatch, made once.
     private func krPipeline(
-        m: UInt32, n: UInt32, rows: Int, inputs: Int
+        m: UInt32, n: UInt32, rows: Int, inputs: Int, streamed: Bool = false
     ) throws -> MTLComputePipelineState {
         let shape = Shape(m: m, n: n)
         return try krPipeline(
-            shape: foldedShapes.contains(shape) ? shape : nil, rows: rows, inputs: inputs)
+            shape: foldedShapes.contains(shape) ? shape : nil, rows: rows, inputs: inputs,
+            streamed: streamed)
     }
 
-    /// `shape` nil: the generic pipeline.
+    /// `shape` nil: the generic pipeline. `streamed`: the `kx` kernel.
     private func krPipeline(
-        shape: Shape?, rows: Int, inputs: Int
+        shape: Shape?, rows: Int, inputs: Int, streamed: Bool = false
     ) throws -> MTLComputePipelineState {
-        let key = KRKey(shape: shape, rows: rows, inputs: inputs)
+        let key = KRKey(shape: shape, rows: rows, inputs: inputs, streamed: streamed)
         krLock.lock()
         defer { krLock.unlock() }
         if let made = krPipelines[key] { return made }
@@ -483,8 +531,8 @@ final class DequantInt4GEMV {
             ]
         }
         let made = try context.pipeline(
-            "dequant_int4_gemv_kr_simd", constants: constants,
-            maxTotalThreadsPerThreadgroup: 512)
+            streamed ? "dequant_int4_gemv_kx_simd" : "dequant_int4_gemv_kr_simd",
+            constants: constants, maxTotalThreadsPerThreadgroup: 512)
         krPipelines[key] = made
         return made
     }

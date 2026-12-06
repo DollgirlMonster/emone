@@ -2,13 +2,14 @@
 //  HeadRowsBench.swift
 //  EmoneBench
 //
-//  The 4-bit GEMV over 1 to 8 inputs at the LM head's and the dense
+//  The 4-bit GEMV over 1 to 16 inputs at the LM head's and the dense
 //  projections' shapes, the ways the runtime can run it: decode's one-input
 //  GEMV (one dispatch per input), and the verify block's shared-rows kernels
 //  (one and four output rows per simdgroup, the `kr` kernel with K rows per
-//  simdgroup and all the inputs in one block, and `auto`, the runtime's
-//  default: `kr` with two rows per simdgroup from 2048 rows up, else one, in
-//  blocks of four inputs and a smaller remainder block), all
+//  simdgroup and all the inputs in one block, up to eight; `auto`, the
+//  runtime's default: `kr` with two rows per simdgroup from 2048 rows up,
+//  else one, in blocks of four inputs and a smaller remainder block; and the
+//  `kx` kernel, inputs streamed, every input in one block up to sixteen), all
 //  constant-folded at the shape. Every output is compared bit for bit with
 //  the one-input GEMV, which is what decode runs. The GPU is kept busy for a
 //  moment before each shape so its clock has ramped, and each time is the
@@ -34,14 +35,27 @@ private struct GEMVRowsVariant {
         /// smaller block in a second dispatch (pipelines keyed by block
         /// size), as `DequantInt4GEMV.encodeSharedRows` runs it.
         case krBlocks(rowsPerSimd: Int, block: Int)
+        /// `dequant_int4_gemv_kx_simd` (inputs streamed) with this many rows
+        /// per simdgroup, every input in one block.
+        case kx(rowsPerSimd: Int)
     }
     let name: String
     let kind: Kind
     let pipelines: [Int: PSO]
+
+    /// Whether this variant runs `inputs` inputs: the one-input GEMV and the
+    /// blocked `kr` any count, the others only the counts they have a
+    /// pipeline for (the `rows` and `kr` kernels take at most eight).
+    func runs(inputs: Int) -> Bool {
+        switch kind {
+        case .oneInput, .krBlocks: return true
+        case .rows, .kr, .kx: return pipelines[inputs] != nil
+        }
+    }
 }
 
 /// Random weights, scales, biases and inputs at one shape, and an output
-/// buffer for eight inputs.
+/// buffer for `maxInputs` inputs.
 private struct GEMVRowsData {
     let m: UInt32
     let n: UInt32
@@ -50,7 +64,7 @@ private struct GEMVRowsData {
     let biases: MTLBuffer
     let x: MTLBuffer
     let y: MTLBuffer
-    static let maxInputs = 8
+    static let maxInputs = 16
 
     init(device: MTLDevice, m: UInt32, n: UInt32) throws {
         self.m = m
@@ -121,7 +135,7 @@ private struct GEMVRowsData {
             encodeBlocks(
                 enc, variant.pipelines[inputs], outputRows: perThreadgroup, blocks: 1,
                 inputs: inputs)
-        case .kr(let rowsPerSimd):
+        case .kr(let rowsPerSimd), .kx(let rowsPerSimd):
             encodeBlocks(
                 enc, variant.pipelines[inputs], outputRows: 8 * rowsPerSimd, blocks: 1,
                 inputs: inputs)
@@ -179,7 +193,7 @@ private struct GEMVRowsData {
 }
 
 extension EmoneBench {
-    private static let gemvRowsInputs = [1, 2, 3, 4, 6, 8]
+    private static let gemvRowsInputs = [1, 2, 3, 4, 5, 6, 8, 12, 16]
     private static let gemvRowsRounds = 3
 
     /// The variants at one shape, every pipeline folded on it.
@@ -196,13 +210,16 @@ extension EmoneBench {
                 kernel, constants: folded + extra, maxTotalThreadsPerThreadgroup: 512)
         }
         func same(_ pipeline: PSO) -> [Int: PSO] {
-            Dictionary(uniqueKeysWithValues: gemvRowsInputs.map { ($0, pipeline) })
+            Dictionary(
+                uniqueKeysWithValues: gemvRowsInputs.filter { $0 <= 8 }.map { ($0, pipeline) })
         }
-        func kr(rows: Int, inputs: [Int]) throws -> [Int: PSO] {
+        func kr(
+            rows: Int, inputs: [Int], kernel: String = "dequant_int4_gemv_kr_simd"
+        ) throws -> [Int: PSO] {
             var pipelines: [Int: PSO] = [:]
             for count in inputs {
                 pipelines[count] = try make(
-                    "dequant_int4_gemv_kr_simd",
+                    kernel,
                     [
                         MetalFunctionConstant(index: 27, value: .uint32(UInt32(rows))),
                         MetalFunctionConstant(index: 28, value: .uint32(UInt32(count))),
@@ -218,10 +235,16 @@ extension EmoneBench {
             GEMVRowsVariant(name: "rows1", kind: .rows(perThreadgroup: 8), pipelines: same(rows1)),
             GEMVRowsVariant(name: "rows4", kind: .rows(perThreadgroup: 32), pipelines: same(rows4)),
         ]
-        for k in [1, 2, 4, 8] {
-            let pipelines = try kr(rows: k, inputs: gemvRowsInputs)
+        for k in [1, 2] {
+            let pipelines = try kr(rows: k, inputs: gemvRowsInputs.filter { $0 <= 8 })
             variants.append(
                 GEMVRowsVariant(name: "kr\(k)", kind: .kr(rowsPerSimd: k), pipelines: pipelines))
+        }
+        for k in [1, 2] {
+            let pipelines = try kr(
+                rows: k, inputs: gemvRowsInputs, kernel: "dequant_int4_gemv_kx_simd")
+            variants.append(
+                GEMVRowsVariant(name: "kx\(k)", kind: .kx(rowsPerSimd: k), pipelines: pipelines))
         }
         let autoRows = m >= 2_048 ? 2 : 1
         let autoPipelines = try kr(rows: autoRows, inputs: [1, 2, 3, 4])
@@ -284,7 +307,7 @@ extension EmoneBench {
         var differing: [String: Int] = [:]
         for round in 0..<gemvRowsRounds {
             for variant in variants {
-                for inputs in gemvRowsInputs {
+                for inputs in gemvRowsInputs where variant.runs(inputs: inputs) {
                     let key = "\(variant.name)/\(inputs)"
                     if round == 0 { memset(data.y.contents(), 0, maxInputs * rowBytes) }
                     let seconds = try data.time(
@@ -301,7 +324,7 @@ extension EmoneBench {
             }
         }
         for variant in variants {
-            for inputs in gemvRowsInputs {
+            for inputs in gemvRowsInputs where variant.runs(inputs: inputs) {
                 let key = "\(variant.name)/\(inputs)"
                 let seconds = best[key] ?? .infinity
                 let rows = differing[key] ?? inputs
@@ -315,7 +338,9 @@ extension EmoneBench {
             }
         }
         for inputs in gemvRowsInputs {
-            var ranked = variants.map { ($0.name, best["\($0.name)/\(inputs)"] ?? .infinity) }
+            var ranked = variants.filter { $0.runs(inputs: inputs) }.map {
+                ($0.name, best["\($0.name)/\(inputs)"] ?? .infinity)
+            }
             ranked.sort { $0.1 < $1.1 }
             let top = ranked.prefix(3).map { "\($0.0)=\(String(format: "%.1f", $0.1 * 1e6))" }
             print("gemv_rows_best shape=\(m)x\(n) inputs=\(inputs) " + top.joined(separator: " "))

@@ -1228,13 +1228,22 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// inputs per block (`DequantInt4GEMV.sharedRowsKernel(m:n:)`);
     /// `EMONE_VERIFY_ROWS_GEMV=1`, `=4` or `=k1` ... `=k8` forces one kernel
     /// for all of them, and `=rows` the rule before (four rows per simdgroup
-    /// on projections at least 2048 x 2048). The GDN conv and recurrence
-    /// and full attention take decode's arithmetic too
+    /// on projections at least 2048 x 2048). `EMONE_VERIFY_ROWS_STREAM=<n>`
+    /// runs a pass of n or more rows as one block of the streamed kernel
+    /// (`DequantInt4GEMV.streamFromDefault`), each weight read once. The GDN
+    /// conv and recurrence and full attention take decode's arithmetic too
     /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`), so the
     /// block's last row is the bits R decode steps produce
     /// (`EMONE_FASTPATH_EXACT=1` checks it end to end).
     static let verifyRows =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
+    /// Diagnostic only, never exact: `EMONE_DIAG_SKIP_GDN_CHECKPOINTS=1`
+    /// makes a verify pass write no per-row GDN state or conv-tail
+    /// checkpoints, so a pass that keeps fewer rows than it verified restores
+    /// stale ones and the output drifts from decode's. For timing what the
+    /// checkpoints cost (`EMONE_PREFILL_SPLIT=1`, `prefill_split_gdn_delta`).
+    static let diagnosticSkipBlockCheckpoints =
+        ProcessInfo.processInfo.environment["EMONE_DIAG_SKIP_GDN_CHECKPOINTS"] == "1"
     static let verifyRowsMax = 16
     /// The 4-bit LM head's (vocab, hidden) GEMV compiled constant-folded, as
     /// the decode projections are (`ArchConfig.decodeInt4GEMVShapes`; a

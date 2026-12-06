@@ -133,7 +133,9 @@ extension RealForwardRunner {
         // A speculative block keeps any prefix of its rows, so it checkpoints
         // the state and tail after every row but the last (whose state is
         // the live one).
-        let blockRows = speculativeBlock?.verifyingRows == t && decodeExact && slot == 0 ? t : 0
+        let blockRows =
+            speculativeBlock?.verifyingRows == t && decodeExact && slot == 0
+                && !Self.diagnosticSkipBlockCheckpoints ? t : 0
         try gdn.encodeConvPrefill(
             commandBuffer: cb,
             tail: tail.buffer, tailOffset: tail.offset,
@@ -166,6 +168,7 @@ extension RealForwardRunner {
             commandBuffer: cb,
             convOut: scratch.gdnConvOut,
             rows: t)
+        try prefillSplitPoint(&cb, role: "prefill_split_gdn_conv")
         let aLog = linALog
         let dtBias = linDtBias
         let state = gdnState.stateSlot(layer: L, slot: slot)
@@ -186,6 +189,7 @@ extension RealForwardRunner {
             checkpointRows: blockRows > 1 ? blockRows - 1 : 1,
             y: scratch.gdnY,
             rows: t, stepwise: decodeExact)
+        try prefillSplitPoint(&cb, role: "prefill_split_gdn_delta")
         let gatedNormW = linNorm
         try gdn.encodeGatedNorm(
             commandBuffer: cb,
@@ -197,7 +201,7 @@ extension RealForwardRunner {
             rows: t)
         try encodeWeightPatchHeadScale(
             commandBuffer: cb, layer: L, attention: scratch.attentionOutput, tokens: t)
-        try prefillSplitPoint(&cb, role: "prefill_split_gdn_scan")
+        try prefillSplitPoint(&cb, role: "prefill_split_gdn_gate")
         try encodeAffineProjection(
             commandBuffer: cb,
             family: .o,

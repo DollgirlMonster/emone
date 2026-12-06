@@ -104,6 +104,37 @@ import Testing
         }
     }
 
+    /// The streamed kernel (`EMONE_VERIFY_ROWS_STREAM`): every count from
+    /// two up in one dispatch, at the rule's and at one, two and four rows
+    /// per simdgroup, with partial simdgroups (42 rows), a scalar remainder
+    /// group (320), a folded shape, strided rows and the prepared pipelines,
+    /// every output decode's.
+    @Test(arguments: [nil, 1, 2, 4] as [Int?])
+    func streamedRowsMatchTheDecodeGEMVExactly(rowsPerSimd: Int?) throws {
+        let ctx = try MetalContext()
+        let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: [(m: 64, n: 512)])
+        gemv.streamFrom = 2
+        gemv.streamRows = rowsPerSimd
+        try gemv.prepareSharedRowsKR()
+        for (m, n) in [(48, 256), (42, 320), (64, 512)] {
+            for inputs in [2, 3, 5, 8, 13, 16] {
+                try Self.check(ctx, gemv, kernel: .k2, m: m, n: n, inputs: inputs)
+            }
+        }
+        try Self.check(ctx, gemv, kernel: .k1, m: 40, n: 256, inputs: 11, xPad: 64, yPad: 6)
+    }
+
+    /// Which counts stream: from `EMONE_VERIFY_ROWS_STREAM`'s count (at
+    /// least two) up to sixteen, none when unset.
+    @Test func streamedCountsFollowTheSetting() {
+        #expect(!DequantInt4GEMV.streams(count: 5, from: nil))
+        #expect(!DequantInt4GEMV.streams(count: 4, from: 5))
+        #expect(DequantInt4GEMV.streams(count: 5, from: 5))
+        #expect(DequantInt4GEMV.streams(count: 16, from: 5))
+        #expect(!DequantInt4GEMV.streams(count: 17, from: 5))
+        #expect(DequantInt4GEMV.streams(count: 2, from: 2))
+    }
+
     /// The LM head's shape class (n = 2048, eight full blocks, m not a
     /// multiple of 32) folded, as the runner folds the head
     /// (`RealForwardRunner.foldHeadShape`): the folded rows pipelines against
