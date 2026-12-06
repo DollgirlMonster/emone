@@ -2245,12 +2245,15 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 format: "Emone dflash cached_tokens=%d prefill_s=%.3f decode_s=%.3f "
                     + "decode_tok_s=%.3f passes=%d tokens_per_pass=%.2f mean_rows=%.2f "
                     + "decode_steps=%d aside_steps=%d inexact_fallbacks=%d "
-                    + "draft_ms=%.2f verify_ms=%.2f",
+                    + "draft_ms=%.2f verify_ms=%.2f prefill_setup_ms=%.1f prefill_spans_ms=%.1f "
+                    + "prefill_context_ms=%.1f prefill_pick_ms=%.1f",
                 result.cachedPromptTokens, result.prefillSeconds, result.decodeSeconds,
                 decodeRate, d.passes,
                 Double(result.newTokens - d.asideSteps) / passes, Double(d.rows) / passes,
                 d.passes - d.verifyPasses, d.asideSteps, d.inexactFallbacks,
-                ms(d.draftNanos, d.passes), ms(d.verifyNanos, d.verifyPasses)))
+                ms(d.draftNanos, d.passes), ms(d.verifyNanos, d.verifyPasses),
+                ms(d.prepareSetupNanos, 1), ms(d.prepareSpanNanos, 1),
+                ms(d.prepareContextNanos, 1), ms(d.preparePickNanos, 1)))
         if ProcessInfo.processInfo.environment["EMONE_RUNNER_STATS"] != nil, let online {
             print("Emone dflash-costs \(online.summary)")
         }

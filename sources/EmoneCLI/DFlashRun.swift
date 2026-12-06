@@ -204,6 +204,11 @@ public enum DFlashRunCommand {
         /// Plain decode steps taken while stepping aside (not passes).
         var asideSteps = 0
         var asideNanos: UInt64 = 0
+        /// The prompt's prefill: plain, and the decoder's `prepare` with
+        /// where its time went.
+        var plainPrefillNanos: UInt64 = 0
+        var specPrefillNanos: UInt64 = 0
+        var prepare = DFlashSpeculativeDecoder.Stats()
 
         /// A prompt's speculative steps, from the decoder's counts.
         mutating func add(_ d: DFlashSpeculativeDecoder.Stats) {
@@ -235,6 +240,12 @@ public enum DFlashRunCommand {
             inexactFallbacks += o.inexactFallbacks
             asideSteps += o.asideSteps
             asideNanos += o.asideNanos
+            plainPrefillNanos += o.plainPrefillNanos
+            specPrefillNanos += o.specPrefillNanos
+            prepare.prepareSetupNanos += o.prepare.prepareSetupNanos
+            prepare.prepareSpanNanos += o.prepare.prepareSpanNanos
+            prepare.prepareContextNanos += o.prepare.prepareContextNanos
+            prepare.preparePickNanos += o.prepare.preparePickNanos
         }
 
         var line: String {
@@ -243,7 +254,8 @@ public enum DFlashRunCommand {
             let f2 = DFlashRunCommand.f2
             let ms = DFlashRunCommand.ms
             let p = Double(max(1, passes))
-            return "plain_tok_s=\(f2(plainRate))\tspec_tok_s=\(f2(specRate))"
+            let steps =
+                "plain_tok_s=\(f2(plainRate))\tspec_tok_s=\(f2(specRate))"
                 + "\tspeedup=\(f2(specRate / max(1e-9, plainRate)))"
                 + "\tpasses=\(passes)\ttau=\(f2(Double(specTokens - asideSteps) / p))"
                 + "\tmean_rows=\(f2(Double(rows) / p))"
@@ -255,6 +267,14 @@ public enum DFlashRunCommand {
                 + "\taside_steps=\(asideSteps)"
                 + " aside_ms=\(f2(ms(asideNanos) / Double(max(1, asideSteps))))"
                 + "\tinexact_fallbacks=\(inexactFallbacks)\tmismatched_prompts=\(mismatches)"
+            let prefill =
+                "\tprefill_ms plain=\(f2(ms(plainPrefillNanos)))"
+                + " spec=\(f2(ms(specPrefillNanos)))"
+                + " (setup=\(f2(ms(prepare.prepareSetupNanos)))"
+                + " spans=\(f2(ms(prepare.prepareSpanNanos)))"
+                + " context=\(f2(ms(prepare.prepareContextNanos)))"
+                + " pick=\(f2(ms(prepare.preparePickNanos))))"
+            return steps + prefill
         }
     }
 
@@ -382,7 +402,7 @@ public enum DFlashRunCommand {
     /// tokens, and the decode seconds after the first.
     static func plainGreedy(
         _ ids: [Int32], options o: Options, loaded: DFlashAcceptCommand.Loaded
-    ) async throws -> ([Int32], Double) {
+    ) async throws -> (tokens: [Int32], decodeSeconds: Double, prefillSeconds: Double) {
         await loaded.runner.resetSequence(slot: 0)
         let scratch = try RawCompletionScratch(
             context: loaded.context, vocab: loaded.vocab, samplingVocab: loaded.samplingVocab,
@@ -397,7 +417,7 @@ public enum DFlashRunCommand {
         ) { progress in
             if case .token(_, let id, _) = progress { plain.append(id) }
         }
-        return (plain, result.decodeSeconds)
+        return (plain, result.decodeSeconds, result.prefillSeconds)
     }
 
     /// How many of `tokens` lie past each draft head width worth trying
@@ -418,7 +438,9 @@ public enum DFlashRunCommand {
         var tally = Tally()
 
         // 1. Plain greedy decode.
-        let (plain, plainSeconds) = try await plainGreedy(ids, options: o, loaded: loaded)
+        let (plain, plainSeconds, plainPrefill) = try await plainGreedy(
+            ids, options: o, loaded: loaded)
+        tally.plainPrefillNanos = UInt64(plainPrefill * 1e9)
         tally.plainTokens = plain.count
         tally.plainNanos = UInt64(plainSeconds * 1e9)
         if o.autoDecode, !plain.isEmpty {
@@ -427,7 +449,11 @@ public enum DFlashRunCommand {
 
         // 2. Speculative.
         let stops = loaded.tokenizer.stopTokenIDs
+        let preparing = now()
+        let beforePrepare = decoder.stats
         var next = try await decoder.prepare(promptIds: ids)
+        tally.specPrefillNanos = now() - preparing
+        tally.prepare = decoder.stats.since(beforePrepare)
         let before = decoder.stats
         let started = now()
         var out: [Int32] = []

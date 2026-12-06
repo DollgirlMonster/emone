@@ -58,6 +58,14 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         public var asideNanos: UInt64 = 0
         /// Verify blocks refused because they could not run exactly.
         public var inexactFallbacks = 0
+        /// Where `prepare`'s time went: resetting the target or setting up
+        /// a resume (the step gate's wait included), the target's prefill
+        /// spans with their feature capture, the drafter taking each span but
+        /// the last, and the pick after the prompt.
+        public var prepareSetupNanos: UInt64 = 0
+        public var prepareSpanNanos: UInt64 = 0
+        public var prepareContextNanos: UInt64 = 0
+        public var preparePickNanos: UInt64 = 0
 
         public init() {}
 
@@ -74,6 +82,10 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
             d.asideSteps = asideSteps - earlier.asideSteps
             d.asideNanos = asideNanos &- earlier.asideNanos
             d.inexactFallbacks = inexactFallbacks - earlier.inexactFallbacks
+            d.prepareSetupNanos = prepareSetupNanos &- earlier.prepareSetupNanos
+            d.prepareSpanNanos = prepareSpanNanos &- earlier.prepareSpanNanos
+            d.prepareContextNanos = prepareContextNanos &- earlier.prepareContextNanos
+            d.preparePickNanos = preparePickNanos &- earlier.preparePickNanos
             return d
         }
     }
@@ -182,6 +194,7 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
     public func prepare(
         promptIds: [Int32], cached: Int = 0, onProgress: (Int) -> Void = { _ in }
     ) async throws -> Int32 {
+        let started = Self.now()
         if cached > 0 {
             guard canResume(promptIds: promptIds, cached: cached) else {
                 throw SpeculativeBlockError.unsupported(
@@ -200,6 +213,9 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         pendingContext = 0
         var done = cached
         var lastSpan = 0
+        let setUp = Self.now()
+        var spansDone = setUp
+        var contextNanos: UInt64 = 0
         let pick = try await runner.prefillCapturingFeatures(
             tokens: promptIds[cached...], startPosition: cached, config: prefill
         ) { [drafter] rows in
@@ -207,12 +223,20 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
             // The last span's features wait in the feature rows for the first
             // draft, so a reply that ends before one never runs the drafter.
             if done < promptIds.count {
+                let appending = Self.now()
                 try drafter.appendContext(rows: rows)
+                contextNanos += Self.now() - appending
             } else {
                 lastSpan = rows
             }
             onProgress(done)
+            spansDone = Self.now()
         }
+        let picked = Self.now()
+        stats.prepareSetupNanos += setUp - started
+        stats.prepareSpanNanos += spansDone - setUp - contextNanos
+        stats.prepareContextNanos += contextNanos
+        stats.preparePickNanos += picked - spansDone
         pendingContext = lastSpan
         history.append(contentsOf: promptIds[cached...])
         position = promptIds.count
