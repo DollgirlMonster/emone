@@ -47,7 +47,8 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         public var verifyNanos: UInt64 = 0
         public var commitNanos: UInt64 = 0
         public var decodeNanos: UInt64 = 0
-        /// Plain steps taken while stepping aside (not passes).
+        /// Plain steps taken while stepping aside or past the drafter's
+        /// context (not passes).
         public var asideSteps = 0
         public var asideNanos: UInt64 = 0
         /// Verify blocks refused because they could not run exactly.
@@ -91,6 +92,10 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
     private var aside = DFlashStepAside()
     /// The position the next committed token takes.
     public private(set) var position = 0
+    /// The tokens at positions `0 ..< position`, in the target's KV, with
+    /// their features in the drafter's context or waiting for it: what a
+    /// later request may resume on.
+    public private(set) var history: [Int32] = []
     /// Feature rows the drafter has not taken yet: what the last step kept.
     private var pendingContext = 0
     /// Passes since the prompt (its first carries one-time costs).
@@ -118,7 +123,42 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         runner.reset()
         drafter.reset()
         position = 0
+        history = []
         pendingContext = 0
+    }
+
+    /// Forgets the sequence after a generation that failed part way, so
+    /// nothing resumes on a target or drafter state a half-done pass left.
+    public func abandon() async {
+        await runner.resetSequence(slot: 0)
+        drafter.reset()
+        position = 0
+        history = []
+        pendingContext = 0
+    }
+
+    /// Whether the drafter can draft after a prompt of `promptTokens` tokens.
+    /// A generation that runs past its context finishes on plain decode
+    /// steps (`advance`), so only the prompt has to fit.
+    public func fits(promptTokens: Int) -> Bool {
+        canDraft(at: promptTokens)
+    }
+
+    /// Whether a block drafted after `position` committed tokens fits the
+    /// drafter's context.
+    func canDraft(at position: Int) -> Bool {
+        position + drafter.config.blockSize + 1 <= drafter.maxContext
+    }
+
+    /// Whether a request whose prompt is `promptIds`, with the target's KV
+    /// holding its first `cached` tokens, can resume there: the drafter has
+    /// those same tokens' features (an earlier request here committed them).
+    public func canResume(promptIds: [Int32], cached: Int) -> Bool {
+        guard cached > 0, cached < promptIds.count, history.count >= cached,
+            cached <= drafter.contextCount + pendingContext,
+            runner.continuationPosition == cached
+        else { return false }
+        return history.prefix(cached).elementsEqual(promptIds.prefix(cached))
     }
 
     /// Callers use `prepare` / `advance`; a lone decode step outside them
@@ -127,16 +167,40 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         throw SpeculativeBlockError.unsupported("drive the DFlash decoder with prepare/advance")
     }
 
-    /// Prefills `promptIds` from position 0, each span's features going to
-    /// the drafter, and returns the greedy pick after the prompt.
-    public func prepare(promptIds: [Int32]) async throws -> Int32 {
-        await runner.resetSequence(slot: 0)
-        drafter.reset()
-        let pick = try await runner.prefillCapturingFeatures(
-            tokens: promptIds[...], startPosition: 0, config: prefill
-        ) { [drafter] rows in try drafter.appendContext(rows: rows) }
-        position = promptIds.count
+    /// Prefills `promptIds`, each span's features going to the drafter, and
+    /// returns the greedy pick after the prompt: from position 0, or from
+    /// `cached` when the target's KV holds the prompt's first `cached` tokens
+    /// and `canResume` says the drafter can follow. `onProgress` gets the
+    /// positions prefilled so far.
+    public func prepare(
+        promptIds: [Int32], cached: Int = 0, onProgress: (Int) -> Void = { _ in }
+    ) async throws -> Int32 {
+        if cached > 0 {
+            guard canResume(promptIds: promptIds, cached: cached) else {
+                throw SpeculativeBlockError.unsupported(
+                    "the drafter cannot resume this prompt at \(cached)")
+            }
+            // The last step's kept positions still wait in the feature rows.
+            if pendingContext > 0 { try drafter.appendContext(rows: pendingContext) }
+            drafter.rewind(to: cached)
+            try runner.prepareForContinuation(expectedPosition: cached)
+            history.removeLast(history.count - cached)
+        } else {
+            await runner.resetSequence(slot: 0)
+            drafter.reset()
+            history = []
+        }
         pendingContext = 0
+        var done = cached
+        let pick = try await runner.prefillCapturingFeatures(
+            tokens: promptIds[cached...], startPosition: cached, config: prefill
+        ) { [drafter] rows in
+            try drafter.appendContext(rows: rows)
+            done += rows
+            onProgress(done)
+        }
+        history.append(contentsOf: promptIds[cached...])
+        position = promptIds.count
         aside = DFlashStepAside()
         promptPasses = 0
         return pick
@@ -149,6 +213,9 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
     public func advance(
         boundaryToken next: Int32, limit: Int = .max
     ) async throws -> (tokenIDs: [Int32], backedPrefixCount: Int) {
+        guard canDraft(at: position) else {
+            return ([try await stepPastTheDrafter(after: next)], 0)
+        }
         if settings.stepAside, aside.takeStep() {
             return ([try await asideStep(after: next)], 0)
         }
@@ -188,6 +255,7 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
             online?.record(rows: 1, ms: Self.ms(stepNanos))
             if counts { recordForAside(tokens: 1, since: t0) }
             position += 1
+            history.append(next)
             pendingContext = 1
             return ([pick], 0)
         }
@@ -201,6 +269,8 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         online?.record(rows: rows, ms: Self.ms(Self.now() - t1))
         if counts { recordForAside(tokens: accepted + 1, since: t0) }
         position += accepted + 1
+        history.append(next)
+        history.append(contentsOf: drafts.prefix(accepted))
         pendingContext = accepted + 1
         return (Array(drafts.prefix(accepted)) + [picks[accepted]], accepted)
     }
@@ -238,7 +308,27 @@ public final class DFlashSpeculativeDecoder: LogitProducer,
         stats.asideNanos += nanos
         online?.record(rows: 1, ms: Self.ms(nanos))
         position += 1
+        history.append(token)
         pendingContext += 1
+        return pick
+    }
+
+    /// One plain decode step once the drafter's context is full. The rows
+    /// still waiting go to the drafter first (they fit: the last draft did),
+    /// so a later request can resume anywhere it covers; from here on the
+    /// features stay with the target.
+    private func stepPastTheDrafter(after token: Int32) async throws -> Int32 {
+        if pendingContext > 0 {
+            try drafter.appendContext(rows: pendingContext)
+            pendingContext = 0
+        }
+        let started = Self.now()
+        let pick = try await runner.decodeSpeculativeStep(token: token, position: position)
+        let nanos = Self.now() - started
+        stats.asideSteps += 1
+        stats.asideNanos += nanos
+        position += 1
+        history.append(token)
         return pick
     }
 

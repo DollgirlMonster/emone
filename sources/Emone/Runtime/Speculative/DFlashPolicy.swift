@@ -25,6 +25,15 @@ public struct VerifyCostTable: Equatable, Sendable {
         self.points = points
     }
 
+    /// Verify milliseconds by rows measured on an M1 Max (Qwen 3.6 35B-A3B
+    /// 4-bit, 1K context, before the faster verify kernels): where learnt
+    /// costs start, before they scale to the machine they run on.
+    public static let measuredPrior: VerifyCostTable = {
+        guard let table = VerifyCostTable("1:17.2,2:25.4,4:36.3,6:49.7,8:60.8,12:85.5,16:109.2")
+        else { preconditionFailure("the measured prior does not parse") }
+        return table
+    }()
+
     public func ms(rows: Int) -> Double {
         let r = Double(rows)
         var lower = points[0]

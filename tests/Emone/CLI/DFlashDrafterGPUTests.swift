@@ -39,12 +39,12 @@ import Testing
     }
 
     private static let hidden = 64
-    private static let featureLayers = [0, 2]
+    static let featureLayers = [0, 2]
     private static let maskToken: Int32 = 7
 
     /// Weights on a 1/1024 grid within +-0.125 and norm weights on a 1/128
     /// grid near 1: exact in bf16, so the GPU's bf16 copy is the CPU's fp32.
-    private static func drafterDirectory(layerTypes: [String]) throws -> URL {
+    static func drafterDirectory(layerTypes: [String]) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("dflash-gpu-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

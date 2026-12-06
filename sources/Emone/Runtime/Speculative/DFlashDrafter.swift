@@ -296,6 +296,13 @@ public final class DFlashDrafter {
     /// Forgets the context (a new sequence).
     public func reset() { contextCount = 0 }
 
+    /// Keeps only the first `count` context positions (a sequence resumed
+    /// at `count` on the same tokens); the next appends overwrite the rest.
+    public func rewind(to count: Int) {
+        precondition((0...contextCount).contains(count), "rewind past the context")
+        contextCount = count
+    }
+
     /// The most feature rows one context append takes.
     public var contextRowCapacity: Int { min(rowCapacity, session.featureRowCapacity) }
 

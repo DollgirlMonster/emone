@@ -1,0 +1,179 @@
+import Foundation
+import Metal
+import Testing
+
+@testable import Emone
+
+/// `DFlashSpeculativeDecoder` driven by `runRawCompletion`, as the server
+/// drives it, on the synthetic qwen toy with a tiny synthetic drafter,
+/// against plain greedy decode on a second toy runner: a first request, and a
+/// second that resumes on the first one's KV the way the prompt cache splices
+/// it, give plain decode's tokens and KV; a generation that runs past the
+/// drafter's context finishes on plain steps; and the decoder declines to
+/// resume where its drafter cannot follow. `EMONE_VERIFY_ROWS` is never set in
+/// the test process, so every verify block is refused and each pass drafts,
+/// falls back to a decode step and keeps that one row: what is under test is
+/// the bookkeeping between the target, the drafter and the completion loop.
+/// Loads no model.
+@Suite struct DFlashSpeculativeDecoderTests {
+    private struct Rig {
+        let directories: [URL]
+        let decoder: DFlashSpeculativeDecoder
+        let plain: RealForwardRunner
+        let speculativeScratch: RawCompletionScratch
+        let plainScratch: RawCompletionScratch
+        let tokenizer: GFTokenizer
+        let context: MetalContext
+
+        func remove() {
+            for directory in directories { try? FileManager.default.removeItem(at: directory) }
+        }
+    }
+
+    private static func rig(drafterContext: Int) async throws -> Rig {
+        let toy = try QwenToySynthetic.write(weightBits: 4)
+        let drafterDirectory = try DFlashDrafterGPUTests.drafterDirectory(
+            layerTypes: ["sliding_attention", "full_attention"])
+        let context = try MetalContext()
+        func runner() throws -> RealForwardRunner {
+            let model = try Model.load(
+                directoryURL: toy, device: context.device, expecting: .qwenToy())
+            return try RealForwardRunner(
+                model: model, context: context, maxContext: 128,
+                runtimeConfiguration: try RuntimeConfiguration(forceLogitsHead: true))
+        }
+        let target = try runner()
+        let vocab = target.cfg.vocabSize
+        // Armed as `makeSpeculativeBlockSession` arms it (which also needs
+        // EMONE_VERIFY_ROWS), with feature rows for a whole prefill chunk.
+        let session = try SpeculativeBlockSession(
+            runner: target, maxRows: 4, featureLayers: DFlashDrafterGPUTests.featureLayers,
+            featureRowCapacity: PrefillRuntimeConfig.defaultChunked.chunkTokens,
+            samplingVocab: vocab, logitSoftcap: 0)
+        target.speculativeBlock = session
+        let drafter = try DFlashDrafter(
+            directory: drafterDirectory, runner: target, session: session,
+            maxContext: drafterContext, samplingVocab: vocab)
+        var settings = DFlashSpeculativeDecoder.Settings()
+        settings.policy = .block(4)
+        settings.maxRows = 4
+        let decoder = DFlashSpeculativeDecoder(
+            runner: target, drafter: drafter, prefill: .defaultChunked, settings: settings,
+            table: nil, decodeMs: 0, learnCosts: false)
+        let tokenizer = try await GFTokenizer.load(from: ChatMLTemplateTests.fixtureFolder())
+        return Rig(
+            directories: [toy, drafterDirectory], decoder: decoder, plain: try runner(),
+            speculativeScratch: try RawCompletionScratch(context: context, vocab: vocab),
+            plainScratch: try RawCompletionScratch(context: context, vocab: vocab),
+            tokenizer: tokenizer, context: context)
+    }
+
+    /// The emitted tokens and the result of one greedy request.
+    private static func complete(
+        _ rig: Rig, speculative: Bool, prompt: [Int32], start: RawCompletionStart,
+        maxNew: Int
+    ) async throws -> (tokens: [Int32], result: RawDecodeResult) {
+        var config = GenerationConfig(maxNewTokens: maxNew, temperature: 0)
+        config.ignoreStopTokens = true
+        var tokens: [Int32] = []
+        let producer: any LogitProducer = speculative ? rig.decoder : rig.plain
+        let result = try await runRawCompletion(
+            producer: producer,
+            tokenizer: rig.tokenizer,
+            promptIds: prompt,
+            config: config,
+            context: rig.context,
+            scratch: speculative ? rig.speculativeScratch : rig.plainScratch,
+            start: start
+        ) { progress in
+            if case .token(_, let id, _) = progress { tokens.append(id) }
+        }
+        return (tokens, result)
+    }
+
+    /// The next request's prompt as the prompt cache splices it: the KV the
+    /// last one left, its uncommitted boundary token, then the new turn.
+    private static func continuation(
+        of result: RawDecodeResult, turn: [Int32]
+    ) -> (prompt: [Int32], cached: Int) {
+        (
+            result.kvBackedTokenIDs + result.uncommittedBoundaryTokenIDs + turn,
+            result.kvBackedTokenIDs.count
+        )
+    }
+
+    @Test func resumesAConversationOnPlainDecodesTokens() async throws {
+        let rig = try await Self.rig(drafterContext: 96)
+        defer { rig.remove() }
+        let prompt: [Int32] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        let first = try await Self.complete(
+            rig, speculative: true, prompt: prompt, start: .reset, maxNew: 10)
+        let firstPlain = try await Self.complete(
+            rig, speculative: false, prompt: prompt, start: .reset, maxNew: 10)
+        #expect(first.tokens.count == 10)
+        #expect(first.tokens == firstPlain.tokens)
+        #expect(first.result.kvBackedTokenIDs == firstPlain.result.kvBackedTokenIDs)
+        #expect(first.result.kvPosition == firstPlain.result.kvPosition)
+        #expect(rig.decoder.history == first.result.kvBackedTokenIDs)
+        #expect(rig.decoder.stats.passes > 0, "no pass drafted")
+
+        let (next, cached) = Self.continuation(of: first.result, turn: [11, 12, 13])
+        #expect(rig.decoder.canResume(promptIds: next, cached: cached))
+        let second = try await Self.complete(
+            rig, speculative: true, prompt: next, start: .resume(cachedPromptTokens: cached),
+            maxNew: 8)
+        let (plainNext, plainCached) = Self.continuation(of: firstPlain.result, turn: [11, 12, 13])
+        let secondPlain = try await Self.complete(
+            rig, speculative: false, prompt: plainNext,
+            start: .resume(cachedPromptTokens: plainCached), maxNew: 8)
+        #expect(second.tokens == secondPlain.tokens)
+        #expect(second.result.cachedPromptTokens == cached)
+        #expect(second.result.computedPrefillTokens == next.count - cached)
+        #expect(second.result.kvBackedTokenIDs == secondPlain.result.kvBackedTokenIDs)
+        #expect(rig.decoder.history == second.result.kvBackedTokenIDs)
+        #expect(rig.decoder.position == rig.decoder.runner.continuationPosition)
+    }
+
+    @Test func declinesToResumeWhereTheDrafterCannotFollow() async throws {
+        let rig = try await Self.rig(drafterContext: 96)
+        defer { rig.remove() }
+        let first = try await Self.complete(
+            rig, speculative: true, prompt: [1, 2, 3, 4, 5], start: .reset, maxNew: 6)
+        let (next, cached) = Self.continuation(of: first.result, turn: [11, 12])
+        #expect(rig.decoder.canResume(promptIds: next, cached: cached))
+        // Another conversation's prefix.
+        var other = next
+        other[0] = 9
+        #expect(!rig.decoder.canResume(promptIds: other, cached: cached))
+        // Nothing to prefill, or more than the KV holds.
+        #expect(!rig.decoder.canResume(promptIds: next, cached: next.count))
+        #expect(!rig.decoder.canResume(promptIds: next + [1], cached: cached + 1))
+        // Cut short part way: the next request starts from a clean target.
+        await rig.decoder.abandon()
+        #expect(rig.decoder.history.isEmpty)
+        #expect(rig.decoder.runner.continuationPosition == 0)
+        #expect(!rig.decoder.canResume(promptIds: next, cached: cached))
+    }
+
+    /// A drafter context of 16 drafts after positions up to 11 (a block of 4
+    /// and the token before it); the rest of the generation is plain steps.
+    @Test func finishesOnPlainStepsPastTheDrafter() async throws {
+        let rig = try await Self.rig(drafterContext: 16)
+        defer { rig.remove() }
+        let prompt: [Int32] = [1, 2, 3, 4, 5, 6, 7]
+        #expect(rig.decoder.fits(promptTokens: prompt.count))
+        #expect(!rig.decoder.fits(promptTokens: 12))
+        let spec = try await Self.complete(
+            rig, speculative: true, prompt: prompt, start: .reset, maxNew: 20)
+        let plain = try await Self.complete(
+            rig, speculative: false, prompt: prompt, start: .reset, maxNew: 20)
+        #expect(spec.tokens == plain.tokens)
+        #expect(spec.result.kvBackedTokenIDs == plain.result.kvBackedTokenIDs)
+        #expect(rig.decoder.stats.passes > 0)
+        #expect(rig.decoder.stats.asideSteps > 0, "never stepped past the drafter")
+        #expect(rig.decoder.drafter.contextCount <= 16)
+        // The KV runs past what the drafter holds, so it cannot resume there.
+        let (next, cached) = Self.continuation(of: spec.result, turn: [11])
+        #expect(!rig.decoder.canResume(promptIds: next, cached: cached))
+    }
+}
