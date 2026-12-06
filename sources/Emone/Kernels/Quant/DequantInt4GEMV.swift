@@ -107,28 +107,56 @@ final class DequantInt4GEMV {
     /// slower at two inputs and up, so the remainder keeps its own dispatch.
     static let krBlock = 4
 
-    /// The most inputs `dequant_int4_gemv_kx_simd` takes in one block
-    /// (`kInt4KXInputsMax`): a verify pass's every row.
-    static let kxBlock = 16
+    /// The most inputs `dequant_int4_gemv_kx_simd` compiles for
+    /// (`kInt4KXInputsMax`).
+    static let kxInputsMax = 16
 
-    /// `EMONE_VERIFY_ROWS_STREAM=<n>` (n >= 2): a `kr` call of n to `kxBlock`
-    /// inputs runs as one `dequant_int4_gemv_kx_simd` dispatch over all of
-    /// them, each weight row read once, instead of blocks of `krBlock` that
-    /// read it once per block. Unset: off. The same bits either way.
-    static let streamFromDefault: Int? =
-        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_STREAM"]
-        .flatMap { Int($0) }.map { max(2, $0) }
+    /// The most inputs one streamed block takes. Measured (M1 Max, f765f00,
+    /// `EmoneBench head_rows`, two rows per simdgroup): the head at 5, 8 and
+    /// 12 inputs in one block costs 2.31, 3.29 and 4.94 ms against 2.93, 3.78
+    /// and 5.67 in blocks of four, but 20.4 ms at 16 against 7.56 (the
+    /// accumulators no longer fit in registers), and a pass's 14 to 16 rows
+    /// in one block cost 92 to 129 ms end to end. So 13 to 16 inputs go as
+    /// two blocks of about half each (`streamRuns`).
+    static let kxBlock = 12
+
+    /// Where a `kr` call starts streaming its inputs through
+    /// `dequant_int4_gemv_kx_simd` (in blocks of at most `kxBlock`, each
+    /// weight row read once a block) instead of blocks of `krBlock`:
+    /// `EMONE_VERIFY_ROWS_STREAM=<n>` from n inputs (at least two), `=0` or
+    /// `=off` never; unset, from five, where one block of five already beats
+    /// a block of four and one of one. The same bits every way.
+    static let streamFromDefault: Int? = streamFrom(
+        setting: ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_STREAM"])
+    static let streamFromUnset = 5
+
+    static func streamFrom(setting: String?) -> Int? {
+        guard let setting else { return streamFromUnset }
+        if setting == "off" { return nil }
+        guard let from = Int(setting) else { return streamFromUnset }
+        return from <= 0 ? nil : max(2, from)
+    }
     /// `EMONE_VERIFY_ROWS_STREAM_K=<k>` (1 ... 4): rows per simdgroup of the
     /// streamed kernel; unset, the `kr` rule's.
     static let streamRowsDefault: Int? =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_STREAM_K"]
         .flatMap { Int($0) }.flatMap { (1...4).contains($0) ? $0 : nil }
 
-    /// Whether `count` inputs take one streamed dispatch, streaming from
-    /// `from` inputs.
+    /// Whether `count` inputs are streamed, streaming from `from` inputs (up
+    /// to a verify pass's `kxInputsMax` rows; more go in blocks of four).
     static func streams(count: Int, from: Int?) -> Bool {
-        guard let from, from <= kxBlock else { return false }
-        return (from...kxBlock).contains(count)
+        guard let from else { return false }
+        return count >= from && count <= kxInputsMax
+    }
+
+    /// The streamed dispatches for `count` inputs, as (blocks, inputs per
+    /// block): one block up to `kxBlock`, else the fewest blocks of at most
+    /// `kxBlock`, as even as they go, the larger ones first.
+    static func streamRuns(count: Int) -> [(blocks: Int, inputs: Int)] {
+        let parts = max(1, (count + kxBlock - 1) / kxBlock)
+        let (base, extra) = count.quotientAndRemainder(dividingBy: parts)
+        let runs: [(blocks: Int, inputs: Int)] = [(extra, base + 1), (parts - extra, base)]
+        return runs.filter { $0.blocks > 0 && $0.inputs > 0 }
     }
 
     /// The `kr` kernel with two rows per simdgroup on projections of at
@@ -264,8 +292,12 @@ final class DequantInt4GEMV {
                 _ = try krPipeline(shape: nil, rows: rows, inputs: inputs)
             }
         }
-        // And the streamed ones under EMONE_VERIFY_ROWS_STREAM.
-        for inputs in 2...Self.kxBlock where Self.streams(count: inputs, from: streamFrom) {
+        // And the streamed blocks a verify pass of up to `kxInputsMax` rows
+        // dispatches (`EMONE_VERIFY_ROWS_STREAM`).
+        let streamedBlocks = Set(
+            (2...Self.kxInputsMax).filter { Self.streams(count: $0, from: streamFrom) }
+                .flatMap { Self.streamRuns(count: $0).map(\.inputs) })
+        for inputs in streamedBlocks.sorted() {
             for shape in callerShapes {
                 if let rows = Self.sharedRowsKernel(m: shape.m, n: shape.n).krRows {
                     _ = try krPipeline(
@@ -448,9 +480,9 @@ final class DequantInt4GEMV {
 
     /// `encodeSharedRows` on `dequant_int4_gemv_kr_simd`: the inputs in
     /// blocks of `krBlock`, then the remainder as one smaller block, each
-    /// dispatch on the pipeline sized to its block; or, when `streams`, all
-    /// of them as one block of `dequant_int4_gemv_kx_simd`. The caller has
-    /// checked the layout.
+    /// dispatch on the pipeline sized to its block; or, when `streams`, as
+    /// the blocks of `dequant_int4_gemv_kx_simd` `streamRuns` gives. The
+    /// caller has checked the layout.
     private func encodeSharedRowsKR(
         commandBuffer: MTLCommandBuffer,
         weights: MTLBuffer, weightsOffset: Int,
@@ -461,10 +493,12 @@ final class DequantInt4GEMV {
     ) throws {
         let half = MemoryLayout<Float16>.stride
         let streamed = Self.streams(count: rows.count, from: streamFrom)
-        let block = streamed ? rows.count : Self.krBlock
         let k = streamed ? (streamRows ?? rowsPerSimd) : rowsPerSimd
-        let remainder = rows.count % block
-        let runs = [(rows.count / block, block), (remainder > 0 ? 1 : 0, remainder)]
+        let remainder = rows.count % Self.krBlock
+        let runs: [(blocks: Int, inputs: Int)] =
+            streamed
+            ? Self.streamRuns(count: rows.count)
+            : [(rows.count / Self.krBlock, Self.krBlock), (remainder > 0 ? 1 : 0, remainder)]
         var done = 0
         for (blocks, inputs) in runs where blocks > 0 {
             let pipeline = try krPipeline(

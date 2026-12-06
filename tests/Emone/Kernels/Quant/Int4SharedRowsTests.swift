@@ -45,6 +45,16 @@ import Testing
         return made
     }
 
+    /// The class with streaming off, so a `kr` kernel runs its blocks of four
+    /// at every count.
+    private static func blocksOfFour(
+        _ ctx: MetalContext, additionalShapes: [(m: Int, n: Int)] = []
+    ) throws -> DequantInt4GEMV {
+        let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: additionalShapes)
+        gemv.streamFrom = nil
+        return gemv
+    }
+
     /// (m, n, inputs): 320 is five groups of 64, one full block of four and a
     /// remainder group; 16 inputs are two blocks of eight (four of four for
     /// the `kr` kernel, which takes 5, 9 and 13 as blocks of four and one
@@ -63,7 +73,7 @@ import Testing
         let ctx = try MetalContext()
         let (m, n, inputs) = shape
         try Self.check(
-            ctx, try DequantInt4GEMV(context: ctx), kernel: kernel, m: m, n: n, inputs: inputs)
+            ctx, try Self.blocksOfFour(ctx), kernel: kernel, m: m, n: n, inputs: inputs)
     }
 
     /// Rows further apart than one input or one output, as a chunk's scratch
@@ -72,7 +82,7 @@ import Testing
     func stridedRowsMatchTheDecodeGEMVExactly(kernel: DequantInt4GEMV.SharedRowsKernel) throws {
         let ctx = try MetalContext()
         try Self.check(
-            ctx, try DequantInt4GEMV(context: ctx), kernel: kernel, m: 40, n: 256, inputs: 11,
+            ctx, try Self.blocksOfFour(ctx), kernel: kernel, m: 40, n: 256, inputs: 11,
             xPad: 64, yPad: 6)
     }
 
@@ -83,32 +93,34 @@ import Testing
         kernel: DequantInt4GEMV.SharedRowsKernel
     ) throws {
         let ctx = try MetalContext()
-        let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: [(m: 64, n: 512)])
+        let gemv = try Self.blocksOfFour(ctx, additionalShapes: [(m: 64, n: 512)])
         try Self.check(ctx, gemv, kernel: kernel, m: 64, n: 512, inputs: 9)
     }
 
     /// The pipelines `prepareSharedRowsKR` makes up front (folded shapes at
-    /// their default rows per simdgroup, and the generic ones) are the ones
-    /// the default choice then encodes with, every output still decode's.
+    /// their default rows per simdgroup, and the generic ones; blocks of four
+    /// below five inputs and streamed blocks from five) are the ones the
+    /// default choice then encodes with, every output still decode's.
     @Test func preparedKRPipelinesMatchTheDecodeGEMVExactly() throws {
         let ctx = try MetalContext()
         let shapes = [(m: 2_048, n: 256), (m: 64, n: 512)]
         let gemv = try DequantInt4GEMV(context: ctx, additionalShapes: shapes)
+        gemv.streamFrom = DequantInt4GEMV.streamFromUnset
         try gemv.prepareSharedRowsKR()
         for (m, n) in shapes + [(m: 40, n: 320)] {
             let kernel = DequantInt4GEMV.sharedRowsKernel(
                 m: UInt32(m), n: UInt32(n), forced: nil, rowsRule: false)
-            for inputs in [1, 3, 4, 6, 8] {
+            for inputs in [1, 3, 4, 6, 8, 12, 13, 16] {
                 try Self.check(ctx, gemv, kernel: kernel, m: m, n: n, inputs: inputs)
             }
         }
     }
 
-    /// The streamed kernel (`EMONE_VERIFY_ROWS_STREAM`): every count from
-    /// two up in one dispatch, at the rule's and at one, two and four rows
-    /// per simdgroup, with partial simdgroups (42 rows), a scalar remainder
-    /// group (320), a folded shape, strided rows and the prepared pipelines,
-    /// every output decode's.
+    /// The streamed kernel (`EMONE_VERIFY_ROWS_STREAM`): counts from two up,
+    /// one block to twelve and two from thirteen, at the rule's and at one,
+    /// two and four rows per simdgroup, with partial simdgroups (42 rows), a
+    /// scalar remainder group (320), a folded shape, strided rows and the
+    /// prepared pipelines, every output decode's.
     @Test(arguments: [nil, 1, 2, 4] as [Int?])
     func streamedRowsMatchTheDecodeGEMVExactly(rowsPerSimd: Int?) throws {
         let ctx = try MetalContext()
@@ -117,7 +129,7 @@ import Testing
         gemv.streamRows = rowsPerSimd
         try gemv.prepareSharedRowsKR()
         for (m, n) in [(48, 256), (42, 320), (64, 512)] {
-            for inputs in [2, 3, 5, 8, 13, 16] {
+            for inputs in [2, 3, 5, 8, 12, 13, 15, 16] {
                 try Self.check(ctx, gemv, kernel: .k2, m: m, n: n, inputs: inputs)
             }
         }
@@ -125,14 +137,29 @@ import Testing
     }
 
     /// Which counts stream: from `EMONE_VERIFY_ROWS_STREAM`'s count (at
-    /// least two) up to sixteen, none when unset.
+    /// least two; five unset, none at 0 or off) up to sixteen; and how they
+    /// split: one block to twelve, two near-even blocks from thirteen.
     @Test func streamedCountsFollowTheSetting() {
+        #expect(DequantInt4GEMV.streamFrom(setting: nil) == 5)
+        #expect(DequantInt4GEMV.streamFrom(setting: "0") == nil)
+        #expect(DequantInt4GEMV.streamFrom(setting: "off") == nil)
+        #expect(DequantInt4GEMV.streamFrom(setting: "1") == 2)
+        #expect(DequantInt4GEMV.streamFrom(setting: "8") == 8)
         #expect(!DequantInt4GEMV.streams(count: 5, from: nil))
         #expect(!DequantInt4GEMV.streams(count: 4, from: 5))
         #expect(DequantInt4GEMV.streams(count: 5, from: 5))
         #expect(DequantInt4GEMV.streams(count: 16, from: 5))
         #expect(!DequantInt4GEMV.streams(count: 17, from: 5))
         #expect(DequantInt4GEMV.streams(count: 2, from: 2))
+        let runs = { (count: Int) in
+            DequantInt4GEMV.streamRuns(count: count).map { [$0.blocks, $0.inputs] }
+        }
+        #expect(runs(5) == [[1, 5]])
+        #expect(runs(12) == [[1, 12]])
+        #expect(runs(13) == [[1, 7], [1, 6]])
+        #expect(runs(14) == [[2, 7]])
+        #expect(runs(15) == [[1, 8], [1, 7]])
+        #expect(runs(16) == [[2, 8]])
     }
 
     /// The LM head's shape class (n = 2048, eight full blocks, m not a

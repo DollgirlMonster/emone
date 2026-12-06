@@ -27,6 +27,23 @@ final class GDN {
     private let qkNormPSO: MTLComputePipelineState
     private let deltaDecodePSO: MTLComputePipelineState
     private let deltaPrefillPSO: MTLComputePipelineState
+    /// `gdn_delta_step_rows<ROWS, Dk / 32>` by ROWS (2, 4): the sequential
+    /// prefill recurrence with ROWS value rows a simdgroup, the same bits.
+    private let deltaRowsPSOs: [Int: MTLComputePipelineState]
+    /// Value rows a simdgroup carries in the sequential prefill recurrence
+    /// (`EMONE_GDN_STEP_ROWS`, 1 = `gdn_delta_step_prefill`, 2 or 4 =
+    /// `gdn_delta_step_rows`); tests set it. A count without a pipeline, or
+    /// one that does not divide `valueHeadDim / 4`, takes the one-row kernel.
+    var stepRowsPerSimd = GDN.stepRowsDefault
+    static let stepRowsDefault: Int =
+        ProcessInfo.processInfo.environment["EMONE_GDN_STEP_ROWS"]
+        .flatMap { Int($0) }.flatMap { [1, 2, 4].contains($0) ? $0 : nil } ?? 1
+    /// The value rows a simdgroup actually carries: `stepRowsPerSimd` when
+    /// its pipeline exists and it divides `valueHeadDim / 4`, else 1.
+    var stepRowsInUse: Int {
+        let rows = stepRowsPerSimd
+        return deltaRowsPSOs[rows] != nil && config.valueHeadDim % (4 * rows) == 0 ? rows : 1
+    }
     /// The chunked (WY-form) prefill recurrence, when the shape has a
     /// variant (`keyHeadDim` 32, 64 or 128; `valueHeadDim` a multiple of 32)
     /// and the profile turns it on (`ModelProfile.prefillGDNChunked`). It sums
@@ -77,6 +94,15 @@ final class GDN {
             ])
         self.deltaDecodePSO = try context.pipeline("gdn_delta_step_decode")
         self.deltaPrefillPSO = try context.pipeline("gdn_delta_step_prefill")
+        var deltaRows: [Int: MTLComputePipelineState] = [:]
+        let perLane = config.keyHeadDim / 32
+        if [1, 2, 4, 8].contains(perLane) {
+            for rows in [2, 4] {
+                deltaRows[rows] = try context.pipeline(
+                    "gdn_delta_step_rows\(rows)_npl\(perLane)")
+            }
+        }
+        self.deltaRowsPSOs = deltaRows
         if chunkedPrefill, [32, 64, 128].contains(config.keyHeadDim),
             config.valueHeadDim % 32 == 0
         {
@@ -433,7 +459,8 @@ final class GDN {
             encoder.releaseEncoder()
             return
         }
-        encoder.setComputePipelineState(deltaPrefillPSO)
+        let rowsPerSimd = stepRowsInUse
+        encoder.setComputePipelineState(deltaRowsPSOs[rowsPerSimd] ?? deltaPrefillPSO)
         encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
         encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
         encoder.setBuffer(bProj, offset: bProjOffset, index: 2)
@@ -465,7 +492,7 @@ final class GDN {
         encoder.dispatchThreadgroups(
             MTLSize(
                 width: config.numVHeads,
-                height: config.valueHeadDim / 4,
+                height: config.valueHeadDim / (4 * rowsPerSimd),
                 depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
         encoder.releaseEncoder()

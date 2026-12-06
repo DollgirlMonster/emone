@@ -1228,15 +1228,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// inputs per block (`DequantInt4GEMV.sharedRowsKernel(m:n:)`);
     /// `EMONE_VERIFY_ROWS_GEMV=1`, `=4` or `=k1` ... `=k8` forces one kernel
     /// for all of them, and `=rows` the rule before (four rows per simdgroup
-    /// on projections at least 2048 x 2048). `EMONE_VERIFY_ROWS_STREAM=<n>`
-    /// runs a pass of n or more rows as one block of the streamed kernel
-    /// (`DequantInt4GEMV.streamFromDefault`), each weight read once. The GDN
+    /// on projections at least 2048 x 2048). A pass of five or more rows
+    /// streams its inputs instead, in blocks of up to twelve, each weight
+    /// read once a block (`DequantInt4GEMV.streamFromDefault`;
+    /// `EMONE_VERIFY_ROWS_STREAM=<n>` from n rows, `=0` never). The GDN
     /// conv and recurrence and full attention take decode's arithmetic too
-    /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`), so the
-    /// block's last row is the bits R decode steps produce
-    /// (`EMONE_FASTPATH_EXACT=1` checks it end to end).
+    /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`; the
+    /// recurrence carries `EMONE_GDN_STEP_ROWS` value rows a simdgroup,
+    /// `GDN.stepRowsDefault`), so the block's last row is the bits R decode
+    /// steps produce (`EMONE_FASTPATH_EXACT=1` checks it end to end).
     static let verifyRows =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
+    /// The verify kernels' settings, for a run's header or load line:
+    /// "stream from <n>|off, gdn step rows <k>".
+    public static var verifyKernelSettings: String {
+        let from = DequantInt4GEMV.streamFromDefault.map { "from \($0)" } ?? "off"
+        return "stream \(from), gdn step rows \(GDN.stepRowsDefault)"
+    }
     /// Diagnostic only, never exact: `EMONE_DIAG_SKIP_GDN_CHECKPOINTS=1`
     /// makes a verify pass write no per-row GDN state or conv-tail
     /// checkpoints, so a pass that keeps fewer rows than it verified restores

@@ -330,7 +330,8 @@ public enum DFlashRunCommand {
         header += "split timing \(DFlashDrafter.splitTiming), online cost \(o.onlineCost), "
         header += "decode-ms \(decodeSetting), "
         header += "step aside \(o.stepAside ? DFlashStepAside.Rule.configured.rawValue : "off"), "
-        header += "plain start \(o.plainStart)"
+        header += "plain start \(o.plainStart), "
+        header += "verify \(RealForwardRunner.verifyKernelSettings)"
         if o.oracle { header += ", ORACLE (one token per full pass)" }
         if let trace = o.trace { header += ", trace \(trace)" }
         return header

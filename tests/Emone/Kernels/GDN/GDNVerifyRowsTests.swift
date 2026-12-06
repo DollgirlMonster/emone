@@ -8,10 +8,17 @@ import Testing
 /// order (`gdn_conv_mix_rows`) and the sequential recurrence, even on a GDN
 /// built with the chunked one. Every row has to come out as the bits the decode
 /// chain writes for that token, and the block has to leave the conv tail and
-/// the recurrent state exactly as that many decode steps leave them.
+/// the recurrent state exactly as that many decode steps leave them, with the
+/// recurrence carrying one, two or four value rows a simdgroup
+/// (`GDN.stepRowsPerSimd`), at a key head of 32 and of 128 (Qwen 3.6's).
 @Suite struct GDNVerifyRowsTests {
-    private static let cfg = LinearAttentionConfig(
-        numKHeads: 2, numVHeads: 4, keyHeadDim: 32, valueHeadDim: 32, convKernelSize: 4)
+    private static let keyHeadDims = [32, 128]
+
+    private static func config(keyHeadDim: Int) -> LinearAttentionConfig {
+        LinearAttentionConfig(
+            numKHeads: 2, numVHeads: 4, keyHeadDim: keyHeadDim, valueHeadDim: 32,
+            convKernelSize: 4)
+    }
 
     private struct LCG {
         var state: UInt64
@@ -47,8 +54,9 @@ import Testing
         let state: [Float]
     }
 
-    private static func inputs(_ ctx: MetalContext, rows: Int) throws -> Inputs {
-        let cfg = Self.cfg
+    private static func inputs(
+        _ ctx: MetalContext, _ cfg: LinearAttentionConfig, rows: Int
+    ) throws -> Inputs {
         var rng = LCG(state: UInt64(0x9D + rows))
         let channels = cfg.qkvDim
         let taps = cfg.convKernelSize
@@ -70,12 +78,22 @@ import Testing
 
     /// Two to sixteen rows: shorter and longer than the conv history (3), and
     /// past the chunked recurrence's eight-token chunk.
-    @Test(arguments: [2, 3, 5, 8, 16])
-    func verifyRowsMatchSequentialDecodeExactly(rows: Int) throws {
+    @Test(arguments: [2, 3, 5, 8, 16], [1, 2, 4])
+    func verifyRowsMatchSequentialDecodeExactly(rows: Int, stepRows: Int) throws {
         let ctx = try MetalContext()
-        let cfg = Self.cfg
+        for keyHeadDim in Self.keyHeadDims {
+            try verifyRowsMatchDecode(
+                ctx, Self.config(keyHeadDim: keyHeadDim), rows: rows, stepRows: stepRows)
+        }
+    }
+
+    private func verifyRowsMatchDecode(
+        _ ctx: MetalContext, _ cfg: LinearAttentionConfig, rows: Int, stepRows: Int
+    ) throws {
         let gdn = try GDN(context: ctx, config: cfg, chunkedPrefill: true)
-        let input = try Self.inputs(ctx, rows: rows)
+        gdn.stepRowsPerSimd = stepRows
+        #expect(gdn.stepRowsInUse == stepRows)
+        let input = try Self.inputs(ctx, cfg, rows: rows)
         let half = MemoryLayout<Float16>.stride
         let (channels, heads, width) = (cfg.qkvDim, cfg.numVHeads, cfg.valueDim)
         let outBytes = rows * width * half
@@ -127,13 +145,15 @@ import Testing
         cb.waitUntilCompleted()
         #expect(cb.error == nil)
 
-        #expect(memcmp(decodeOut.contents(), blockOut.contents(), outBytes) == 0, "outputs")
+        let shape = "Dk \(cfg.keyHeadDim)"
+        #expect(
+            memcmp(decodeOut.contents(), blockOut.contents(), outBytes) == 0, "outputs, \(shape)")
         #expect(
             memcmp(decodeState.contents(), blockState.contents(), input.state.count * 4) == 0,
-            "state")
+            "state, \(shape)")
         #expect(
             memcmp(decodeTail.contents(), blockTail.contents(), input.tail.count * half) == 0,
-            "conv tail")
+            "conv tail, \(shape)")
         // And it computed something: not every output is zero.
         let untouched = try Self.zeroed(ctx, bytes: outBytes)
         #expect(memcmp(untouched.contents(), blockOut.contents(), outBytes) != 0)
@@ -144,12 +164,22 @@ import Testing
     /// that many decode steps would: the checkpoint after row r is exactly the
     /// state after decode step r. (The last row's is the live state, which the
     /// test above pins.)
-    @Test(arguments: [2, 3, 5, 16])
-    func blockCheckpointsMatchDecodeAfterEachRow(rows: Int) throws {
+    @Test(arguments: [2, 3, 5, 16], [1, 2, 4])
+    func blockCheckpointsMatchDecodeAfterEachRow(rows: Int, stepRows: Int) throws {
         let ctx = try MetalContext()
-        let cfg = Self.cfg
+        for keyHeadDim in Self.keyHeadDims {
+            try checkpointsMatchDecode(
+                ctx, Self.config(keyHeadDim: keyHeadDim), rows: rows, stepRows: stepRows)
+        }
+    }
+
+    private func checkpointsMatchDecode(
+        _ ctx: MetalContext, _ cfg: LinearAttentionConfig, rows: Int, stepRows: Int
+    ) throws {
         let gdn = try GDN(context: ctx, config: cfg, chunkedPrefill: true)
-        let input = try Self.inputs(ctx, rows: rows)
+        gdn.stepRowsPerSimd = stepRows
+        #expect(gdn.stepRowsInUse == stepRows)
+        let input = try Self.inputs(ctx, cfg, rows: rows)
         let half = MemoryLayout<Float16>.stride
         let (channels, heads, width) = (cfg.qkvDim, cfg.numVHeads, cfg.valueDim)
         let stateBytes = input.state.count * 4
@@ -223,12 +253,12 @@ import Testing
                 memcmp(
                     stepStates.contents() + r * stateBytes,
                     checkpointStates.contents() + r * stateBytes, stateBytes) == 0,
-                "state after row \(r)")
+                "state after row \(r), Dk \(cfg.keyHeadDim)")
             #expect(
                 memcmp(
                     stepTails.contents() + r * tailBytes,
                     checkpointTails.contents() + r * tailBytes, tailBytes) == 0,
-                "conv tail after row \(r)")
+                "conv tail after row \(r), Dk \(cfg.keyHeadDim)")
         }
         // The live state still ends after the last row, as decode does.
         #expect(memcmp(decodeState.contents(), blockState.contents(), stateBytes) == 0)
