@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Convert Qwen/Qwen3.8-Flash-Next into an affine snapshot EmoneRepack imports.
+"""Convert Qwen/Qwen3.8-Flash-Next or Qwen/Qwen4-35B-A3B into an affine snapshot
+EmoneRepack imports.
+
+Both are the `qwen4_exp` architecture (Qwen4-35B-A3B declares `qwen4_moe`, a
+transformers subclass that changes nothing), so `--repo` picks the checkpoint
+and every rule below applies to either; geometry comes from each config.
 
 Why this exists: the installed 4-bit model came from a third-party MLX repack.
 Emone does not need one. It needs an affine group-64 layout, and it can produce
@@ -35,6 +40,11 @@ lets this run without any dependency on the third-party repack.
 Usage:
     tools/prepare_qwen38.py --plan                    # validate, download nothing
     tools/prepare_qwen38.py --output DIR --work DIR   # convert
+    # Qwen 4, both widths from one download:
+    tools/prepare_qwen38.py --repo Qwen/Qwen4-35B-A3B --bits 4 --keep-shards \
+        --output DIR4 --work SHARDS
+    tools/prepare_qwen38.py --repo Qwen/Qwen4-35B-A3B --bits 8 \
+        --reuse-ngram-table DIR4 --output DIR8 --work SHARDS
 """
 
 from __future__ import annotations
@@ -88,8 +98,16 @@ def endpoint_base(endpoint: str) -> str:
 GROUP_SIZE = 64
 BITS_4, BITS_8 = 4, 8
 # indexer_n_heads * indexer_head_dim from the config; the remainder of
-# index_qk_proj's rows are the key projection.
+# index_qk_proj's rows are the key projection. 512 for both supported
+# checkpoints (4 heads x 128); `main` re-reads it from the config so a model
+# with another indexer geometry cannot be split at the wrong row.
 INDEXER_QUERY_ROWS = 512
+
+# The checkpoints this converter knows. Both are `qwen4_exp` underneath --
+# Qwen4-35B-A3B's `qwen4_moe` is a transformers subclass with no changes -- so
+# they share every rule here and differ only in geometry, which is read from
+# each one's own config.
+KNOWN_REPOS = ("Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen4-35B-A3B")
 OUTPUT_SHARD_BYTES = 4 << 30
 
 # --- PLE constants, per the transformers reference -------------------------
@@ -126,6 +144,18 @@ def _find_nth_prime_after(start: int, count: int) -> int:
         while not _is_prime(prime):
             prime += 1
     return prime
+
+
+def indexer_query_rows(text_config: dict) -> int:
+    """Rows of the fused `index_qk_proj` that are the query projection.
+
+    A config that does not state the indexer geometry (the synthetic ones the
+    tests serve) keeps the module default rather than guessing another.
+    """
+    heads, dim = text_config.get("indexer_n_heads"), text_config.get("indexer_head_dim")
+    if heads is None or dim is None:
+        return INDEXER_QUERY_ROWS
+    return int(heads) * int(dim)
 
 
 def ple_constants(text_config: dict) -> dict:
@@ -561,6 +591,12 @@ def download(shard: str, work: Path) -> Path:
     """
     dest = work / shard
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # A shard kept by an earlier run (`--keep-shards`) is used as it is, once
+    # its header and payload agree: that is how the 4-bit and 8-bit builds of
+    # one model come from a single download. A partial file fails the check
+    # and is resumed below exactly as before.
+    if dest.exists() and read_shard_header(dest) is not None:
+        return dest
     delay = 5
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         url = f"{BASE}/{shard}"
@@ -938,10 +974,18 @@ TOKENIZER_FILES = (
 )
 
 
+# Where a checkpoint keeps the conventional Hugging Face tokenizer. Qwen 4's
+# root holds a tiktoken vocabulary and a Python chat encoder that need
+# `trust_remote_code`; the same BPE vocabulary as Qwen 3.5, with a Jinja chat
+# template, ships in `tokenizer-compat/`, and that is what Emone reads.
+TOKENIZER_DIRS = {"Qwen/Qwen4-35B-A3B": "tokenizer-compat/"}
+
+
 def fetch_tokenizer(out: Path) -> None:
     """Copy the tokenizer beside the weights, so the snapshot stands alone."""
+    subdir = TOKENIZER_DIRS.get(REPO, "")
     for name, required in TOKENIZER_FILES:
-        url = f"{BASE}/{name}"
+        url = f"{BASE}/{subdir}{name}"
         result = subprocess.run(["curl", "-sfL", "--max-time", "300", url], capture_output=True)
         if result.returncode != 0 or not result.stdout:
             if required:
@@ -1065,6 +1109,7 @@ def reusable_table_path(reuse: Path, constants: dict) -> Path:
 
 
 def main() -> int:
+    global HF_ENDPOINT, BASE, REPO, INDEXER_QUERY_ROWS
     ap = argparse.ArgumentParser()
     ap.add_argument("--plan", action="store_true")
     ap.add_argument(
@@ -1079,6 +1124,19 @@ def main() -> int:
     )
     ap.add_argument("--output", type=Path)
     ap.add_argument("--work", type=Path, help="scratch for in-flight shards")
+    ap.add_argument(
+        "--repo",
+        default=REPO,
+        choices=KNOWN_REPOS,
+        help=f"checkpoint to convert (default {REPO})",
+    )
+    ap.add_argument(
+        "--keep-shards",
+        action="store_true",
+        help="keep each fetched checkpoint shard in --work after converting it, "
+        "so a second build at the other --bits reads them instead of "
+        "downloading the checkpoint again",
+    )
     ap.add_argument(
         "--reuse-ngram-table",
         type=Path,
@@ -1102,7 +1160,7 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    global HF_ENDPOINT, BASE
+    REPO = args.repo
     HF_ENDPOINT = args.endpoint.rstrip("/")
     BASE = endpoint_base(HF_ENDPOINT)
 
@@ -1139,6 +1197,13 @@ def main() -> int:
         return 0
 
     if args.plan or not args.output:
+        # The plan's split of `index_qk_proj` follows the config when one can
+        # be read; a mirror serving only the weights keeps the default.
+        try:
+            planned = fetch_json(args.config, "config.json")
+            INDEXER_QUERY_ROWS = indexer_query_rows(planned["text_config"])
+        except (subprocess.CalledProcessError, KeyError, json.JSONDecodeError):
+            pass
         plan(index, args.bits)
         return 0
 
@@ -1171,6 +1236,7 @@ def main() -> int:
 
     config = fetch_json(args.config, "config.json")
     text_config = config["text_config"]
+    INDEXER_QUERY_ROWS = indexer_query_rows(text_config)
     work = args.work or (args.output.parent / "qwen38-shards")
     work.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -1284,7 +1350,8 @@ def main() -> int:
         done += 1
         print(f"[{done}/{len(shards)}] {item.name}", flush=True)
         convert_shard(item, writer, ngram, args.bits)
-        item.unlink()
+        if not args.keep_shards:
+            item.unlink()
 
     writer.finish()
     ngram.finish()

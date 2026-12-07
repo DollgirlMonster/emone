@@ -136,6 +136,14 @@ import Emone
                 "--max-context", "262145",
             ])
         }
+        // A model trained to 1M runs it natively; the runner holds any other
+        // model to its own limit once it knows which one is loaded.
+        let million = try Args.parse([
+            "--model", "m.gturbo", "--prompt", "hi",
+            "--max-context", "1048576",
+        ])
+        #expect(million.maxContext == 1_048_576)
+        #expect(million.ropeScalingMode == .none)
     }
 
     @Test func topKZeroRequiresTopPToBeDisabled() throws {

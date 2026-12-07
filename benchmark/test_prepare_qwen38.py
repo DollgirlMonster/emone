@@ -658,3 +658,116 @@ class FinishedOutputGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(prepare is None, f"prepare_qwen38 unavailable: {IMPORT_ERROR}")
+class Qwen4CheckpointTests(unittest.TestCase):
+    """Qwen4-35B-A3B through the same converter: what differs is read from its
+    config, and the 8-bit build can reuse the 4-bit build's download."""
+
+    # The fields of Qwen/Qwen4-35B-A3B's text_config the converter reads.
+    TEXT_CONFIG = {
+        "heads_per_ngram": 8,
+        "ngram_size": 3,
+        "ngram_vocab_size_base": 10_000_000,
+        "make_ngram_vocab_size_divisible_by": 512,
+        "vocab_size": 248_320,
+        "ple_embed_dim": 2048,
+        "eos_token_id": 248044,
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+    }
+
+    def test_the_indexer_split_follows_the_config(self) -> None:
+        self.assertEqual(prepare.indexer_query_rows(self.TEXT_CONFIG), 512)
+        self.assertEqual(
+            prepare.indexer_query_rows({"indexer_n_heads": 2, "indexer_head_dim": 64}), 128
+        )
+        # A config without the indexer keys keeps the module default.
+        self.assertEqual(prepare.indexer_query_rows({}), prepare.INDEXER_QUERY_ROWS)
+
+    def test_ple_constants_at_the_35b_geometry(self) -> None:
+        constants = prepare.ple_constants(self.TEXT_CONFIG)
+        sizes = constants["ngram_heads_vocab_sizes"]
+        offsets = constants["ngram_heads_offsets"]
+        self.assertEqual(constants["ple_n_heads"], 16)
+        self.assertEqual(constants["ple_head_dim"], 128)
+        self.assertEqual(len(sizes), 16)
+        # Sixteen consecutive primes above the base, each head's rows starting
+        # where the previous head's end.
+        self.assertTrue(all(prepare._is_prime(s) for s in sizes))
+        self.assertGreater(sizes[0], 10_000_000)
+        self.assertEqual(sizes, sorted(set(sizes)))
+        self.assertEqual(offsets[0], 0)
+        for i in range(1, 16):
+            self.assertEqual(offsets[i], offsets[i - 1] + sizes[i - 1])
+        # Seed 1234 at PLE index 0: the same multipliers the 125B uses, since
+        # neither the seed nor the unigram vocabulary differs.
+        self.assertEqual(len(constants["layer_multipliers"]), 3)
+        self.assertTrue(all(m % 2 == 1 for m in constants["layer_multipliers"]))
+        self.assertEqual(constants["eos_token_id"], 248044)
+
+    def test_a_kept_whole_shard_is_not_downloaded_again(self) -> None:
+        import numpy as np
+
+        root = pathlib.Path(tempfile.mkdtemp(prefix="kept-shard-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        shard = "model-00001-of-00033.safetensors"
+        write_shard(root / shard, {"a.weight": np.zeros((4, 4), np.float32)})
+
+        def run(command, **_kwargs):
+            raise AssertionError(f"downloaded a kept shard: {command}")
+
+        with mock.patch.object(prepare.subprocess, "run", run):
+            self.assertEqual(prepare.download(shard, root), root / shard)
+
+    def test_a_kept_partial_shard_is_resumed(self) -> None:
+        import numpy as np
+
+        root = pathlib.Path(tempfile.mkdtemp(prefix="kept-partial-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        shard = "model-00001-of-00033.safetensors"
+        raw = write_shard(root / shard, {"a.weight": np.zeros((4, 4), np.float32)})
+        (root / shard).write_bytes(raw[:-8])
+        calls = []
+
+        def run(command, **_kwargs):
+            calls.append(command)
+            (root / shard).write_bytes(raw)
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(prepare.subprocess, "run", run):
+            prepare.download(shard, root)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-C", calls[0])
+
+
+@unittest.skipIf(prepare is None, f"prepare_qwen38 unavailable: {IMPORT_ERROR}")
+class Qwen4TokenizerTests(unittest.TestCase):
+    """Qwen 4's root tokenizer is tiktoken plus remote code; the snapshot must
+    take the conventional one from `tokenizer-compat/` and land it at the root."""
+
+    def test_qwen4_reads_the_compat_directory(self) -> None:
+        root = pathlib.Path(tempfile.mkdtemp(prefix="qwen4-tokenizer-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        base = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main"
+        seen: list[str] = []
+
+        def run(command, **_kwargs):
+            seen.append(command[-1])
+            return subprocess.CompletedProcess(command, 0, b"data")
+
+        with (
+            mock.patch.object(prepare, "REPO", "Qwen/Qwen4-35B-A3B"),
+            mock.patch.object(prepare, "BASE", base),
+            mock.patch.object(prepare.subprocess, "run", run),
+        ):
+            prepare.fetch_tokenizer(root)
+        self.assertEqual(len(seen), len(prepare.TOKENIZER_FILES))
+        for url in seen:
+            self.assertTrue(url.startswith(f"{base}/tokenizer-compat/"), url)
+        for name, _required in prepare.TOKENIZER_FILES:
+            self.assertTrue((root / name).exists(), name)
+
+    def test_qwen38_still_reads_the_root(self) -> None:
+        self.assertNotIn(prepare.REPO, prepare.TOKENIZER_DIRS)

@@ -229,6 +229,13 @@ public struct ArchConfig: Sendable, Equatable {
     /// Qwen3.8-Flash-Next community quantizations. The manifest records the
     /// per-slot value; this is the architecture-level default for planning.
     public let quantGroupSize: Int
+    /// The longest context the model was trained for at its own RoPE
+    /// frequencies, so it runs there with no scaling. Past it, YaRN is the only
+    /// way on. 262,144 for every Qwen 3.5/3.6-era model and the 125B
+    /// Qwen3.8-Flash-Next; Qwen4-35B-A3B is trained to 1,048,576 natively, and
+    /// stretching its RoPE with YaRN to reach a length it already covers would
+    /// move every position away from what it learned.
+    public let nativeContextTokens: Int
 
     public init(
         hiddenSize: Int,
@@ -265,7 +272,8 @@ public struct ArchConfig: Sendable, Equatable {
         sparseIndexer: SparseIndexerConfig = .none,
         ple: PLEConfig = .none,
         routerNormTopK: Bool = false,
-        quantGroupSize: Int = 64
+        quantGroupSize: Int = 64,
+        nativeContextTokens: Int = 262_144
     ) {
         self.hiddenSize = hiddenSize
         self.intermediateSize = intermediateSize
@@ -302,6 +310,7 @@ public struct ArchConfig: Sendable, Equatable {
         self.ple = ple
         self.routerNormTopK = routerNormTopK
         self.quantGroupSize = quantGroupSize
+        self.nativeContextTokens = nativeContextTokens
     }
 
     /// Canonical Qwen3.6-35B-A3B baseline: a 40-layer hybrid of 30
@@ -450,6 +459,72 @@ public struct ArchConfig: Sendable, Equatable {
         // (benchmark/emone_quant_fidelity.py decodes it correctly at 64).
         // The design record had assumed 32 from the Vontra checkpoints.
         quantGroupSize: 64)
+
+    /// Qwen4-35B-A3B (`qwen4_moe`, text-only). The same `qwen4_exp`
+    /// architecture as Qwen3.8-Flash-Next -- `qwen4_moe` is a transformers
+    /// subclass that changes nothing -- at Qwen 3.6's MoE shape: hidden 2048,
+    /// 40 layers, 256 experts with top-8. Every value below is the official
+    /// checkpoint's config.json (2026-12-03 release). It shares
+    /// `.qwen38flash` because every kernel and tensor name is the family's;
+    /// `resolved(forFamily:directoryURL:)` picks it by the manifest's geometry.
+    public static let qwen4_35B_A3B = ArchConfig(
+        hiddenSize: 2048,
+        intermediateSize: 512,
+        moeIntermediateSize: 512,
+        numHeads: 16,
+        numKVHeads: 2,
+        numFullKVHeads: 2,
+        headDim: 256,
+        fullHeadDim: 256,
+        vocabSize: 248_320,
+        slidingWindow: 0,
+        finalLogitSoftcap: 0.0,
+        ropeTheta: 10_000_000.0,
+        fullRopeTheta: 10_000_000.0,
+        partialRotaryFactor: 0.25,
+        numLayers: 40,
+        numExperts: 256,
+        topKExperts: 8,
+        tieWordEmbeddings: false,
+        attentionKEqV: false,
+        fullAttentionLayerMask: Self.qwen36LayerMask(),
+        hiddenActivation: "silu",
+        family: .qwen38flash,
+        attnOutputGate: true,
+        attentionScale: 0.0625,  // 256^-0.5
+        embeddingScaledBySqrtHidden: false,
+        routerScaled: false,
+        ffnSandwichNorms: false,
+        sharedExpertGated: true,
+        ropeNeoxSubdim: true,
+        linearAttention: LinearAttentionConfig(
+            numKHeads: 16, numVHeads: 32,
+            keyHeadDim: 128, valueHeadDim: 128,
+            convKernelSize: 4,
+            outputGate: .sigmoid),
+        hyperConnections: HyperConnectionConfig(count: 4, lowRank: 256),
+        sparseIndexer: SparseIndexerConfig(
+            numHeads: 4, numKVHeads: 1, headDim: 128,
+            budget: 2048, compressRatio: 4),
+        ple: PLEConfig(
+            layerIndices: [1],  // config ple_layer_ids [2] is 1-based
+            embedDim: 2048,
+            convKernelSize: 4,
+            ngramSize: 3,
+            vocabSizeBase: 10_000_000,
+            headsPerNgram: 8,
+            vocabDivisor: 512,
+            seed: 1234),
+        routerNormTopK: true,
+        quantGroupSize: 64,
+        // max_position_embeddings 1,048,576 at the default RoPE type:
+        // trained to 1M natively, so no YaRN.
+        nativeContextTokens: 1_048_576)
+
+    /// Every geometry the `.qwen38flash` family ships at. The family is one
+    /// architecture at two sizes, so the preset is chosen by the manifest's
+    /// hidden size and depth rather than by the family alone.
+    public static let qwen4ExpVariants: [ArchConfig] = [.qwen38FlashNext, .qwen4_35B_A3B]
 
     /// The Qwen3.8-Flash-Next MTP draft. One full-attention layer, no
     /// DeltaNet, no n-gram block; everything else is the target's geometry

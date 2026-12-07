@@ -37,6 +37,35 @@ struct QSAIndexerTests {
         return (0..<count).filter { ptr[$0] != 0 }
     }
 
+    /// The key stores start small and double as a conversation grows, keeping
+    /// what they hold: a 1M ceiling costs nothing until it is used.
+    @Test("Key stores grow by doubling and keep their contents")
+    func keyStoresGrowByDoubling() throws {
+        let indexer = try QSAIndexer(
+            context: try MetalContext(), config: Self.config,
+            ropeTheta: 10_000_000, capacity: 4_096, initialStoredTokens: 256)
+        #expect(indexer.storedCapacity == 256)
+        let row = Self.config.headDim
+        let destination = try indexer.rawKeyDestination(layer: 3, startPosition: 0)
+        #expect(destination.buffer.length >= 256 * row * MemoryLayout<Float16>.stride)
+        let written = destination.buffer.contents().bindMemory(
+            to: Float16.self, capacity: 256 * row)
+        for i in 0..<(256 * row) { written[i] = Float16(Float(i % 1_000) / 8) }
+
+        try indexer.reserve(tokens: 600)
+        #expect(indexer.storedCapacity == 1_024)  // 256 -> 512 -> 1024
+        let grown = try indexer.rawKeyDestination(layer: 3, startPosition: 0)
+        #expect(grown.buffer.length >= 1_024 * row * MemoryLayout<Float16>.stride)
+        let kept = grown.buffer.contents().bindMemory(to: Float16.self, capacity: 256 * row)
+        #expect((0..<(256 * row)).allSatisfy { kept[$0] == Float16(Float($0 % 1_000) / 8) })
+
+        // Never past the ceiling, and a reset starts small again.
+        try indexer.reserve(tokens: 100_000)
+        #expect(indexer.storedCapacity == 4_096)
+        indexer.reset()
+        #expect(indexer.storedCapacity == 256)
+    }
+
     @Test("Inside the window nothing is selected")
     func denseWindowSkipsSelection() throws {
         let indexer = try Self.makeIndexer()
