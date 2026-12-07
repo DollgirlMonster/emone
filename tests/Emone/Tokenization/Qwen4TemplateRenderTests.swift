@@ -101,14 +101,14 @@ struct Qwen4TemplateRenderTests {
 
 @Suite("Chat template rewrite for the Swift Jinja parser")
 struct ChatTemplateCompatibilityTests {
-    private typealias C = ChatTemplateCompatibility
+    private typealias Compat = ChatTemplateCompatibility
 
     @Test("A loop variable named call is renamed everywhere it is a name")
     func renamesTheName() {
         let template =
             "{%- for call in tools or [] -%}{%- if call is mapping -%}{{ call.id }}{%- endif -%}{%- endfor -%}"
         #expect(
-            C.parserCompatible(template)
+            Compat.parserCompatible(template)
                 == "{%- for emone_call in tools or [] -%}{%- if emone_call is mapping -%}"
                 + "{{ emone_call.id }}{%- endif -%}{%- endfor -%}")
     }
@@ -123,14 +123,14 @@ struct ChatTemplateCompatibilityTests {
             "no tags at all",
         ]
         for template in untouched {
-            #expect(C.parserCompatible(template) == template, "\(template)")
+            #expect(Compat.parserCompatible(template) == template, "\(template)")
         }
     }
 
     @Test("A template with no call comes back as it was")
     func identity() {
         let template = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
-        #expect(C.parserCompatible(template) == template)
+        #expect(Compat.parserCompatible(template) == template)
     }
 
     @Test("The installed Qwen 4 template changes in exactly its three call lines")
@@ -140,7 +140,7 @@ struct ChatTemplateCompatibilityTests {
                 forResource: "Qwen4ChatMLTokenizer", withExtension: nil, subdirectory: "Fixtures"))
         let raw = try String(
             contentsOf: url.appendingPathComponent("chat_template.jinja"), encoding: .utf8)
-        let patched = C.parserCompatible(raw)
+        let patched = Compat.parserCompatible(raw)
         let before = raw.components(separatedBy: "\r\n")
         let after = patched.components(separatedBy: "\r\n")
         #expect(before.count == after.count)
