@@ -380,6 +380,24 @@ public struct ModelProfile: Sendable, Equatable {
                 true, true, false, false, true, false, false, false, false, false, false, false,
                 false, false, false
             ),
+            // Qwen4-35B-A3B: the Qwen3.8 architecture at Qwen 3.6's MoE shape
+            // (40 layers x 256 experts, top-8, 1.77 MB an expert at 4-bit), so
+            // it fell back to the 125B's family budget, 12 GiB (192 slots), and
+            // re-read experts from the drive while Qwen 3.6, same expert set,
+            // held all 256. 2026-12-07, M1 Max, warm server, four prompts, thinking
+            // off: 19.7-22.0 tok/s decode against Qwen 3.6's 63.0-67.4
+            // (TinyTitan-24n). This row changes only what does not move numerics:
+            // 17 GiB, the whole expert set as on the Qwen 3.6 4-bit row, and the
+            // cache held wired through prefill as on every 35B row. Prefetch,
+            // sampling, the chunk and every kernel switch stay the family's:
+            // none of them is measured on this model, and the prefill switches
+            // would need their own surprisal check.
+            Key("qwen4-35b-a3b", 4): (
+                17 << 30, 1, nil,
+                GenerationDefaults.qwen38Thinking,
+                true, true, false, false, true, false, false, false, false, false, false, false,
+                false, false, false
+            ),
             // Qwen3.8-27B: the Qwen3.8 generation's dense model, served by the
             // Qwen 3.5 dense family (same `qwen3_5_text` architecture). Dense,
             // so there is no expert cache or prefetch ring: the budget and depth

@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 import Testing
 
 @testable import Emone
@@ -20,7 +21,7 @@ import Testing
                 #expect(p.key == ModelProfile.Key(id, bits))
             }
         }
-        #expect(ModelProfile.table.count == 14)
+        #expect(ModelProfile.table.count == 15)
     }
 
     /// The decision models (Kev, Rev) ship at 8 bits only, so they are checked
@@ -328,5 +329,37 @@ import Testing
         ] {
             #expect(p.summary.contains(needle), Comment(rawValue: needle))
         }
+    }
+
+    /// Qwen 4 4-bit holds its whole expert set, as Qwen 3.6 4-bit does (same
+    /// MoE shape), and its cache stays wired; nothing that moves numerics
+    /// changes from the family default it ran on before (TinyTitan-24n).
+    @Test func qwen4FourBitHoldsEveryExpertAndChangesNothingElse() {
+        let row = ModelProfile.resolve(
+            modelID: "qwen4-35b-a3b-4bit", family: .qwen38flash, weightBits: 4,
+            environment: [:])
+        let family = ModelProfile.resolve(
+            modelID: "not-a-tabled-model", family: .qwen38flash, weightBits: 4,
+            environment: [:])
+        #expect(row.isTabled && row.key == ModelProfile.Key("qwen4-35b-a3b", 4))
+        #expect(row.expertCacheBudgetBytes == 17 << 30)
+        #expect(row.expertCacheBudgetBytes >= 256 * 40 * 1_770_000, "every expert fits")
+        #expect(row.keepExpertCacheWired)
+        #expect(!family.keepExpertCacheWired)
+        var rest = row
+        rest.expertCacheBudgetBytes = family.expertCacheBudgetBytes
+        rest.keepExpertCacheWired = family.keepExpertCacheWired
+        #expect(rest.prefetchDepth == family.prefetchDepth)
+        #expect(rest.prefillChunkTokens == family.prefillChunkTokens)
+        #expect(rest.sampling == family.sampling)
+        #expect(
+            rest.summary.replacingOccurrences(of: "qwen4-35b-a3b", with: "x")
+                .replacingOccurrences(of: " tabled ", with: " ")
+                == family.summary.replacingOccurrences(of: "not-a-tabled-model", with: "x")
+                .replacingOccurrences(of: " family-default ", with: " "))
+        let eight = ModelProfile.resolve(
+            modelID: "qwen4-35b-a3b-8bit", family: .qwen38flash, weightBits: 8,
+            environment: [:])
+        #expect(!eight.isTabled, "8-bit is not measured yet")
     }
 }
