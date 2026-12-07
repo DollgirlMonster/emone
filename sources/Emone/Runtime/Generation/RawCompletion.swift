@@ -158,8 +158,26 @@ public func runRawCompletion(
             throw GeneratorError.invalidGenerationConfig(
                 "constrained decoding does not support the MTP decode path")
         }
-        return try await runStreamingMTPCompletion(
+        return try await runBlockSpeculativeCompletion(
             decoder: mtp,
+            tokenizer: tokenizer,
+            promptIds: promptIds,
+            config: config,
+            scratch: scratch,
+            prefillConfig: prefillConfig,
+            start: start,
+            shouldStop: shouldStop,
+            onProgress: onProgress)
+    }
+    if let dflash = producer as? DFlashSpeculativeDecoder {
+        // One drafter drafts for one sequence, greedily, and never consults a
+        // grammar: the same limits as MTP above.
+        guard slot == 0, config.constraint == nil else {
+            throw GeneratorError.invalidGenerationConfig(
+                "the DFlash decode path is single-sequence and unconstrained")
+        }
+        return try await runBlockSpeculativeCompletion(
+            decoder: dflash,
             tokenizer: tokenizer,
             promptIds: promptIds,
             config: config,
@@ -337,18 +355,7 @@ public func runRawCompletion(
 
     let decodeStart = Date()
     let prefillSeconds = decodeStart.timeIntervalSince(prefillStart)
-    if ProcessInfo.processInfo.environment["EMONE_ANE_MEMORY_TRACE"] == "1" {
-        // The other end of the TT-004 question: whatever the ANE's E5RT arena
-        // was, is it still resident once decode begins? Compare this line
-        // between an ANE-prefilled run and a GPU-prefilled one.
-        FileHandle.standardError.write(
-            Data(
-                String(
-                    format:
-                        "[ane-mem] decode-start footprint=%.1f MiB prompt=%d tok\n",
-                    ProcessMemory.physFootprintMiB(), promptIds.count
-                ).utf8))
-    }
+    traceDecodeStartMemory(promptTokens: promptIds.count)
     // The scratch sampler persists across generations; its incremental
     // repetition-penalty history is per-generation (R25).
     scratch.sampler.resetPenaltyHistory()
@@ -468,8 +475,73 @@ public func runRawCompletion(
         uncommittedBoundaryTokenIDs: uncommittedBoundaryTokenIDs)
 }
 
-private func runStreamingMTPCompletion(
-    decoder: StreamingMTPDecoder,
+/// A decoder that commits several tokens a step (MTP, DFlash): prepared on a
+/// prompt, then advanced past each boundary token. Greedy only.
+protocol BlockSpeculativeDecoding: AnyObject, Sendable {
+    /// Prefills `promptIds` (from `cached` when the KV already holds that
+    /// many of its tokens) and returns the first token. `onProgress` gets the
+    /// positions prefilled so far.
+    func prepareBlocks(
+        promptIds: [Int32], cached: Int, config: GenerationConfig,
+        prefillConfig: PrefillRuntimeConfig, logits: MTLBuffer, onProgress: (Int) -> Void
+    ) async throws -> Int32
+    /// Commits `boundaryToken` and returns the tokens one step yields after
+    /// it (at most `limit`), the first `backedPrefixCount` already in the KV.
+    func advanceBlocks(
+        boundaryToken: Int32, limit: Int
+    ) async throws -> (tokenIDs: [Int32], backedPrefixCount: Int)
+    /// The target's KV position.
+    var blockPosition: Int { get }
+}
+
+extension StreamingMTPDecoder: BlockSpeculativeDecoding {
+    func prepareBlocks(
+        promptIds: [Int32], cached: Int, config: GenerationConfig,
+        prefillConfig: PrefillRuntimeConfig, logits: MTLBuffer, onProgress: (Int) -> Void
+    ) async throws -> Int32 {
+        guard cached == 0 else {
+            throw GeneratorError.invalidContinuation(
+                "MTP continuation snapshots are not yet persisted; start a fresh request")
+        }
+        return try await prepare(
+            promptIds: promptIds, config: config, prefillConfig: prefillConfig, logits: logits,
+            onProgress: onProgress)
+    }
+
+    func advanceBlocks(
+        boundaryToken: Int32, limit: Int
+    ) async throws -> (tokenIDs: [Int32], backedPrefixCount: Int) {
+        let batch = try await advance(boundaryToken: boundaryToken)
+        return (batch.tokenIDs, batch.backedPrefixCount)
+    }
+
+    var blockPosition: Int { targetPosition }
+}
+
+extension DFlashSpeculativeDecoder: BlockSpeculativeDecoding {
+    func prepareBlocks(
+        promptIds: [Int32], cached: Int, config: GenerationConfig,
+        prefillConfig: PrefillRuntimeConfig, logits: MTLBuffer, onProgress: (Int) -> Void
+    ) async throws -> Int32 {
+        guard fits(promptTokens: promptIds.count) else {
+            throw GeneratorError.contextOverflow(
+                prompt: promptIds.count, maxNew: 0,
+                maxContext: drafter.maxContext - drafter.config.blockSize - 1)
+        }
+        return try await prepare(promptIds: promptIds, cached: cached, onProgress: onProgress)
+    }
+
+    func advanceBlocks(
+        boundaryToken: Int32, limit: Int
+    ) async throws -> (tokenIDs: [Int32], backedPrefixCount: Int) {
+        try await advance(boundaryToken: boundaryToken, limit: limit)
+    }
+
+    var blockPosition: Int { runner.continuationPosition }
+}
+
+private func runBlockSpeculativeCompletion(
+    decoder: any BlockSpeculativeDecoding,
     tokenizer: GFTokenizer,
     promptIds: [Int32],
     config: GenerationConfig,
@@ -481,15 +553,17 @@ private func runStreamingMTPCompletion(
 ) async throws -> RawDecodeResult {
     try config.validate()
     guard config.isPureGreedy else { throw StreamingMTPError.greedyOnly }
-    guard case .reset = start else {
-        throw GeneratorError.invalidContinuation(
-            "MTP continuation snapshots are not yet persisted; start a fresh request")
-    }
     guard !promptIds.isEmpty else { throw GeneratorError.emptyPrompt }
+    let cached: Int
+    switch start {
+    case .reset: cached = 0
+    case .resume(let count): cached = count
+    }
 
     let prefillStart = Date()
-    var boundary = try await decoder.prepare(
+    var boundary = try await decoder.prepareBlocks(
         promptIds: promptIds,
+        cached: cached,
         config: config,
         prefillConfig: prefillConfig,
         logits: scratch.logits
@@ -498,18 +572,7 @@ private func runStreamingMTPCompletion(
     }
     let decodeStart = Date()
     let prefillSeconds = decodeStart.timeIntervalSince(prefillStart)
-    if ProcessInfo.processInfo.environment["EMONE_ANE_MEMORY_TRACE"] == "1" {
-        // The other end of the TT-004 question: whatever the ANE's E5RT arena
-        // was, is it still resident once decode begins? Compare this line
-        // between an ANE-prefilled run and a GPU-prefilled one.
-        FileHandle.standardError.write(
-            Data(
-                String(
-                    format:
-                        "[ane-mem] decode-start footprint=%.1f MiB prompt=%d tok\n",
-                    ProcessMemory.physFootprintMiB(), promptIds.count
-                ).utf8))
-    }
+    traceDecodeStartMemory(promptTokens: promptIds.count)
 
     var detok = GFDetokenizer(tokenizer: tokenizer)
     var stopMatcher = StreamingStopMatcher(stops: config.stopStrings)
@@ -570,7 +633,8 @@ private func runStreamingMTPCompletion(
         // it to the target KV succeeds (R10): "reported backed" strictly means
         // "committed by a completed advance", so the final boundary token is
         // always accounted for in `kvBackedTokenIDs`.
-        let batch = try await decoder.advance(boundaryToken: boundary)
+        let batch = try await decoder.advanceBlocks(
+            boundaryToken: boundary, limit: config.maxNewTokens - generated)
         backedHistory.append(boundary)
         pending = batch.tokenIDs.enumerated().map { index, token in
             (token, index < batch.backedPrefixCount)
@@ -582,15 +646,28 @@ private func runStreamingMTPCompletion(
 
     return RawDecodeResult(
         prefillTokens: promptIds.count,
-        cachedPromptTokens: 0,
-        computedPrefillTokens: promptIds.count,
+        cachedPromptTokens: cached,
+        computedPrefillTokens: promptIds.count - cached,
         prefillSeconds: prefillSeconds,
         newTokens: generated,
         decodeSeconds: Date().timeIntervalSince(decodeStart),
         reason: reason,
-        kvPosition: decoder.targetPosition,
+        kvPosition: decoder.blockPosition,
         kvBackedTokenIDs: backedHistory,
         uncommittedBoundaryTokenIDs: uncommitted)
+}
+
+/// `EMONE_ANE_MEMORY_TRACE=1`: the other end of the TT-004 question.
+/// Whatever the ANE's E5RT arena was, is it still resident once decode begins?
+/// Compare this line between an ANE-prefilled run and a GPU-prefilled one.
+private func traceDecodeStartMemory(promptTokens: Int) {
+    guard ProcessInfo.processInfo.environment["EMONE_ANE_MEMORY_TRACE"] == "1" else { return }
+    FileHandle.standardError.write(
+        Data(
+            String(
+                format: "[ane-mem] decode-start footprint=%.1f MiB prompt=%d tok\n",
+                ProcessMemory.physFootprintMiB(), promptTokens
+            ).utf8))
 }
 
 /// Samples one token id.

@@ -18,11 +18,32 @@ final class GDN {
 
     private let convDecodePSO: MTLComputePipelineState
     private let convPrefillPSO: MTLComputePipelineState
+    /// `gdn_conv_mix_rows`: the prefill conv in decode's summation order.
+    private let convRowsPSO: MTLComputePipelineState
     private let convTailUpdatePSO: MTLComputePipelineState
     private let convTailCheckpointPSO: MTLComputePipelineState
+    /// `gdn_conv_tail_rows_checkpoint`: the tail after each row of a block.
+    private let convTailRowsCheckpointPSO: MTLComputePipelineState
     private let qkNormPSO: MTLComputePipelineState
     private let deltaDecodePSO: MTLComputePipelineState
     private let deltaPrefillPSO: MTLComputePipelineState
+    /// `gdn_delta_step_rows<ROWS, Dk / 32>` by ROWS (2, 4): the sequential
+    /// prefill recurrence with ROWS value rows a simdgroup, the same bits.
+    private let deltaRowsPSOs: [Int: MTLComputePipelineState]
+    /// Value rows a simdgroup carries in the sequential prefill recurrence
+    /// (`EMONE_GDN_STEP_ROWS`, 1 = `gdn_delta_step_prefill`, 2 or 4 =
+    /// `gdn_delta_step_rows`); tests set it. A count without a pipeline, or
+    /// one that does not divide `valueHeadDim / 4`, takes the one-row kernel.
+    var stepRowsPerSimd = GDN.stepRowsDefault
+    static let stepRowsDefault: Int =
+        ProcessInfo.processInfo.environment["EMONE_GDN_STEP_ROWS"]
+        .flatMap { Int($0) }.flatMap { [1, 2, 4].contains($0) ? $0 : nil } ?? 1
+    /// The value rows a simdgroup actually carries: `stepRowsPerSimd` when
+    /// its pipeline exists and it divides `valueHeadDim / 4`, else 1.
+    var stepRowsInUse: Int {
+        let rows = stepRowsPerSimd
+        return deltaRowsPSOs[rows] != nil && config.valueHeadDim % (4 * rows) == 0 ? rows : 1
+    }
     /// The chunked (WY-form) prefill recurrence, when the shape has a
     /// variant (`keyHeadDim` 32, 64 or 128; `valueHeadDim` a multiple of 32)
     /// and the profile turns it on (`ModelProfile.prefillGDNChunked`). It sums
@@ -60,8 +81,10 @@ final class GDN {
         self.config = config
         self.convDecodePSO = try context.pipeline("gdn_conv_mix_decode")
         self.convPrefillPSO = try context.pipeline("gdn_conv_mix_prefill")
+        self.convRowsPSO = try context.pipeline("gdn_conv_mix_rows")
         self.convTailUpdatePSO = try context.pipeline("gdn_conv_tail_update")
         self.convTailCheckpointPSO = try context.pipeline("gdn_conv_tail_checkpoint")
+        self.convTailRowsCheckpointPSO = try context.pipeline("gdn_conv_tail_rows_checkpoint")
         self.qkNormPSO = try context.pipeline(
             "gdn_qk_norm",
             constants: [
@@ -71,6 +94,15 @@ final class GDN {
             ])
         self.deltaDecodePSO = try context.pipeline("gdn_delta_step_decode")
         self.deltaPrefillPSO = try context.pipeline("gdn_delta_step_prefill")
+        var deltaRows: [Int: MTLComputePipelineState] = [:]
+        let perLane = config.keyHeadDim / 32
+        if [1, 2, 4, 8].contains(perLane) {
+            for rows in [2, 4] {
+                deltaRows[rows] = try context.pipeline(
+                    "gdn_delta_step_rows\(rows)_npl\(perLane)")
+            }
+        }
+        self.deltaRowsPSOs = deltaRows
         if chunkedPrefill, [32, 64, 128].contains(config.keyHeadDim),
             config.valueHeadDim % 32 == 0
         {
@@ -206,18 +238,22 @@ final class GDN {
     }
 
     /// Prefill: conv over [tail | chunk rows]; the tail is read-only here.
+    /// `decodeOrder` sums each row's taps as `encodeConvDecode` does, so row t
+    /// is the bits decode writes for that token (`gdn_conv_mix_rows`).
     func encodeConvPrefill(
         commandBuffer: MTLCommandBuffer,
         tail: MTLBuffer, tailOffset: Int = 0,
         qkvRows: MTLBuffer, qkvRowsOffset: Int = 0,
         convWeight: MTLBuffer, convWeightOffset: Int,
         out: MTLBuffer, outOffset: Int = 0,
-        rows: Int
+        rows: Int,
+        decodeOrder: Bool = false
     ) throws {
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
-        encoder.setComputePipelineState(convPrefillPSO)
+        let pipeline = decodeOrder ? convRowsPSO : convPrefillPSO
+        encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(tail, offset: tailOffset, index: 0)
         encoder.setBuffer(qkvRows, offset: qkvRowsOffset, index: 1)
         encoder.setBuffer(convWeight, offset: convWeightOffset, index: 2)
@@ -229,7 +265,7 @@ final class GDN {
         encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 6)
         dispatch2D(
-            encoder, pipeline: convPrefillPSO,
+            encoder, pipeline: pipeline,
             width: config.qkvDim, height: rows)
         encoder.releaseEncoder()
     }
@@ -281,6 +317,39 @@ final class GDN {
         dispatch1D(
             encoder, pipeline: convTailCheckpointPSO,
             threads: (config.convKernelSize - 1) * config.qkvDim)
+        encoder.releaseEncoder()
+    }
+
+    /// The conv tail after each of the first `rows` rows of `qkvRows`, row r
+    /// at `checkpoint + r * (convKernelSize - 1) * qkvDim` halves. Encode it
+    /// before `encodeConvTailUpdate`, which rewrites the tail it reads.
+    func encodeConvTailRowsCheckpoint(
+        commandBuffer: MTLCommandBuffer,
+        tail: MTLBuffer, tailOffset: Int = 0,
+        qkvRows: MTLBuffer,
+        checkpoint: MTLBuffer, checkpointOffset: Int = 0,
+        rows: Int
+    ) throws {
+        guard rows > 0 else { return }
+        guard let encoder = commandBuffer.timedComputeEncoder() else {
+            throw MetalError.commandEncoderFailed
+        }
+        encoder.setComputePipelineState(convTailRowsCheckpointPSO)
+        encoder.setBuffer(tail, offset: tailOffset, index: 0)
+        encoder.setBuffer(qkvRows, offset: 0, index: 1)
+        encoder.setBuffer(checkpoint, offset: checkpointOffset, index: 2)
+        var channels = UInt32(config.qkvDim)
+        var taps = UInt32(config.convKernelSize)
+        var rowCount = UInt32(rows)
+        encoder.setBytes(&channels, length: MemoryLayout<UInt32>.size, index: 3)
+        encoder.setBytes(&taps, length: MemoryLayout<UInt32>.size, index: 4)
+        encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 5)
+        let width = 256
+        encoder.dispatchThreadgroups(
+            MTLSize(
+                width: (config.qkvDim + width - 1) / width,
+                height: config.convKernelSize - 1, depth: rows),
+            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         encoder.releaseEncoder()
     }
 
@@ -360,13 +429,17 @@ final class GDN {
         state: MTLBuffer, stateOffset: Int = 0,
         checkpointState: MTLBuffer? = nil,
         checkpointStateOffset: Int = 0,
+        checkpointRows: Int = 1,
         y: MTLBuffer, yOffset: Int = 0,
-        rows: Int
+        rows: Int,
+        stepwise: Bool = false
     ) throws {
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
-        if let chunkPSO = deltaChunkPrefillPSO, checkpointState == nil {
+        // `stepwise` keeps the sequential recurrence, whose per-token math is
+        // `gdn_delta_step_decode`'s, where the chunked form would be taken.
+        if !stepwise, let chunkPSO = deltaChunkPrefillPSO, checkpointState == nil {
             encoder.setComputePipelineState(chunkPSO)
             encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
             encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
@@ -386,7 +459,8 @@ final class GDN {
             encoder.releaseEncoder()
             return
         }
-        encoder.setComputePipelineState(deltaPrefillPSO)
+        let rowsPerSimd = stepRowsInUse
+        encoder.setComputePipelineState(deltaRowsPSOs[rowsPerSimd] ?? deltaPrefillPSO)
         encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
         encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
         encoder.setBuffer(bProj, offset: bProjOffset, index: 2)
@@ -408,10 +482,17 @@ final class GDN {
         }
         var checkpointEnabled = checkpointState != nil
         encoder.setBytes(&checkpointEnabled, length: MemoryLayout<Bool>.size, index: 14)
+        // `checkpointRows` states after rows 0 ..< checkpointRows, each a whole
+        // [Hv, Dv, Dk] state apart (the MTP pair keeps only row 0).
+        var checkpointRowCount = UInt32(checkpointState == nil ? 0 : checkpointRows)
+        var checkpointStride = UInt32(
+            config.numVHeads * config.valueHeadDim * config.keyHeadDim)
+        encoder.setBytes(&checkpointRowCount, length: MemoryLayout<UInt32>.size, index: 15)
+        encoder.setBytes(&checkpointStride, length: MemoryLayout<UInt32>.size, index: 16)
         encoder.dispatchThreadgroups(
             MTLSize(
                 width: config.numVHeads,
-                height: config.valueHeadDim / 4,
+                height: config.valueHeadDim / (4 * rowsPerSimd),
                 depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
         encoder.releaseEncoder()

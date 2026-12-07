@@ -296,6 +296,44 @@ public enum FastPathCommand {
             return bytes
         }
 
+        // The R-row pass against R decode steps from the same point: the last
+        // row's logits from each, compared bit for bit. Verify is only lossless
+        // where they are identical, and any stage that differs from decode
+        // reaches the last row through attention and the GDN state.
+        func exactness(
+            _ row: ArraySlice<Int32>, at point: DecisionBranchPoint, label: String
+        ) async throws -> String {
+            memset(logits.contents(), 0, vocabBytes)
+            _ = try await runner.prefillChunked(
+                tokens: row, startPosition: point.position, outputMode: .logits,
+                config: config, into: logits, onProgress: { _ in })
+            let verified = Array(
+                UnsafeBufferPointer(
+                    start: logits.contents().bindMemory(
+                        to: Float.self, capacity: model.config.vocabSize),
+                    count: model.config.vocabSize))
+            try await runner.restoreDecisionBranchPoint(point)
+            memset(logits.contents(), 0, vocabBytes)
+            for (step, token) in row.enumerated() {
+                try await runner.produce(
+                    token: token, position: point.position + step, into: logits)
+            }
+            let decoded = Array(
+                UnsafeBufferPointer(
+                    start: logits.contents().bindMemory(
+                        to: Float.self, capacity: model.config.vocabSize),
+                    count: model.config.vocabSize))
+            try await runner.restoreDecisionBranchPoint(point)
+            let differing = zip(verified, decoded).filter { $0.bitPattern != $1.bitPattern }.count
+            let largest = zip(verified, decoded).map { abs($0 - $1) }.max() ?? 0
+            func top(_ values: [Float]) -> Int {
+                values.indices.max { values[$0] < values[$1] } ?? -1
+            }
+            return "EXACT\t\(point.position)\t\(label)\t"
+                + (differing == 0 ? "identical" : "differ") + "\tdiffering=\(differing)"
+                + "\tmax_abs=\(largest)\targmax=\(top(verified))/\(top(decoded))"
+        }
+
         let questionPool = Array(ids.suffix(12 + 6 * (o.ks.max() ?? 0) + 16).dropLast(16))
         // New content M comes from just past the largest N, so it is text
         // the context has not seen.
@@ -351,6 +389,9 @@ public enum FastPathCommand {
                 // EMONE_FASTPATH_TIMELINE=<dir>: rep 1's timed command buffers
                 // (role,start,end) to <dir>/<N>-<R>.csv (needs EMONE_KERNEL_STATS).
                 let timeline = ProcessInfo.processInfo.environment["EMONE_FASTPATH_TIMELINE"]
+                // EMONE_FASTPATH_EXACT=1: after each R's timing, compare the
+                // R-row pass's last-row logits with R decode steps' (`EXACT`).
+                let exact = ProcessInfo.processInfo.environment["EMONE_FASTPATH_EXACT"] == "1"
                 let decision = branchRow(
                     question(k: 2, pool: questionPool), marker: questionPool[0])
                 for entry in rowList.split(separator: ",") {
@@ -400,6 +441,10 @@ public enum FastPathCommand {
                     say(
                         "ROWS\t\(n)\t\(label)\tmedian=\(f1(median(totals)))\tmin=\(f1(totals.min() ?? .nan))\tmax=\(f1(totals.max() ?? .nan))"
                     )
+                    if exact, !decisionRow {
+                        let verdict = try await exactness(row, at: point, label: label)
+                        say(verdict)
+                    }
                 }
             } else {
                 for m in o.ms {

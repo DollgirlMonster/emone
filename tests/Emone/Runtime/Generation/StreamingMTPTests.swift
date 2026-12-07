@@ -129,7 +129,7 @@ import Testing
     /// Full MTP decode-loop smoke on the toy pair: load the target and the
     /// sidecar, construct `StreamingMTPDecoder`, and run a short greedy
     /// completion via `runRawCompletion` (which routes StreamingMTPDecoder
-    /// producers through `runStreamingMTPCompletion`). Asserts tokens are
+    /// producers through `runBlockSpeculativeCompletion`). Asserts tokens are
     /// emitted and the acceptance metrics are reported on the decoder.
     @Test func verifyScheduleControlDefaultsToPairAndFailsClosed() throws {
         #expect(try RuntimeMTPVerifySchedule.environmentValue([:]) == .pair)

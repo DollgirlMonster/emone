@@ -20,6 +20,11 @@ import Emone
 ///   qkv family: baseline (default), bandwidth, unroll2, ulong2
 ///   moe family: moe_phase1, moe_phase2, moe
 ///   gdn family: gdn_inproj (baseline), gdn_inproj_xsh, gdn_inproj_r16
+///   head family: head_int4, head_affine4, head_affine8, head_rows (the
+///     4-bit GEMV over 1 to 8 inputs at the head's and the dense projections'
+///     shapes, decode's and the verify block's ways)
+///   drafter family: drafter_gemm (the DFlash drafter's products and draft
+///     head at its shapes, the runtime's kernels against variants)
 @main
 struct EmoneBench {
 
@@ -56,6 +61,16 @@ struct EmoneBench {
 
         if kernelName.hasPrefix("moe") {
             try runMoE(kernelName: kernelName, iterations: iterations, context: context)
+            return
+        }
+
+        if kernelName == "head_rows" {
+            try runHeadRows(iterations: iterations, context: context)
+            return
+        }
+
+        if kernelName == "drafter_gemm" {
+            try runDrafterGEMM(iterations: iterations, context: context)
             return
         }
 

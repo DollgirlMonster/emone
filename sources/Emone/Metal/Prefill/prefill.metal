@@ -1221,6 +1221,10 @@ PREFILL_DENSE_QMM(32, 32)
 PREFILL_DENSE_QMM(64, 32)
 PREFILL_DENSE_QMM(32, 64)
 PREFILL_DENSE_QMM(64, 64)
+// 16-row tiles (the short branch's body shape): a speculative drafter's head
+// over at most 16 rows, half the padded rows of a 32-row tile.
+PREFILL_DENSE_QMM(16, 32)
+PREFILL_DENSE_QMM(16, 64)
 #undef PREFILL_DENSE_QMM
 
 /// `prefill_dense_qmm_64x64` with float output: the prefill router's logits,

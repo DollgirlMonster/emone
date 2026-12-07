@@ -5,6 +5,9 @@ public struct ServerArguments: Equatable, Sendable {
     public let model: String
     public let mtpModel: String?
     public let mtpMemoryMiB: Int
+    /// `--drafter`: a DFlash block drafter for the model; greedy requests
+    /// decode speculatively, with plain decode's tokens.
+    public let drafter: String?
     public let port: Int
     /// Explicit --model-id value; nil derives the API ID from the installed
     /// manifest (for example qwen3.6-35b-a3b or ornith-1.5-35b-a3b).
@@ -19,11 +22,11 @@ public struct ServerArguments: Equatable, Sendable {
     public let maxConcurrentSequences: Int
 
     /// The width a session's runner and scratch may actually be built with.
-    /// MTP is single-sequence, so it pins the width to one; every plan factory
-    /// reads this rather than re-deriving it, so the single-model path and the
-    /// catalog loader cannot disagree.
+    /// MTP and the DFlash drafter are single-sequence, so either pins the width
+    /// to one; every plan factory reads this rather than re-deriving it, so the
+    /// single-model path and the catalog loader cannot disagree.
     public var sessionSlots: Int {
-        mtpModel == nil ? maxConcurrentSequences : 1
+        mtpModel == nil && drafter == nil ? maxConcurrentSequences : 1
     }
     public let promptCacheMode: ServerPromptCacheMode
     public let promptCacheMaximumEntries: Int
@@ -138,6 +141,10 @@ public struct ServerArguments: Equatable, Sendable {
           --mtp-model <dir>      Optional native Qwen/Ornith MTP sidecar directory.
           --mtp-memory-mib <MiB> Strict incremental MTP budget, 256...512
                                  (default 384).
+          --drafter <dir>        A DFlash block drafter for the model: greedy
+                                 requests decode speculatively, with the tokens
+                                 plain decode gives. One sequence at a time; sets
+                                 EMONE_VERIFY_ROWS=1 and EMONE_PREFILL_ANE=off.
           --port <1...65535>     Loopback port (default 8080).
           --model-id <id>        API model identifier (default derived from the
                                  installed model manifest).
@@ -276,6 +283,7 @@ public struct ServerArguments: Equatable, Sendable {
         var model: String?
         var mtpModel: String?
         var mtpMemoryMiB = StreamingMTPMemoryPlan.defaultBudgetMiB
+        var drafter: String?
         var port = 8080
         var modelIDOverride: String?
         // A ceiling, not a reservation: each model is served at the smaller of
@@ -370,6 +378,11 @@ public struct ServerArguments: Equatable, Sendable {
                     throw ServerArgumentError.invalid("--mtp-model must not be empty")
                 }
                 mtpModel = value
+            case "--drafter":
+                guard !value.isEmpty else {
+                    throw ServerArgumentError.invalid("--drafter must not be empty")
+                }
+                drafter = value
             case "--mtp-memory-mib":
                 guard let parsed = Int(value),
                     StreamingMTPMemoryPlan.allowedBudgetMiB.contains(parsed)
@@ -562,6 +575,7 @@ public struct ServerArguments: Equatable, Sendable {
             let conflicts: [(present: Bool, why: String)] = [
                 (modelIDOverride != nil, "--model-id: every catalog model keeps its own id"),
                 (mtpModel != nil, "--mtp-model: a draft head belongs to one model"),
+                (drafter != nil, "--drafter: a drafter belongs to one model"),
                 (cpu, "--cpu: the catalog knows which engine each model uses"),
             ]
             if let conflict = conflicts.first(where: \.present) {
@@ -585,6 +599,10 @@ public struct ServerArguments: Equatable, Sendable {
                 throw ServerArgumentError.invalid("--max-context is not supported")
             }
         }
+        if drafter != nil, mtpModel != nil || cpu {
+            throw ServerArgumentError.invalid(
+                "--drafter cannot be combined with \(cpu ? "--cpu" : "--mtp-model")")
+        }
         if ropeScalingMode == .yarn, mtpModel != nil {
             throw ServerArgumentError.invalid(
                 "--mtp-model cannot be combined with --rope-scaling yarn")
@@ -598,6 +616,7 @@ public struct ServerArguments: Equatable, Sendable {
             model: model,
             mtpModel: mtpModel,
             mtpMemoryMiB: mtpMemoryMiB,
+            drafter: drafter,
             port: port,
             modelIDOverride: modelIDOverride,
             maxContext: maxContext,

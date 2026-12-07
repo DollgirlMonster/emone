@@ -423,6 +423,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// Nil until the first one; disarmed outside one, so ordinary prefills
     /// are unchanged.
     var decisionReadout: DecisionReadoutCapture?
+    /// The speculative block loop's capture and checkpoint state
+    /// (`RealForwardRunner+SpeculativeBlock.swift`). Nil for every ordinary
+    /// runner, and disarmed between its calls, so other passes are unchanged.
+    var speculativeBlock: SpeculativeBlockSession?
     /// A runtime-LoRA adapter laid over this runner's prefill projections
     /// (`RealForwardRunner+LoRA.swift`, Emone-lmw.11). Nil for every
     /// ordinary runner, so their prefills are unchanged.
@@ -671,9 +675,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 context: context,
                 weightBits: model.embeddingWeightBits)
         self.rms = try RMSNorm(context: context)
+        // The 4-bit head is the largest GEMV a token runs; folded like the
+        // projections (`foldHeadShape`), for decode and the verify block alike.
+        let headShapes: [(m: Int, n: Int)] =
+            model.lmHeadWeightBits == 4 && Self.foldHeadShape
+            ? [(m: cfg.vocabSize, n: cfg.hiddenSize)]
+            : []
         self.int4 = try DequantInt4GEMV(
             context: context,
-            additionalShapes: cfg.decodeInt4GEMVShapes)
+            additionalShapes: cfg.decodeInt4GEMVShapes + headShapes)
+        // The verify block's GEMV pipelines, compiled at load rather than
+        // inside the first verify passes, whose times the loop learns from.
+        if Self.verifyRows { try int4.prepareSharedRowsKR() }
         // One affine dispatcher per width the model's *roles* actually use.
         // Most families need one (their roles share the attention slot); the
         // dense Qwen 3.5 installs need two at once, because their full-attention
@@ -711,6 +724,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.attention = try Attention(context: context)
         self.attention.simdPartialOverride = profile.attentionSimdPartial
         self.attention.longDecodeOverride = profile.decodeLong
+        self.attention.decodeSimdOverride = profile.decodeSimd
         self.kvQuantizer =
             runtimeConfiguration.kvCachePrecision.isQuantized
             ? try KVCacheQuantizer(context: context) : nil
@@ -801,7 +815,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.prefillFinalRowHead = try PrefillFinalRowHeadInt4(
             context: context,
             maxD: cfg.hiddenSize,
-            weightBits: model.lmHeadWeightBits)
+            weightBits: model.lmHeadWeightBits,
+            additionalShapes: headShapes)
 
         // Qwen 3.6 kernels, keyed off the data flags so architectures that
         // never dispatch them pay no PSO compile cost.
@@ -1201,6 +1216,70 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// `EMONE_PREFILL_COALESCE=0` restores one encoder per token.
     static let prefillCoalescedRows =
         ProcessInfo.processInfo.environment["EMONE_PREFILL_COALESCE"] != "0"
+
+    /// EMONE_VERIFY_ROWS=1: a prefill chunk of 2 to `verifyRowsMax` rows --
+    /// a speculative verify pass -- runs its 4-bit dense projections, router
+    /// and shared expert on decode's kernels with each weight read once for
+    /// all the rows (`DequantInt4GEMV.encodeSharedRows`,
+    /// `MoE.encodeRouterRows`, `PrefillSharedExpert.encodeBlockRows`), instead
+    /// of the tiled QMM (`prefillSmallChunkQMM`), the two-row GEMV and the
+    /// eight-tokens-per-threadgroup prefill router. Each row of those stages
+    /// is then the bits decode computes for that token, where the tiled paths
+    /// sum in another order. Opt-in until measured. Projections of at least
+    /// 2048 rows run two output rows per simdgroup and smaller ones one, four
+    /// inputs per block (`DequantInt4GEMV.sharedRowsKernel(m:n:)`);
+    /// `EMONE_VERIFY_ROWS_GEMV=1`, `=4` or `=k1` ... `=k8` forces one kernel
+    /// for all of them, and `=rows` the rule before (four rows per simdgroup
+    /// on projections at least 2048 x 2048). A pass of five or more rows
+    /// streams its inputs instead, in blocks of up to twelve, each weight
+    /// read once a block (`DequantInt4GEMV.streamFromDefault`;
+    /// `EMONE_VERIFY_ROWS_STREAM=<n>` from n rows, `=0` never). The GDN
+    /// conv and recurrence and full attention take decode's arithmetic too
+    /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`; the
+    /// recurrence carries `EMONE_GDN_STEP_ROWS` value rows a simdgroup,
+    /// `GDN.stepRowsDefault`), so the block's last row is the bits R decode
+    /// steps produce (`EMONE_FASTPATH_EXACT=1` checks it end to end).
+    static let verifyRows =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
+    /// The verify kernels' settings, for a run's header or load line:
+    /// "stream from <n>|off, gdn step rows <k>".
+    public static var verifyKernelSettings: String {
+        let from = DequantInt4GEMV.streamFromDefault.map { "from \($0)" } ?? "off"
+        return "stream \(from), gdn step rows \(GDN.stepRowsDefault)"
+    }
+    /// Diagnostic only, never exact: `EMONE_DIAG_SKIP_GDN_CHECKPOINTS=1`
+    /// makes a verify pass write no per-row GDN state or conv-tail
+    /// checkpoints, so a pass that keeps fewer rows than it verified restores
+    /// stale ones and the output drifts from decode's. For timing what the
+    /// checkpoints cost (`EMONE_PREFILL_SPLIT=1`, `prefill_split_gdn_delta`).
+    static let diagnosticSkipBlockCheckpoints =
+        ProcessInfo.processInfo.environment["EMONE_DIAG_SKIP_GDN_CHECKPOINTS"] == "1"
+    static let verifyRowsMax = 16
+    /// The 4-bit LM head's (vocab, hidden) GEMV compiled constant-folded, as
+    /// the decode projections are (`ArchConfig.decodeInt4GEMVShapes`; a
+    /// folded 4096 x 2048 measured 141 GB/s against the generic 102). The
+    /// logits head (the server's, and the verify block's) gets the folded
+    /// one-input, two-row and shared-rows pipelines; each output is held to
+    /// the generic pipeline's bits (`Int4SharedRowsTests`), and
+    /// `EmoneBench head_rows` times both. `EMONE_HEAD_FOLD=0` keeps the
+    /// generic pipelines.
+    static let foldHeadShape =
+        ProcessInfo.processInfo.environment["EMONE_HEAD_FOLD"] != "0"
+    /// `EMONE_VERIFY_ROWS_ATTN=per-row`: a verify block's full attention runs
+    /// `Attention.encodeFull` once per row instead of one pass for the block.
+    /// Both are decode's arithmetic; this is for timing the two.
+    static let verifyRowsAttentionPerRow =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_ATTN"] == "per-row"
+    /// `EMONE_VERIFY_ROWS_MOE=narrow`: a verify block's routed experts run
+    /// one output per simdgroup (`MoE.encodeRoutedRows` as the resident short
+    /// prefill does) instead of the wide kernels. Same bytes; for timing.
+    static let verifyRowsMoENarrow =
+        ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS_MOE"] == "narrow"
+
+    /// Whether a chunk of `tokenCount` rows takes the `verifyRows` stages.
+    static func takesVerifyRows(_ tokenCount: Int) -> Bool {
+        verifyRows && (2...verifyRowsMax).contains(tokenCount)
+    }
 
     /// Diagnostic only: commit, wait and time each stage of a prefill layer
     /// separately (`prefill_split_*` roles). The waits serialize the stages,

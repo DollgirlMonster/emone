@@ -100,6 +100,8 @@ public struct ModelSessionPlan: Sendable {
     public let expertCacheBudgetBytes: Int?
     public let mtpModelDirectory: URL?
     public let mtpMemoryMiB: Int
+    /// A DFlash block drafter for the model (`--drafter`).
+    public let drafterDirectory: URL?
 
     public init(
         modelDirectory: URL,
@@ -119,7 +121,8 @@ public struct ModelSessionPlan: Sendable {
         expertCacheSlots: Int?,
         expertCacheBudgetBytes: Int? = nil,
         mtpModelDirectory: URL?,
-        mtpMemoryMiB: Int
+        mtpMemoryMiB: Int,
+        drafterDirectory: URL? = nil
     ) {
         self.modelDirectory = modelDirectory
         self.maxContext = maxContext
@@ -139,6 +142,7 @@ public struct ModelSessionPlan: Sendable {
         self.expertCacheBudgetBytes = expertCacheBudgetBytes
         self.mtpModelDirectory = mtpModelDirectory
         self.mtpMemoryMiB = mtpMemoryMiB
+        self.drafterDirectory = drafterDirectory
     }
 
     /// The one place a plan is built from the server's arguments.
@@ -153,7 +157,8 @@ public struct ModelSessionPlan: Sendable {
         modelDirectory: URL,
         thinking: ModelThinkingMode,
         reasoningEffort: ModelReasoningEffort?,
-        mtpModelDirectory: URL?
+        mtpModelDirectory: URL?,
+        drafterDirectory: URL? = nil
     ) -> ModelSessionPlan {
         ModelSessionPlan(
             modelDirectory: modelDirectory,
@@ -182,7 +187,8 @@ public struct ModelSessionPlan: Sendable {
             expertCacheSlots: arguments.expertCacheSlots,
             expertCacheBudgetBytes: arguments.expertCacheBudgetBytes,
             mtpModelDirectory: mtpModelDirectory,
-            mtpMemoryMiB: arguments.mtpMemoryMiB)
+            mtpMemoryMiB: arguments.mtpMemoryMiB,
+            drafterDirectory: drafterDirectory)
     }
 
     public func makeSession(
@@ -207,6 +213,7 @@ public struct ModelSessionPlan: Sendable {
             expertCacheBudgetBytes: expertCacheBudgetBytes,
             mtpModelDirectory: mtpModelDirectory,
             mtpMemoryMiB: mtpMemoryMiB,
+            drafterDirectory: drafterDirectory,
             reusingContext: reusingContext)
     }
 
@@ -255,6 +262,6 @@ public struct ModelSessionPlan: Sendable {
             promptCacheMode: ServerModelSession.effectivePromptCacheMode(
                 requested: promptCacheMode,
                 mtpEnabled: mtpModelDirectory != nil,
-                slots: mtpModelDirectory == nil ? slots : 1))
+                slots: mtpModelDirectory == nil && drafterDirectory == nil ? slots : 1))
     }
 }

@@ -97,6 +97,21 @@ public struct ModelProfile: Sendable, Equatable {
     /// with context. Same rule as the prefill switches;
     /// `EMONE_ATTN_DECODE_LONG` overrides.
     public var decodeLong: Bool
+    /// Dense full-attention decode on the simdgroup pass 1 at every length
+    /// (`Attention.decodeSimdEnabled`), the verify block with it. It sums the
+    /// same keys in another order, so it moves decode's bits and ships only
+    /// where measured: `decodeSimdRows`. `EMONE_ATTN_DECODE_SIMD` overrides.
+    public var decodeSimd = false
+
+    /// Rows with `decodeSimd`: Qwen 3.6 4-bit, by reese's call (2026-12-05)
+    /// that decode attention may sum in another order so the speculative
+    /// verify block, which must match decode bit for bit, can take the
+    /// cheaper kernel. M1 Max, 8543718, ABBA over four prompts: plain decode
+    /// 70.5 -> 71.9 tok/s (+2%); verify at 1K context -4.9 ms at 4 rows, -9.4
+    /// at 8, -20.9 at 16. The same pass 1 has carried this row's decode past
+    /// 4,096 keys since 2026-10-09 (`decodeLong`: surprisal +0.002 nats after
+    /// 47,587 of context, no measurable change).
+    public static let decodeSimdRows: Set<Key> = [Key("qwen3.6-35b-a3b", 4)]
     /// Prefill chunks of 3 to 31 tokens on the tiled simdgroup QMM (with
     /// `prefillDenseQMM`) instead of one GEMV per token. Below 32 tokens the
     /// per-token path costs a dispatch per row, so a 15-token chunk was slower
@@ -493,6 +508,8 @@ public struct ModelProfile: Sendable, Equatable {
         if let v = env["EMONE_PREFILL_QSA_PACKED"] { profile.prefillQSAPacked = v == "1" }
         if let v = env["EMONE_PREFILL_ROUTER_LOGITS"] { profile.prefillRouterLogits = v == "1" }
         if let v = env["EMONE_ATTN_DECODE_LONG"] { profile.decodeLong = v == "1" }
+        profile.decodeSimd = decodeSimdRows.contains(profile.key)
+        if let v = env["EMONE_ATTN_DECODE_SIMD"] { profile.decodeSimd = v == "1" }
         profile.prefillSmallChunkQMM = smallChunkQMM.contains(profile.key)
         if let v = env["EMONE_PREFILL_SMALL_QMM"] { profile.prefillSmallChunkQMM = v == "1" }
         profile.prefillFlashKeySplit = flashKeySplitRows.contains(profile.key)
@@ -540,6 +557,7 @@ public struct ModelProfile: Sendable, Equatable {
             + "routed_qmm=\(prefillRoutedQMM) dense_qmm=\(prefillDenseQMM) "
             + "dense_flash=\(prefillDenseFlash) qsa_packed=\(prefillQSAPacked) "
             + "router_logits=\(prefillRouterLogits) decode_long=\(decodeLong) "
+            + "decode_simd=\(decodeSimd) "
             + "small_qmm=\(prefillSmallChunkQMM) flash_split=\(prefillFlashKeySplit)"
     }
 }

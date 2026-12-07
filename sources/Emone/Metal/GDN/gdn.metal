@@ -360,6 +360,46 @@ kernel void gdn_conv_mix_prefill(
     out[t * C + ch] = half(gdn_silu(acc));
 }
 
+// Causal depthwise conv over a verify block in decode's order
+// (EMONE_VERIFY_ROWS): row t gets the bits gdn_conv_mix_decode writes for that
+// token once rows 0..t-1 have entered the tail. gdn_conv_mix_prefill above
+// sums the taps oldest first from zero; decode starts from the current row
+// times the last tap and then adds the history oldest first, which rounds
+// differently (GDNVerifyRowsTests). The tail is read-only, as in prefill.
+kernel void gdn_conv_mix_rows(
+    device const half*  tail     [[buffer(0)]],   // [K-1, C] state entering chunk
+    device const half*  qkv      [[buffer(1)]],   // [T, C] raw rows
+    device const bfloat* conv_w  [[buffer(2)]],   // [C, K]
+    device half*        out      [[buffer(3)]],   // [T, C]
+    constant uint&      channels [[buffer(4)]],
+    constant uint&      taps     [[buffer(5)]],
+    constant uint&      rows     [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint C = channels;
+    const uint K = taps;
+    const uint T = rows;
+    const uint ch = gid.x;
+    const uint t = gid.y;
+    if (ch >= C || t >= T) return;
+
+    const uint history = K - 1u;
+    float acc = float(qkv[t * C + ch]) * float(conv_w[ch * K + (K - 1u)]);
+    for (uint j = 0; j < history; ++j) {
+        // Tap j reads virtual row t + j - history of [tail rows | chunk rows],
+        // which is decode's tail[j] for this token.
+        const int src = int(t) + int(j) - int(history);
+        float value;
+        if (src >= 0) {
+            value = float(qkv[uint(src) * C + ch]);
+        } else {
+            value = float(tail[uint(int(history) + src) * C + ch]);
+        }
+        acc = fma(value, float(conv_w[ch * K + j]), acc);
+    }
+    out[t * C + ch] = half(gdn_silu(acc));
+}
+
 // After a prefill chunk: tail := last K-1 raw rows of [old tail | chunk].
 kernel void gdn_conv_tail_update(
     device half*        tail     [[buffer(0)]],   // [K-1, C]
@@ -429,6 +469,34 @@ kernel void gdn_conv_tail_checkpoint(
     checkpoint[tid] = (row + 1u < history)
         ? tail[(row + 1u) * channels + ch]
         : qkv[ch];
+}
+
+// The conv tail as it stands after each of a block's first `rows` rows:
+// checkpoint row r holds the last K-1 rows of [tail ++ qkv rows 0 ... r], so a
+// speculative block that keeps rows 0 ... r restores exactly the tail decode
+// would have after those tokens. Runs before `gdn_conv_tail_update` rewrites
+// the tail. Row 0 is `gdn_conv_tail_checkpoint`'s output.
+kernel void gdn_conv_tail_rows_checkpoint(
+    device const half* tail       [[buffer(0)]],
+    device const half* qkv        [[buffer(1)]],
+    device half*       checkpoint [[buffer(2)]],   // [rows, K-1, C]
+    constant uint&     channels   [[buffer(3)]],
+    constant uint&     taps       [[buffer(4)]],
+    constant uint&     rows       [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint C = channels;
+    const uint history = taps - 1u;
+    const uint ch = gid.x;
+    const uint j = gid.y;
+    const uint r = gid.z;
+    if (ch >= C || j >= history || r >= rows) return;
+    // Tail row j after row r is virtual row (r + 1 + j) - history, where
+    // qkv row i is virtual row i and the old tail fills the rows below 0.
+    const int src = int(r) + 1 + int(j) - int(history);
+    checkpoint[(r * history + j) * C + ch] = src >= 0
+        ? qkv[uint(src) * C + ch]
+        : tail[uint(int(history) + src) * C + ch];
 }
 
 // ----------------------------------------------------------------------------
@@ -571,6 +639,11 @@ kernel void gdn_delta_step_prefill(
     constant uint&       rowStride [[buffer(12)]], // C, conv_out elements/row
     device float*        checkpointState [[buffer(13)]],
     constant bool&       checkpointEnabled [[buffer(14)]],
+    // The state after rows 0 ..< checkpointRows, row t at float offset
+    // t * checkpointStride: row 0 alone for the MTP pair, all but the last
+    // row for a speculative block, which may keep any prefix of its rows.
+    constant uint&       checkpointRows [[buffer(15)]],
+    constant uint&       checkpointStride [[buffer(16)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tpos [[thread_position_in_threadgroup]]
 ) {
@@ -623,10 +696,11 @@ kernel void gdn_delta_step_prefill(
         }
         out = simd_sum(out);
         if (lane == 0) y[t * Hv * Dv + h * Dv + dv] = half(out);
-        if (checkpointEnabled && t == 0u) {
+        if (checkpointEnabled && t < checkpointRows) {
+            device float* crow = checkpointState + t * checkpointStride
+                + (uint(h) * Dv + dv) * Dk + lane * nPerLane;
             for (uint i = 0; i < nPerLane; ++i) {
-                checkpointState[(uint(h) * Dv + dv) * Dk
-                    + lane * nPerLane + i] = s[i];
+                crow[i] = s[i];
             }
         }
     }
@@ -635,6 +709,159 @@ kernel void gdn_delta_step_prefill(
         srow[lane * nPerLane + i] = s[i];
     }
 }
+
+// `gdn_delta_step_prefill` with each simdgroup carrying ROWS value rows (dv)
+// of one head instead of one, for the short stepwise blocks a verify pass
+// runs. Each step of the recurrence waits on its loads and two simd_sums, so
+// with one dv a simdgroup the kernel's time is about waves x rows x one
+// step's latency. Carrying ROWS dvs interleaves ROWS independent chains and
+// cuts the waves by ROWS, and the next row's q, k, v, a and b are loaded
+// before this row's arithmetic. NPL = Dk / 32, fixed at compile time so the
+// state lives in registers. Every (h, dv)'s arithmetic is the one-row
+// kernel's, operation for operation (the loaded halves are the same values,
+// g and beta the same expressions), so the outputs, checkpoints and final
+// state are its bits (`GDNVerifyRowsTests`).
+//
+// Grid: (Hv, Dv / (4 ROWS)) threadgroups of (32, 4); Dv % (4 ROWS) == 0.
+template <uint ROWS, uint NPL>
+[[kernel]] void gdn_delta_step_rows(
+    device const half*   conv_out [[buffer(0)]],   // [T, C]
+    device const half*   a_proj   [[buffer(1)]],   // [T, Hv]
+    device const half*   b_proj   [[buffer(2)]],   // [T, Hv]
+    device const bfloat* A_log    [[buffer(3)]],   // [Hv]
+    device const bfloat* dt_bias  [[buffer(4)]],   // [Hv]
+    device float*        state    [[buffer(5)]],   // [Hv, Dv, Dk]
+    device half*         y        [[buffer(6)]],   // [T, Hv * Dv]
+    constant uint&       kHeads   [[buffer(7)]],
+    constant uint&       vHeads   [[buffer(8)]],
+    constant uint&       keyDim   [[buffer(9)]],
+    constant uint&       valueDim [[buffer(10)]],
+    constant uint&       rows     [[buffer(11)]],
+    constant uint&       rowStride [[buffer(12)]],
+    device float*        checkpointState [[buffer(13)]],
+    constant bool&       checkpointEnabled [[buffer(14)]],
+    constant uint&       checkpointRows [[buffer(15)]],
+    constant uint&       checkpointStride [[buffer(16)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tpos [[thread_position_in_threadgroup]]
+) {
+    const uint Hk = kHeads;
+    const uint Hv = vHeads;
+    const uint Dk = keyDim;
+    const uint Dv = valueDim;
+    const uint T = rows;
+    const uint C = rowStride;
+    const uint h = tg.x;
+    const uint dv0 = (tg.y * 4u + tpos.y) * ROWS;
+    const uint lane = tpos.x;
+    if (h >= Hv || dv0 >= Dv) return;
+
+    const uint hk = h / (Hv / Hk);
+    const float expA = exp(float(A_log[h]));
+    const float dtb = float(dt_bias[h]);
+
+    float s[ROWS][NPL];
+    for (uint r = 0; r < ROWS; ++r) {
+        device const float* srow = state + (uint(h) * Dv + dv0 + r) * Dk + lane * NPL;
+        for (uint i = 0; i < NPL; ++i) {
+            s[r][i] = srow[i];
+        }
+    }
+
+    // Row t's inputs: this lane's q and k elements, the ROWS v elements, a, b.
+    half qc[NPL], kc[NPL], vc[ROWS];
+    half ac, bc;
+    {
+        device const half* q = conv_out + hk * Dk + lane * NPL;
+        device const half* k = conv_out + Hk * Dk + hk * Dk + lane * NPL;
+        device const half* v = conv_out + 2u * Hk * Dk + h * Dv + dv0;
+        for (uint i = 0; i < NPL; ++i) { qc[i] = q[i]; kc[i] = k[i]; }
+        for (uint r = 0; r < ROWS; ++r) { vc[r] = v[r]; }
+        ac = a_proj[h];
+        bc = b_proj[h];
+    }
+
+    for (uint t = 0; t < T; ++t) {
+        half qn[NPL], kn[NPL], vn[ROWS];
+        half an = ac, bn = bc;
+        for (uint i = 0; i < NPL; ++i) { qn[i] = qc[i]; kn[i] = kc[i]; }
+        for (uint r = 0; r < ROWS; ++r) { vn[r] = vc[r]; }
+        if (t + 1u < T) {
+            const uint row = (t + 1u) * C;
+            device const half* q = conv_out + row + hk * Dk + lane * NPL;
+            device const half* k = conv_out + row + Hk * Dk + hk * Dk + lane * NPL;
+            device const half* v = conv_out + row + 2u * Hk * Dk + h * Dv + dv0;
+            for (uint i = 0; i < NPL; ++i) { qn[i] = q[i]; kn[i] = k[i]; }
+            for (uint r = 0; r < ROWS; ++r) { vn[r] = v[r]; }
+            an = a_proj[(t + 1u) * Hv + h];
+            bn = b_proj[(t + 1u) * Hv + h];
+        }
+
+        const float g = exp(-expA * gdn_softplus(float(ac) + dtb));
+        const float beta = 1.0f / (1.0f + exp(-float(bc)));
+
+        float kv[ROWS];
+        for (uint r = 0; r < ROWS; ++r) {
+            kv[r] = 0.0f;
+            for (uint i = 0; i < NPL; ++i) {
+                s[r][i] *= g;
+                kv[r] = fma(s[r][i], float(kc[i]), kv[r]);
+            }
+        }
+        for (uint r = 0; r < ROWS; ++r) {
+            kv[r] = simd_sum(kv[r]);
+        }
+        float out[ROWS];
+        for (uint r = 0; r < ROWS; ++r) {
+            const float delta = (float(vc[r]) - kv[r]) * beta;
+            out[r] = 0.0f;
+            for (uint i = 0; i < NPL; ++i) {
+                s[r][i] = fma(float(kc[i]), delta, s[r][i]);
+                out[r] = fma(s[r][i], float(qc[i]), out[r]);
+            }
+        }
+        for (uint r = 0; r < ROWS; ++r) {
+            out[r] = simd_sum(out[r]);
+        }
+        if (lane == 0) {
+            for (uint r = 0; r < ROWS; ++r) {
+                y[t * Hv * Dv + h * Dv + dv0 + r] = half(out[r]);
+            }
+        }
+        if (checkpointEnabled && t < checkpointRows) {
+            for (uint r = 0; r < ROWS; ++r) {
+                device float* crow = checkpointState + t * checkpointStride
+                    + (uint(h) * Dv + dv0 + r) * Dk + lane * NPL;
+                for (uint i = 0; i < NPL; ++i) {
+                    crow[i] = s[r][i];
+                }
+            }
+        }
+        for (uint i = 0; i < NPL; ++i) { qc[i] = qn[i]; kc[i] = kn[i]; }
+        for (uint r = 0; r < ROWS; ++r) { vc[r] = vn[r]; }
+        ac = an;
+        bc = bn;
+    }
+
+    for (uint r = 0; r < ROWS; ++r) {
+        device float* srow = state + (uint(h) * Dv + dv0 + r) * Dk + lane * NPL;
+        for (uint i = 0; i < NPL; ++i) {
+            srow[i] = s[r][i];
+        }
+    }
+}
+
+#define GDN_DELTA_STEP_ROWS(name, rows, npl)                                       \
+    template [[host_name(name)]] [[kernel]]                                        \
+    decltype(gdn_delta_step_rows<rows, npl>) gdn_delta_step_rows<rows, npl>;
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows2_npl1", 2u, 1u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows2_npl2", 2u, 2u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows2_npl4", 2u, 4u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows2_npl8", 2u, 8u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows4_npl1", 4u, 1u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows4_npl2", 4u, 2u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows4_npl4", 4u, 4u)
+GDN_DELTA_STEP_ROWS("gdn_delta_step_rows4_npl8", 4u, 8u)
 
 // ----------------------------------------------------------------------------
 // Chunked prefill: the same recurrence in WY form over 8-token chunks, on

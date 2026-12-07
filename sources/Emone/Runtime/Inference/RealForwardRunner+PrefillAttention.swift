@@ -127,6 +127,15 @@ extension RealForwardRunner {
         try prefillSplitPoint(&cb, role: "prefill_split_gdn_in_proj")
         let convW = linConv
         let tail = gdnState.convTailSlot(layer: L, slot: slot)
+        // A verify block takes decode's conv order and sequential recurrence,
+        // so each row's scan is the bits decode computes for that token.
+        let decodeExact = Self.takesVerifyRows(t)
+        // A speculative block keeps any prefix of its rows, so it checkpoints
+        // the state and tail after every row but the last (whose state is
+        // the live one).
+        let blockRows =
+            speculativeBlock?.verifyingRows == t && decodeExact && slot == 0
+                && !Self.diagnosticSkipBlockCheckpoints ? t : 0
         try gdn.encodeConvPrefill(
             commandBuffer: cb,
             tail: tail.buffer, tailOffset: tail.offset,
@@ -134,7 +143,15 @@ extension RealForwardRunner {
             convWeight: convW.buffer,
             convWeightOffset: Int(convW.offset),
             out: scratch.gdnConvOut,
-            rows: t)
+            rows: t, decodeOrder: decodeExact)
+        if blockRows > 1 {
+            try gdn.encodeConvTailRowsCheckpoint(
+                commandBuffer: cb,
+                tail: tail.buffer, tailOffset: tail.offset,
+                qkvRows: scratch.q,
+                checkpoint: gdnState.blockTailCheckpoint(layer: L),
+                rows: blockRows - 1)
+        }
         if snapshotGDNAfterFirstToken {
             try gdn.encodeConvTailCheckpoint(
                 commandBuffer: cb,
@@ -151,6 +168,7 @@ extension RealForwardRunner {
             commandBuffer: cb,
             convOut: scratch.gdnConvOut,
             rows: t)
+        try prefillSplitPoint(&cb, role: "prefill_split_gdn_conv")
         let aLog = linALog
         let dtBias = linDtBias
         let state = gdnState.stateSlot(layer: L, slot: slot)
@@ -164,10 +182,14 @@ extension RealForwardRunner {
             dtBias: dtBias.buffer,
             dtBiasOffset: Int(dtBias.offset),
             state: state.buffer, stateOffset: state.offset,
-            checkpointState: snapshotGDNAfterFirstToken
-                ? gdnState.speculativeStateBuffer(layer: L) : nil,
+            checkpointState: blockRows > 1
+                ? gdnState.blockStateCheckpoint(layer: L)
+                : snapshotGDNAfterFirstToken
+                    ? gdnState.speculativeStateBuffer(layer: L) : nil,
+            checkpointRows: blockRows > 1 ? blockRows - 1 : 1,
             y: scratch.gdnY,
-            rows: t)
+            rows: t, stepwise: decodeExact)
+        try prefillSplitPoint(&cb, role: "prefill_split_gdn_delta")
         let gatedNormW = linNorm
         try gdn.encodeGatedNorm(
             commandBuffer: cb,
@@ -179,7 +201,7 @@ extension RealForwardRunner {
             rows: t)
         try encodeWeightPatchHeadScale(
             commandBuffer: cb, layer: L, attention: scratch.attentionOutput, tokens: t)
-        try prefillSplitPoint(&cb, role: "prefill_split_gdn_scan")
+        try prefillSplitPoint(&cb, role: "prefill_split_gdn_gate")
         try encodeAffineProjection(
             commandBuffer: cb,
             family: .o,
@@ -392,36 +414,44 @@ extension RealForwardRunner {
                 ringCapacity > 0 && startPosition + t > ringCapacity
                 ? UInt32(ringCapacity)
                 : 0
-            // Row tiles, each its own command buffer, so a deep chunk cannot
-            // hold the GPU long enough for macOS to kill it (see
-            // PrefillAttention.causalTileRows). Exact; a chunk of up to 4,096
-            // rows is still one dispatch.
-            cb = try prefillAttention.encodeCausalTiled(
-                commandBuffer: cb,
-                queue: ctx.queue,
-                q: attnQ,
-                k: keyView.buffer, kOffset: keyView.offset,
-                v: valueView.buffer, vOffset: valueView.offset,
-                out: scratch.attentionOutput,
-                params: params,
-                kvRingCapacity: activeRingCapacity,
-                keepMask: keepMask?.mask,
-                keepStride: keepMask?.maskStride ?? 0,
-                keepIndices: keepMask?.indices,
-                keepIndexStride: keepMask?.indexStride ?? 0,
-                keepCounts: keepMask?.counts,
-                path: keepMask == nil
-                    ? prefillAttentionPath
-                    // Only the tiled kernel
-                    // honours a selection.
-                    : .causalTiled,
-                // Every tile but the last runs in a buffer this layer never
-                // waits on directly; queue order completes them before the
-                // route readback, which drains them into the GPU timings.
-                onCommit: kernelGPUTimingsEnabled
-                    ? { [unowned self] in self.splitTimedBuffers.append(("prefill_attn_tiles", $0))
-                    }
-                    : nil)
+            if isFull, keepMask == nil, activeRingCapacity == 0, Self.takesVerifyRows(t) {
+                try encodeVerifyRowsAttention(
+                    cb, kv: kv, layer: L, slot: slot, q: attnQ, out: scratch.attentionOutput,
+                    startPosition: startPosition, rows: t, headDim: headDim,
+                    numKVHeads: numKVHeads, qDim: qDim)
+            } else {
+                // Row tiles, each its own command buffer, so a deep chunk cannot
+                // hold the GPU long enough for macOS to kill it (see
+                // PrefillAttention.causalTileRows). Exact; a chunk of up to 4,096
+                // rows is still one dispatch.
+                cb = try prefillAttention.encodeCausalTiled(
+                    commandBuffer: cb,
+                    queue: ctx.queue,
+                    q: attnQ,
+                    k: keyView.buffer, kOffset: keyView.offset,
+                    v: valueView.buffer, vOffset: valueView.offset,
+                    out: scratch.attentionOutput,
+                    params: params,
+                    kvRingCapacity: activeRingCapacity,
+                    keepMask: keepMask?.mask,
+                    keepStride: keepMask?.maskStride ?? 0,
+                    keepIndices: keepMask?.indices,
+                    keepIndexStride: keepMask?.indexStride ?? 0,
+                    keepCounts: keepMask?.counts,
+                    path: keepMask == nil
+                        ? prefillAttentionPath
+                        // Only the tiled kernel
+                        // honours a selection.
+                        : .causalTiled,
+                    // Every tile but the last runs in a buffer this layer never
+                    // waits on directly; queue order completes them before the
+                    // route readback, which drains them into the GPU timings.
+                    onCommit: kernelGPUTimingsEnabled
+                        ? { [unowned self] in
+                            self.splitTimedBuffers.append(("prefill_attn_tiles", $0))
+                        }
+                        : nil)
+            }
         } else {
             throw PrefillError.chunkedUnsupported(
                 "chunked prefill attention requires a KV cache")
@@ -451,5 +481,60 @@ extension RealForwardRunner {
             useTwoRowProjection: useTwoRowProjection,
             layer: L, target: .o)
         try prefillSplitPoint(&cb, role: "prefill_split_attn_o_proj")
+    }
+
+    /// A verify block's full attention with decode's arithmetic: row r attends
+    /// over the first `startPosition + r + 1` keys of the cache the block has
+    /// just written, exactly as the decode step for that token would
+    /// (`Attention.encodeFull`, same split geometry for that length). The
+    /// causal prefill kernels tile and sum in another order.
+    ///
+    /// The whole block goes in one pass-1 and one pass-2 dispatch
+    /// (`Attention.encodeFullRows`); where that cannot reproduce decode's pass
+    /// 1, or under `EMONE_VERIFY_ROWS_ATTN=per-row`, each row runs
+    /// `encodeFull` on its own, which costs about 0.3 ms per row per layer.
+    func encodeVerifyRowsAttention(
+        _ cb: MTLCommandBuffer, kv: KVCacheManager, layer L: Int, slot: Int,
+        q: MTLBuffer, out: MTLBuffer, startPosition: Int, rows: Int,
+        headDim: Int, numKVHeads: Int, qDim: Int
+    ) throws {
+        let lastLength = startPosition + rows
+        let keys = kv.keyView(layer: L, slot: slot, validTokenCount: lastLength)
+        let values = kv.valueView(layer: L, slot: slot, validTokenCount: lastLength)
+        if !Self.verifyRowsAttentionPerRow,
+            try attention.encodeFullRows(
+                commandBuffer: cb,
+                q: q, qRowStrideElements: qDim,
+                k: keys.buffer, kOffset: keys.offset,
+                v: values.buffer, vOffset: values.offset,
+                out: out, outRowStrideElements: qDim,
+                headDim: UInt32(headDim),
+                numQHeads: UInt32(cfg.numHeads),
+                numKVHeads: UInt32(numKVHeads),
+                firstSeqLen: UInt32(startPosition + 1),
+                rows: rows,
+                scale: Float(cfg.attentionScale),
+                kvFormat: keys)
+        {
+            return
+        }
+        let rowBytes = qDim * MemoryLayout<Float16>.stride
+        for row in 0..<rows {
+            let seqLen = startPosition + row + 1
+            let keyView = kv.keyView(layer: L, slot: slot, validTokenCount: seqLen)
+            let valueView = kv.valueView(layer: L, slot: slot, validTokenCount: seqLen)
+            try attention.encodeFull(
+                commandBuffer: cb,
+                q: q, qOffset: row * rowBytes,
+                k: keyView.buffer, kOffset: keyView.offset,
+                v: valueView.buffer, vOffset: valueView.offset,
+                out: out, outOffset: row * rowBytes,
+                headDim: UInt32(headDim),
+                numQHeads: UInt32(cfg.numHeads),
+                numKVHeads: UInt32(numKVHeads),
+                seqLen: UInt32(seqLen),
+                scale: Float(cfg.attentionScale),
+                kvFormat: keyView)
+        }
     }
 }
