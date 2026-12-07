@@ -167,11 +167,14 @@ import Testing
     }
 
     /// The prefill switches ship where they were measured: all of them on
-    /// Qwen3.8 4-bit, the non-QSA ones on the Qwen 3.6 and Ornith 1.5 4-bit
-    /// rows, the non-routed ones on Qwen3.8 27B dense 4-bit; every other row, and every family fallback, keeps the default
-    /// kernels.
+    /// the Qwen3.8-architecture 4-bit rows (the 125B and Qwen4-35B-A3B), the
+    /// non-QSA ones on the Qwen 3.6 and Ornith 1.5 4-bit rows, the non-routed
+    /// ones on the dense rows; every other row, and every family fallback,
+    /// keeps the default kernels.
     @Test func prefillSwitchesShipOnlyWhereMeasured() {
-        let q38 = ModelProfile.Key("qwen3.8-flash-next", 4)
+        let q38: Set<ModelProfile.Key> = [
+            ModelProfile.Key("qwen3.8-flash-next", 4), ModelProfile.Key("qwen4-35b-a3b", 4),
+        ]
         let hybrids: Set<ModelProfile.Key> = [
             ModelProfile.Key("qwen3.6-35b-a3b", 4), ModelProfile.Key("ornith-1.5-35b-a3b", 4),
         ]
@@ -183,7 +186,7 @@ import Testing
             ModelProfile.Key("rev-0.8b", 8),
         ]
         for (key, row) in ModelProfile.table {
-            let isQ38 = key == q38
+            let isQ38 = q38.contains(key)
             let routed = isQ38 || hybrids.contains(key)
             let measured = routed || dense.contains(key)
             let name = Comment(rawValue: "\(key.modelID) \(key.weightBits)")
@@ -349,7 +352,7 @@ import Testing
     /// Qwen 4 4-bit holds its whole expert set, as Qwen 3.6 4-bit does (same
     /// MoE shape), and its cache stays wired; nothing that moves numerics
     /// changes from the family default it ran on before (TinyTitan-24n).
-    @Test func qwen4FourBitHoldsEveryExpertAndChangesNothingElse() {
+    @Test func qwen4FourBitHoldsEveryExpertAndRunsTheCheckedKernels() {
         let row = ModelProfile.resolve(
             modelID: "qwen4-35b-a3b-4bit", family: .qwen38flash, weightBits: 4,
             environment: [:])
@@ -361,17 +364,22 @@ import Testing
         #expect(row.expertCacheBudgetBytes >= 256 * 40 * 1_770_000, "every expert fits")
         #expect(row.keepExpertCacheWired)
         #expect(!family.keepExpertCacheWired)
-        var rest = row
-        rest.expertCacheBudgetBytes = family.expertCacheBudgetBytes
-        rest.keepExpertCacheWired = family.keepExpertCacheWired
-        #expect(rest.prefetchDepth == family.prefetchDepth)
-        #expect(rest.prefillChunkTokens == family.prefillChunkTokens)
-        #expect(rest.sampling == family.sampling)
+        // Verified to select the same keys as the CPU path.
+        #expect(row.qsaGPUSelect)
+        // The nine prefill switches its surprisal A/B covered.
         #expect(
-            rest.summary.replacingOccurrences(of: "qwen4-35b-a3b", with: "x")
-                .replacingOccurrences(of: " tabled ", with: " ")
-                == family.summary.replacingOccurrences(of: "not-a-tabled-model", with: "x")
-                .replacingOccurrences(of: " family-default ", with: " "))
+            row.prefillWideMPP && row.prefillRoutedMPP && row.prefillGDNChunked
+                && row.prefillQSAFlash && row.prefillRoutedQMM && row.prefillDenseQMM
+                && row.prefillDenseFlash && row.prefillQSAPacked && row.prefillRouterLogits)
+        // Measured and left off.
+        #expect(!row.hcFused && !row.decodeLong)
+        // The chunk stays the family's: at the 1M context it must fit QSA's
+        // 32-bit index, which the family default already does.
+        #expect(row.prefillChunkTokens == family.prefillChunkTokens)
+        #expect(row.prefetchDepth == family.prefetchDepth)
+        #expect(row.sampling == family.sampling)
+        #expect(row.routerTopKSimd == family.routerTopKSimd)
+        #expect(row.attentionSimdPartial == family.attentionSimdPartial)
         let eight = ModelProfile.resolve(
             modelID: "qwen4-35b-a3b-8bit", family: .qwen38flash, weightBits: 8,
             environment: [:])

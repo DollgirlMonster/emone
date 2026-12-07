@@ -401,17 +401,31 @@ public struct ModelProfile: Sendable, Equatable {
             // re-read experts from the drive while Qwen 3.6, same expert set,
             // held all 256. 2026-12-07, M1 Max, warm server, four prompts, thinking
             // off: 19.7-22.0 tok/s decode against Qwen 3.6's 63.0-67.4
-            // (TinyTitan-24n). This row changes only what does not move numerics:
-            // 17 GiB, the whole expert set as on the Qwen 3.6 4-bit row, and the
-            // cache held wired through prefill as on every 35B row. Prefetch,
-            // sampling, the chunk and every kernel switch stay the family's:
-            // none of them is measured on this model, and the prefill switches
-            // would need their own surprisal check.
+            // (TinyTitan-24n). 17 GiB holds the whole expert set as on the Qwen
+            // 3.6 4-bit row, and the cache stays wired through prefill as on
+            // every 35B row.
+            //
+            // GPU QSA key selection: the same keys as the CPU selection, checked
+            // with EMONE_QSA_GPU_SELECT=verify on every decode token past the
+            // 2,048-key budget at ~22K and ~88K context, all 10 QSA layers:
+            // ~2,500 comparisons, 0 mismatches. Decode at ~22K 26.1 -> 35.0
+            // tok/s (+34%), short prompts unchanged (2026-12-07, M1 Max).
+            //
+            // The nine prefill switches, as on the 125B 4-bit row: surprisal A/B
+            // at chunk 4,096 over a 20,161-token context, 512 scored tokens,
+            // dNLL +0.0211 nats, se 0.0187, t +1.13 -- no measurable change.
+            // Prefill 2K 12.6 -> 3.2 s, 22K 153 -> 33 s, 42K 315 -> 67 s.
+            //
+            // The chunk stays the family's, which resolves to 4,096 at the 1M
+            // context: chunk x context must fit QSA's 32-bit index, so the
+            // server refuses 16,384. Measured and left off: hcFused (+3% at 22K
+            // but short prompts 43 -> 41 tok/s) and decodeLong (no change at
+            // 22K, 26.1 -> 26.6).
             Key("qwen4-35b-a3b", 4): (
                 17 << 30, 1, nil,
                 GenerationDefaults.qwen38Thinking,
-                true, true, false, false, true, false, false, false, false, false, false, false,
-                false, false, false
+                true, true, false, true, true, true, true, true, true, true, true, true,
+                true, true, false
             ),
             // Qwen3.8-27B: the Qwen3.8 generation's dense model, served by the
             // Qwen 3.5 dense family (same `qwen3_5_text` architecture). Dense,
