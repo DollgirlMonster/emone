@@ -144,6 +144,22 @@ public struct GFTokenizer: @unchecked Sendable {
     /// falling back to the pinned constant otherwise (R6).
     private let generationSuffix: String
 
+    /// The bundled template rewritten for the Swift Jinja parser
+    /// (`ChatTemplateCompatibility`), when the file needed it; nil renders the
+    /// file as loaded. Every render passes it, so a template the parser
+    /// refuses as written is still the one that renders.
+    private let chatTemplateOverride: String?
+
+    /// Whether prompts render through the bundled template rather than the
+    /// manual ChatML renderer below. Only a template that needed the parser
+    /// rewrite can take it -- no render of such a template was ever checked
+    /// against the manual renderer -- and only when a probe conversation shows
+    /// the manual renderer does not reproduce it (Qwen4-35B-A3B, whose prompt
+    /// shape is not the Qwen 3.x one the renderer mirrors). Every template the
+    /// parser always read keeps the manual renderer, so those prompts, and the
+    /// goldens and prefix caches built on them, do not move.
+    public private(set) var rendersWithTemplate = false
+
     @usableFromInline
     let tokenizer: any Tokenizer
     let byteLevelDecoderConfiguration: GFByteLevelDecoderConfiguration
@@ -232,7 +248,18 @@ public struct GFTokenizer: @unchecked Sendable {
             tokenizer: underlying,
             byteLevelDecoderConfiguration: decoder,
             thinkingMode: thinkingMode,
-            reasoningEffort: reasoningEffort)
+            reasoningEffort: reasoningEffort,
+            chatTemplateOverride: chatTemplateOverride(inFolder: folder))
+    }
+
+    /// The folder's `chat_template.jinja` rewritten for the Swift parser, or
+    /// nil when it needs no rewrite or there is no such file (the library then
+    /// reads `tokenizer_config.json`'s template as before).
+    static func chatTemplateOverride(inFolder folder: URL) -> String? {
+        let url = folder.appendingPathComponent("chat_template.jinja")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let compatible = ChatTemplateCompatibility.parserCompatible(text)
+        return compatible == text ? nil : compatible
     }
 
     private static func hasTokenizerJSON(in folder: URL, fileManager: FileManager) -> Bool {
@@ -255,9 +282,11 @@ public struct GFTokenizer: @unchecked Sendable {
         tokenizer: any Tokenizer,
         byteLevelDecoderConfiguration: GFByteLevelDecoderConfiguration,
         thinkingMode: ModelThinkingMode = .off,
-        reasoningEffort: ModelReasoningEffort? = nil
+        reasoningEffort: ModelReasoningEffort? = nil,
+        chatTemplateOverride: String? = nil
     ) throws {
         self.tokenizer = tokenizer
+        self.chatTemplateOverride = chatTemplateOverride
         self.byteLevelDecoderConfiguration = byteLevelDecoderConfiguration
 
         let resolved = try Self.resolveChatMLTokens(tokenizer)
@@ -288,12 +317,32 @@ public struct GFTokenizer: @unchecked Sendable {
         let context = Self.templateContext(
             thinkingEnabled: thinkingMode.isEnabled,
             reasoningEffort: activeEffort)
+        let template = chatTemplateOverride.map { ChatTemplateArgument.literal($0) }
         self.generationSuffix = Self.deriveGenerationSuffix(
-            tokenizer, thinkingEnabled: thinkingMode.isEnabled, context: context)
+            tokenizer, template: template, thinkingEnabled: thinkingMode.isEnabled,
+            context: context)
         self.effortSystemInstruction =
             thinkingMode.isEnabled
-            ? Self.deriveEffortSystemInstruction(tokenizer, context: context)
+            ? Self.deriveEffortSystemInstruction(tokenizer, template: template, context: context)
             : nil
+        self.rendersWithTemplate =
+            chatTemplateOverride != nil && templateDiffersFromManualRender()
+    }
+
+    /// True when the bundled template renders a probe conversation (system,
+    /// user, assistant, user) differently from the manual renderer. A template
+    /// that fails to render keeps the manual renderer, as before.
+    private func templateDiffersFromManualRender() -> Bool {
+        guard tokenizer.hasChatTemplate else { return false }
+        let probe = [
+            Message(role: .system, content: "S"), Message(role: .user, content: "U1"),
+            Message(role: .assistant, content: "A1"), Message(role: .user, content: "U2"),
+        ]
+        guard let manual = try? chatMLChatTemplate(probe),
+            let ids = try? renderTemplate(
+                messages: probe, tools: [], addGenerationPrompt: true, reasoningField: true)
+        else { return false }
+        return decode(ids, skipSpecialTokens: false) != manual
     }
 
     /// The Jinja context shared by every bundled-template render: the binary
@@ -568,6 +617,7 @@ public struct GFTokenizer: @unchecked Sendable {
     /// token-level difference between the two renders.
     private static func deriveGenerationSuffix(
         _ tokenizer: any Tokenizer,
+        template: ChatTemplateArgument?,
         thinkingEnabled: Bool,
         context: [String: any Sendable]
     ) -> String {
@@ -582,7 +632,7 @@ public struct GFTokenizer: @unchecked Sendable {
         do {
             let withPrompt = try tokenizer.applyChatTemplate(
                 messages: probe,
-                chatTemplate: nil,
+                chatTemplate: template,
                 addGenerationPrompt: true,
                 truncation: false,
                 maxLength: nil,
@@ -590,7 +640,7 @@ public struct GFTokenizer: @unchecked Sendable {
                 additionalContext: context)
             let withoutPrompt = try tokenizer.applyChatTemplate(
                 messages: probe,
-                chatTemplate: nil,
+                chatTemplate: template,
                 addGenerationPrompt: false,
                 truncation: false,
                 maxLength: nil,
@@ -615,6 +665,7 @@ public struct GFTokenizer: @unchecked Sendable {
     /// templates render no leading system block at all (nil).
     private static func deriveEffortSystemInstruction(
         _ tokenizer: any Tokenizer,
+        template: ChatTemplateArgument?,
         context: [String: any Sendable]
     ) -> String? {
         guard tokenizer.hasChatTemplate else { return nil }
@@ -622,7 +673,7 @@ public struct GFTokenizer: @unchecked Sendable {
         guard
             let ids = try? tokenizer.applyChatTemplate(
                 messages: probe,
-                chatTemplate: nil,
+                chatTemplate: template,
                 addGenerationPrompt: false,
                 truncation: false,
                 maxLength: nil,
@@ -656,8 +707,12 @@ public struct GFTokenizer: @unchecked Sendable {
 
     public func applyChatTemplate(_ messages: [Message]) throws -> String {
         // Every message is rendered through the ChatML template before
-        // encoding; there is no other prompt path.
-        try chatMLChatTemplate(messages)
+        // encoding: the bundled one where the manual renderer does not
+        // reproduce it (`rendersWithTemplate`), the manual one otherwise.
+        guard rendersWithTemplate else { return try chatMLChatTemplate(messages) }
+        let ids = try renderTemplate(
+            messages: messages, tools: [], addGenerationPrompt: true, reasoningField: true)
+        return decode(ids, skipSpecialTokens: false)
     }
 
     private func chatMLChatTemplate(_ messages: [Message]) throws -> String {
@@ -746,6 +801,22 @@ public struct GFTokenizer: @unchecked Sendable {
         tools: [FunctionDefinition],
         addGenerationPrompt: Bool
     ) throws -> [Int32] {
+        try renderTemplate(
+            messages: messages, tools: tools, addGenerationPrompt: addGenerationPrompt,
+            reasoningField: rendersWithTemplate)
+    }
+
+    /// Renders through the bundled template. `reasoningField` hands an
+    /// assistant turn's `<think>` block to the template as `reasoning_content`
+    /// and the rest as its content, for templates that read reasoning from
+    /// that field rather than from the content (Qwen4); the others split the
+    /// content themselves and get it whole, as before.
+    private func renderTemplate(
+        messages: [Message],
+        tools: [FunctionDefinition],
+        addGenerationPrompt: Bool,
+        reasoningField: Bool
+    ) throws -> [Int32] {
         guard tokenizer.hasChatTemplate else {
             throw GFTokenizerError.missingToolTemplate
         }
@@ -754,6 +825,13 @@ public struct GFTokenizer: @unchecked Sendable {
                 "role": message.role.templateRole,
                 "content": message.content,
             ]
+            if reasoningField, message.role == .assistant, let content = message.content,
+                content.contains("</think>")
+            {
+                let (reasoning, answer) = Self.splitThinking(content)
+                value["content"] = answer
+                value["reasoning_content"] = reasoning
+            }
             if !message.toolCalls.isEmpty {
                 value["tool_calls"] = try message.toolCalls.map { call -> [String: any Sendable] in
                     [
@@ -782,7 +860,7 @@ public struct GFTokenizer: @unchecked Sendable {
         }
         return try tokenizer.applyChatTemplate(
             messages: upstreamMessages,
-            chatTemplate: nil,
+            chatTemplate: chatTemplateOverride.map { .literal($0) },
             addGenerationPrompt: addGenerationPrompt,
             truncation: false,
             maxLength: nil,
