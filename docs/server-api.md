@@ -146,6 +146,22 @@ its `model` field rather than the alias that was asked for.
   CPU every token (about 0.16 ms, 0.24 ms with 20 alternatives, on an M1 Max
   at Qwen's 248K vocabulary) and does not use MTP or DFlash speculation;
   every other request is unchanged. The CPU engine refuses them.
+- **Scoring** (`POST /v1/x/score`, an emone extension): the exact
+  log-probability of fixed candidates after raw text, with no chat template.
+  The body is `{"model", "prompt", "candidates": [" He", " Fae", ...]}`; each
+  candidate is scored directly after the prompt (spell any leading space).
+  Every number is read from the full logits row, so a candidate far outside
+  any top-k list is still exact, and a multi-token candidate is the chain rule
+  over its own tokens (`token_logprobs`, summed in `logprob`). The prompt is
+  prefilled once and every candidate's first token is read from that row; a
+  longer candidate is teacher-forced from a snapshot of the post-prompt state,
+  so candidates never see one another. A candidate takes its tokens from the
+  joint tokenization of prompt + candidate when that begins with the prompt's
+  own tokens, and is tokenized alone otherwise (`boundary_clean: false`).
+  Like a prefill-only `x_hidden_states` probe it overwrites the live sequence,
+  so it needs `--prompt-cache-mode multi-prefix` or `off`, one sequence at a
+  time and chunked prefill; cache entries survive it. A backend that cannot
+  score (the CPU engine) answers 501.
 - `n > 1`, `background: true`, prompt templates, hosted conversations,
   containers and MCP servers are refused by name.
 - **Output cap.** Omitting `max_tokens` / `max_output_tokens` lets the model

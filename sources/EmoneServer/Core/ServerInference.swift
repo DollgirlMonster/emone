@@ -2396,3 +2396,80 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 occupancy.busyMillis / Double(tokens)))
     }
 }
+
+extension ServerModelSession: ContinuationScoring {
+    /// Scores on slot 0's runner with the same cache bypass as the hidden-state
+    /// readout: the live KV is overwritten and then reset, so nothing resumes
+    /// on it, while every cache entry and its snapshot survives.
+    public func score(_ request: ScoreRequest) async throws -> ScoreResult {
+        func refuse(_ message: String) -> ServerRequestError {
+            .invalid(message: message, param: nil, code: "unsupported_value")
+        }
+        // The same rules as a prefill-only hidden-state probe: scoring resets
+        // the runner, which single-prefix cannot restore the live
+        // conversation from, and it runs slot 0's sequence.
+        guard promptCacheMode != .singlePrefix else {
+            throw refuse(
+                "scoring would discard the live conversation, which "
+                    + "--prompt-cache-mode single-prefix cannot restore; use multi-prefix or off")
+        }
+        guard slots == 1 else {
+            throw refuse("scoring needs a server running one sequence at a time (--concurrency 1)")
+        }
+        guard prefillConfig.mode == .chunked else {
+            throw refuse("scoring needs chunked prefill, which is switched off")
+        }
+        let slot = try await acquireSlot()
+        defer { releaseSlot(slot) }
+        let prompt = tokenizer.encode(request.prompt)
+        guard !prompt.isEmpty else {
+            throw ServerRequestError.invalid(
+                message: "prompt tokenizes to nothing", param: "prompt", code: "invalid_value")
+        }
+        let split = ScoreResult.candidateTokens(
+            prompt: prompt, candidates: request.candidates, promptText: request.prompt,
+            encode: { tokenizer.encode($0) })
+        guard split.allSatisfy({ !$0.tokens.isEmpty }) else {
+            throw ServerRequestError.invalid(
+                message: "a candidate tokenizes to nothing", param: "candidates",
+                code: "invalid_value")
+        }
+        let longest = split.map(\.tokens.count).max() ?? 0
+        guard prompt.count + longest <= maxContext else {
+            throw ServerRequestError.invalid(
+                message: "prompt and candidate are \(prompt.count + longest) tokens; "
+                    + "the context is \(maxContext)",
+                param: "prompt", code: "context_length_exceeded")
+        }
+        activePromptCacheEntryID = nil
+        defer {
+            mtpDecoder?.reset()
+        }
+        let scores: [CandidateScore]
+        do {
+            scores = try await scoreCandidates(
+                producer: runner, context: prompt, candidates: split.map(\.tokens),
+                prefillConfig: prefillConfig, scratch: scratches[slot],
+                logitSoftcap: Float(model.config.finalLogitSoftcap),
+                // Diagnostic: re-run the context for each multi-token
+                // candidate instead of restoring a snapshot, to check one
+                // path against the other.
+                branchFromSnapshot: ProcessInfo.processInfo.environment["EMONE_SCORE_REPREFILL"]
+                    != "1")
+        } catch {
+            await runner.resetSequence(slot: 0)
+            throw error
+        }
+        await runner.resetSequence(slot: 0)
+        return ScoreResult(
+            model: request.model, promptTokens: prompt.count,
+            candidates: zip(request.candidates, zip(scores, split)).map { text, pair in
+                ScoredCandidate(
+                    text: text, tokens: pair.0.tokens,
+                    tokenTexts: pair.0.tokens.map {
+                        tokenizer.decode([$0], skipSpecialTokens: false)
+                    },
+                    tokenLogprobs: pair.0.logprobs, boundaryClean: pair.1.clean)
+            })
+    }
+}

@@ -147,6 +147,7 @@ public enum ModelRouterError: Error, CustomStringConvertible {
 /// reach the backend outside the coordinator, so residency is guarded here by
 /// an in-flight count, exactly as `ManagedModelBackend` guards its unloads.
 public actor ModelRouter: ServerInferenceBackend, ResidencyManaging, PromptTokenCounting,
+    ContinuationScoring,
     ModelRouting
 {
     /// Builds a backend for one catalog entry. Injectable so switching can be
@@ -385,6 +386,23 @@ public actor ModelRouter: ServerInferenceBackend, ResidencyManaging, PromptToken
             throw ServerRequestError.unsupportedOperation("count_tokens")
         }
         return try await counting.countPromptTokens(request)
+    }
+
+    /// Scoring runs on the model it names, loading it like a generation would:
+    /// unlike a count, it needs the weights.
+    public func score(_ request: ScoreRequest) async throws -> ScoreResult {
+        if let side = sideSlot(request.model) {
+            guard let loaded = await side.loadedValue as? any ContinuationScoring else {
+                throw ServerRequestError.unsupportedOperation("score")
+            }
+            return try await loaded.score(request)
+        }
+        let active = try await acquire(request.model)
+        defer { release() }
+        guard let scoring = active as? any ContinuationScoring else {
+            throw ServerRequestError.unsupportedOperation("score")
+        }
+        return try await scoring.score(request)
     }
 
     /// Loads the initial model, so a server that was not asked to defer pays
