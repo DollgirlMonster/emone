@@ -151,6 +151,12 @@ extension RealForwardRunner {
         /// the final layer of each token.
 
         totalPreambleNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tPreamble
+        // The n-gram rows depend only on this token, so the drive reads them
+        // while the embedding runs (`pleGatherOverlap`).
+        let pleGather = Self.pleGatherOverlap ? beginPLEGather(token: token) : nil
+        // A throw before the join must not leave readers writing into the
+        // block's input after this step has unwound.
+        defer { _ = try? pleGather?.wait() }
         let tEmbed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         // Embed lookup + sqrt(H) fused.
         let emb = try model.embedding()
@@ -196,7 +202,11 @@ extension RealForwardRunner {
         // the gather can run here, before any layer needs it.
         predictivePrefetch?.beginToken()
         let tGather = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        try gatherPLERows(token: token)
+        if let pleGather {
+            try pleGather.wait()
+        } else {
+            try gatherPLERows(token: token)
+        }
         totalGatherNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tGather
         if activationDumpActive(position: position) {
             dumpActivationToken(token, position: position)

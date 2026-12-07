@@ -625,12 +625,42 @@ extension RealForwardRunner {
     func gatherPLERows(token: Int32) throws {
         guard let ple = pleBlock, let hash = pleHash, let table = ngramTable
         else { return }
+        let rows = advancePLEContext(token: token, hash: hash)
+        try table.gatherConcurrently(rows: rows, into: ple.embedding.contents())
+    }
+
+    /// Start the decode gather before the embedding instead of after it, and
+    /// join it where the synchronous gather used to run. The same rows land
+    /// in the same buffer; only the wait moves. `EMONE_PLE_GATHER_OVERLAP=0`
+    /// restores the synchronous gather.
+    ///
+    /// The 16 rows are drive-bound (~0.78 ms in parallel even from a reader
+    /// pool kept alive; 4.1 ms one at a time), so hiding them is the only
+    /// lever. Qwen4-35B-A3B 4-bit, M1 Max, interleaved off/on/off/on server
+    /// runs (2026-12-07): the wait 0.90 -> 0.47 ms a token, short-prompt
+    /// decode 41.2 -> 42.6 tok/s, replies byte-identical at temperature 0.
+    /// The token is known only ~0.02 ms before this point (the loop between
+    /// steps is the sampler), so starting it earlier gains nothing.
+    static let pleGatherOverlap =
+        ProcessInfo.processInfo.environment["EMONE_PLE_GATHER_OVERLAP"] != "0"
+
+    /// `gatherPLERows` without the wait: the rows are read while the caller
+    /// encodes the embedding. nil for families without PLE. The block's
+    /// input buffer must not be read until the returned gather is joined.
+    func beginPLEGather(token: Int32) -> NgramTableReader.PendingGather? {
+        guard let ple = pleBlock, let hash = pleHash, let table = ngramTable
+        else { return nil }
+        let rows = advancePLEContext(token: token, hash: hash)
+        return table.beginGather(rows: rows, into: ple.embedding.contents())
+    }
+
+    /// Pushes `token` onto the hashed context and returns its row ids.
+    private func advancePLEContext(token: Int32, hash: PLEHash) -> [UInt32] {
         pleContext.insert(token, at: 0)
         if pleContext.count > hash.ngramSize {
             pleContext.removeLast(pleContext.count - hash.ngramSize)
         }
-        let rows = hash.rows(context: pleContext)
-        try table.gatherConcurrently(rows: rows, into: ple.embedding.contents())
+        return hash.rows(context: pleContext)
     }
 
     /// Rewinds the n-gram block's carried state after a speculative pass whose

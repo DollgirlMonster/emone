@@ -81,6 +81,36 @@ struct NgramTableReaderTests {
         }
     }
 
+    /// The background gather only moves the wait: after `wait()` the buffer
+    /// holds exactly what the synchronous gather writes, and a refused row
+    /// surfaces at `wait()`, every time it is called.
+    @Test("The background gather lands what the synchronous one does")
+    func backgroundGatherMatchesSynchronous() throws {
+        let url = try Self.makeTable()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let r = try Self.reader(url)
+        let want: [UInt32] = (0..<16).map { UInt32(($0 * 11) % Int(Self.rowCount)) } + [3, 3]
+        var sync = [Float16](repeating: -1, count: want.count * Self.rowDim)
+        try sync.withUnsafeMutableBytes {
+            try r.gatherConcurrently(rows: want, into: try #require($0.baseAddress))
+        }
+        var background = [Float16](repeating: -2, count: want.count * Self.rowDim)
+        try background.withUnsafeMutableBytes {
+            let pending = r.beginGather(rows: want, into: try #require($0.baseAddress))
+            try pending.wait()
+            try pending.wait()
+        }
+        #expect(sync == background)
+
+        let bad: [UInt32] = [1, UInt32(Self.rowCount)]
+        var out = [Float16](repeating: -7, count: bad.count * Self.rowDim)
+        try out.withUnsafeMutableBytes {
+            let pending = r.beginGather(rows: bad, into: try #require($0.baseAddress))
+            #expect(throws: NgramTableReader.Failure.self) { try pending.wait() }
+            #expect(throws: NgramTableReader.Failure.self) { try pending.wait() }
+        }
+    }
+
     @Test("The concurrent gather refuses a bad row before reading any")
     func concurrentGatherChecksEveryRowFirst() throws {
         let url = try Self.makeTable()
