@@ -181,10 +181,13 @@ public final class NgramTableReader: @unchecked Sendable {
                 unique.append(i)
             }
         }
+        // The readers share an immutable copy; capturing the `var` itself is
+        // a data race diagnostic (SendableClosureCaptures).
+        let uniqueRows = unique
         let firstError = Mutex<Error?>(nil)
         let next = Atomic<Int>(0)
         nonisolated(unsafe) let target = destination
-        let workers = max(1, min(threads, unique.count))
+        let workers = max(1, min(threads, uniqueRows.count))
         let done = DispatchGroup()
         // Readers spend their lives blocked in `pread`, so they are plain
         // threads, not GCD workers: the pool would not grow past the cores.
@@ -196,8 +199,8 @@ public final class NgramTableReader: @unchecked Sendable {
                 defer { done.leave() }
                 while true {
                     let k = next.wrappingAdd(1, ordering: .relaxed).oldValue
-                    if k >= unique.count { return }
-                    let i = unique[k]
+                    if k >= uniqueRows.count { return }
+                    let i = uniqueRows[k]
                     do {
                         try self.readRow(rows[i], into: target.advanced(by: i * self.rowBytes))
                     } catch {
