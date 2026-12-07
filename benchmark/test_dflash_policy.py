@@ -18,7 +18,7 @@ def prompt(accs, qs=None, confs=None, decode_ms=15.0, first=100):
     p = dp.Prompt(0, decode_ms, first, first + len(accs) - 1)
     for i, k in enumerate(accs):
         p.acc[first + i] = k
-        p.q[first + i] = (qs[i] if qs else [0.9] * 15)
+        p.q[first + i] = qs[i] if qs else [0.9] * 15
         if confs:
             p.conf[first + i] = confs[i]
     return p
@@ -126,8 +126,9 @@ class Replay(unittest.TestCase):
         n = 32
         confs = [0.3] * 16 + [0.99] * 16
         p = prompt([3] * n, qs=[[0.95] * 15] * n, confs=confs)
-        gated = dp.replay(p, costs(), dp.Rule("g", plain_start=0, aside=None, gate=0.9,
-                                              gate_tokens=1))
+        gated = dp.replay(
+            p, costs(), dp.Rule("g", plain_start=0, aside=None, gate=0.9, gate_tokens=1)
+        )
         # Positions 100 (no confidence yet: drafts) ... the first pass keeps 4.
         self.assertGreater(gated.aside_steps, 8)
         self.assertGreater(gated.passes, 2)
@@ -152,12 +153,20 @@ class Costs(unittest.TestCase):
         normal = []
         for prompt in range(2):
             # Each prompt's first pass is left out.
-            normal.append({"prompt": prompt, "kind": "pass", "rows": 2, "draft_ms": 99.0,
-                           "step_ms": 999.0})
+            normal.append(
+                {"prompt": prompt, "kind": "pass", "rows": 2, "draft_ms": 99.0, "step_ms": 999.0}
+            )
             for rows, ms, n in ((2, 20.0, 6), (4, 30.0, 3), (8, 50.0, 1)):
                 for _ in range(n):
-                    normal.append({"prompt": prompt, "kind": "pass", "rows": rows,
-                                   "draft_ms": 10.0, "step_ms": ms})
+                    normal.append(
+                        {
+                            "prompt": prompt,
+                            "kind": "pass",
+                            "rows": rows,
+                            "draft_ms": 10.0,
+                            "step_ms": ms,
+                        }
+                    )
         c = dp.costs_from(normal)
         self.assertEqual(c.draft, 10.0)
         self.assertAlmostEqual(c.verify[2], 20.0)
@@ -173,8 +182,9 @@ class Costs(unittest.TestCase):
 
 class Files(unittest.TestCase):
     def test_reads_traces_and_reports(self):
-        normal = [{"prompt": 0, "kind": "plain", "P": 10, "N": 40, "decode_ms": 15.0,
-                   "identical": True}]
+        normal = [
+            {"prompt": 0, "kind": "plain", "P": 10, "N": 40, "decode_ms": 15.0, "identical": True}
+        ]
         # The oracle run's plain decode came later, under other load: the
         # normal run's is the one its passes were timed against.
         oracle = [dict(normal[0], decode_ms=99.0)]
@@ -182,20 +192,40 @@ class Files(unittest.TestCase):
         for i in range(39):
             kind = "aside" if i < 4 else "pass"
             rows = 1 if kind == "aside" else 4
-            normal.append({"prompt": 0, "kind": kind, "pos": pos, "rows": rows, "acc": 0,
-                           "draft_ms": 0.0 if kind == "aside" else 10.0, "step_ms": 30.0,
-                           "q": [] if kind == "aside" else [0.5] * 15, "p": [0.9]})
+            normal.append(
+                {
+                    "prompt": 0,
+                    "kind": kind,
+                    "pos": pos,
+                    "rows": rows,
+                    "acc": 0,
+                    "draft_ms": 0.0 if kind == "aside" else 10.0,
+                    "step_ms": 30.0,
+                    "q": [] if kind == "aside" else [0.5] * 15,
+                    "p": [0.9],
+                }
+            )
             pos += 1
         for i in range(39):
-            oracle.append({"prompt": 0, "kind": "oracle", "pos": 10 + i, "rows": 16,
-                           "acc": i % 4, "draft_ms": 10.0, "step_ms": 90.0,
-                           "q": [0.5] * 15, "p": [0.8] * 16})
+            oracle.append(
+                {
+                    "prompt": 0,
+                    "kind": "oracle",
+                    "pos": 10 + i,
+                    "rows": 16,
+                    "acc": i % 4,
+                    "draft_ms": 10.0,
+                    "step_ms": 90.0,
+                    "q": [0.5] * 15,
+                    "p": [0.8] * 16,
+                }
+            )
         with tempfile.TemporaryDirectory() as scratch:
             paths = []
             for name, lines in (("n.jsonl", normal), ("o.jsonl", oracle)):
                 path = os.path.join(scratch, name)
                 with open(path, "w") as handle:
-                    handle.write("\n".join(json.dumps(l) for l in lines) + "\n")
+                    handle.write("\n".join(json.dumps(entry) for entry in lines) + "\n")
                 paths.append(path)
             said = []
             results = dp.report(*paths, say=said.append)

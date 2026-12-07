@@ -101,7 +101,7 @@ def costs_from(normal: list[dict], min_samples: int = 3) -> Costs:
     measured = {r: statistics.median(v) for r, v in kept.items()}
     if len(measured) == 1:
         # One width measured: the prior's shape through it.
-        (rows, ms), = measured.items()
+        ((rows, ms),) = measured.items()
         scale = ms / interpolate(PRIOR, rows)
         verify = {r: interpolate(PRIOR, r) * scale for r in range(2, MAX_ROWS + 1)}
     else:
@@ -113,8 +113,9 @@ def costs_from(normal: list[dict], min_samples: int = 3) -> Costs:
         mean_r = sum(r * weight[r] for r in measured) / total
         mean_ms = sum(measured[r] * weight[r] for r in measured) / total
         spread = sum(weight[r] * (r - mean_r) ** 2 for r in measured)
-        slope = max(0.0, sum(weight[r] * (r - mean_r) * (measured[r] - mean_ms)
-                             for r in measured) / spread)
+        slope = max(
+            0.0, sum(weight[r] * (r - mean_r) * (measured[r] - mean_ms) for r in measured) / spread
+        )
         verify = {r: mean_ms + slope * (r - mean_r) for r in range(2, MAX_ROWS + 1)}
     return Costs(draft=statistics.median(drafts), verify=verify)
 
@@ -123,12 +124,14 @@ def scaled(costs: Costs, draft: float = 1.0, per_row: float = 1.0) -> Costs:
     """These costs with the drafter's time and each verify row past the
     second scaled: what a faster drafter or a cheaper verify row would give."""
     base = costs.verify[2]
-    return Costs(draft=costs.draft * draft,
-                 verify={r: base + per_row * (ms - base) for r, ms in costs.verify.items()})
+    return Costs(
+        draft=costs.draft * draft,
+        verify={r: base + per_row * (ms - base) for r, ms in costs.verify.items()},
+    )
 
 
 def prompts_from(oracle: list[dict]) -> list[Prompt]:
-    decode = {l["prompt"]: l["decode_ms"] for l in oracle if l["kind"] == "plain"}
+    decode = {entry["prompt"]: entry["decode_ms"] for entry in oracle if entry["kind"] == "plain"}
     by_prompt: dict[int, list[dict]] = {}
     for line in oracle:
         if line["kind"] in ("oracle", "decode"):
@@ -137,13 +140,13 @@ def prompts_from(oracle: list[dict]) -> list[Prompt]:
     for index, lines in sorted(by_prompt.items()):
         if index not in decode:
             continue
-        positions = [l["pos"] for l in lines]
+        positions = [entry["pos"] for entry in lines]
         prompt = Prompt(index, decode[index], min(positions), max(positions))
-        for l in lines:
-            prompt.acc[l["pos"]] = l["acc"] if l["kind"] == "oracle" else 0
-            prompt.q[l["pos"]] = l["q"]
-            if l["p"]:
-                prompt.conf[l["pos"]] = l["p"][0]
+        for entry in lines:
+            prompt.acc[entry["pos"]] = entry["acc"] if entry["kind"] == "oracle" else 0
+            prompt.q[entry["pos"]] = entry["q"]
+            if entry["p"]:
+                prompt.conf[entry["pos"]] = entry["p"][0]
         prompts.append(prompt)
     return prompts
 
@@ -169,8 +172,16 @@ class StepAside:
     """`DFlashStepAside`, rule `early` or `classic`, with its constants
     overridable to try others."""
 
-    def __init__(self, rule="early", window=8, probe=3, early_excess=2.0, first_pause=16,
-                 max_pause=512, growth=2):
+    def __init__(
+        self,
+        rule="early",
+        window=8,
+        probe=3,
+        early_excess=2.0,
+        first_pause=16,
+        max_pause=512,
+        growth=2,
+    ):
         self.rule, self.window, self.probe = rule, window, probe
         self.early_excess, self.first_pause, self.max_pause = early_excess, first_pause, max_pause
         self.growth = growth
@@ -275,7 +286,7 @@ def replay(prompt: Prompt, costs: Costs, rule: Rule) -> Outcome:
             out.aside_steps += 1
             p += 1
             continue
-        probs = [x ** rule.calibrate for x in prompt.q[p]]
+        probs = [x**rule.calibrate for x in prompt.q[p]]
         rows = evict_rows(probs, costs, step, rule.max_rows)
         if rule.hindsight_rows:
             rows = min(MAX_ROWS, prompt.acc[p] + 1)
@@ -316,7 +327,7 @@ def bound(prompt: Prompt, costs: Costs) -> float:
 def measured(normal: list[dict]) -> dict[int, float]:
     """Each prompt's measured speedup in the normal run: plain ms for its
     steps over the time its traced steps took."""
-    decode = {l["prompt"]: l["decode_ms"] for l in normal if l["kind"] == "plain"}
+    decode = {entry["prompt"]: entry["decode_ms"] for entry in normal if entry["kind"] == "plain"}
     spent: dict[int, float] = {}
     tokens: dict[int, int] = {}
     for line in normal:
@@ -339,14 +350,16 @@ def rules() -> list[Rule]:
     for tokens in (1, 2, 4, 8):
         for gate in (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95):
             out.append(Rule(f"gate{tokens}@{gate}", gate=gate, gate_tokens=tokens))
-            out.append(Rule(f"gate{tokens}@{gate}-noaside", gate=gate, gate_tokens=tokens,
-                            aside=None))
+            out.append(
+                Rule(f"gate{tokens}@{gate}-noaside", gate=gate, gate_tokens=tokens, aside=None)
+            )
     for power in (0.5, 0.7, 0.85, 1.5, 2.0):
         out.append(Rule(f"calib^{power}", calibrate=power))
     out.append(Rule("hindsight-rows", hindsight_rows=True))
     out.append(Rule("hindsight-skip", hindsight_skip=True))
-    out.append(Rule("hindsight-both", plain_start=0, aside=None, hindsight_rows=True,
-                    hindsight_skip=True))
+    out.append(
+        Rule("hindsight-both", plain_start=0, aside=None, hindsight_rows=True, hindsight_skip=True)
+    )
     return out
 
 
@@ -368,7 +381,7 @@ def confidence_table(prompts: list[Prompt], costs: Costs, tokens: int = 4) -> li
     with hindsight beats plain steps."""
     edges = [0.0, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.01]
     rows = []
-    for lo, hi in zip(edges, edges[1:]):
+    for lo, hi in zip(edges, edges[1:], strict=False):
         accs, wins = [], 0
         for prompt in prompts:
             for p in range(prompt.first, prompt.last + 1):
@@ -381,11 +394,16 @@ def confidence_table(prompts: list[Prompt], costs: Costs, tokens: int = 4) -> li
                 k = prompt.acc[p]
                 accs.append(k)
                 rows_used = min(MAX_ROWS, k + 1)
-                if rows_used > 1 and costs.pass_ms(rows_used, prompt.decode_ms) < (k + 1) * prompt.decode_ms:
+                if (
+                    rows_used > 1
+                    and costs.pass_ms(rows_used, prompt.decode_ms) < (k + 1) * prompt.decode_ms
+                ):
                     wins += 1
         if accs:
-            rows.append(f"  conf[{lo:.2f},{min(hi, 1.0):.2f})  n={len(accs):5d}  "
-                        f"mean_acc={statistics.mean(accs):5.2f}  pass_wins={wins / len(accs):5.1%}")
+            rows.append(
+                f"  conf[{lo:.2f},{min(hi, 1.0):.2f})  n={len(accs):5d}  "
+                f"mean_acc={statistics.mean(accs):5.2f}  pass_wins={wins / len(accs):5.1%}"
+            )
     return rows
 
 
@@ -397,7 +415,7 @@ def report(normal_path: str, oracle_path: str, say=print) -> dict[str, list[floa
     # A plain step costs what the normal run's plain decode took: the oracle
     # run's own plain decode is minutes later, under whatever load came then,
     # while the normal run's passes were timed back to back with it.
-    plain_ms = {l["prompt"]: l["decode_ms"] for l in normal if l["kind"] == "plain"}
+    plain_ms = {entry["prompt"]: entry["decode_ms"] for entry in normal if entry["kind"] == "plain"}
     for prompt in prompts:
         prompt.decode_ms = plain_ms.get(prompt.index, prompt.decode_ms)
     say(f"== {normal_path} + {oracle_path}")
@@ -422,8 +440,10 @@ def report(normal_path: str, oracle_path: str, say=print) -> dict[str, list[floa
     current = Rule("current")
     for name, draft, per_row in SCENARIOS:
         cheaper = scaled(costs, draft, per_row)
-        row(f"{name}: current", [p.decode_ms * p.steps / replay(p, cheaper, current).ms
-                                 for p in prompts])
+        row(
+            f"{name}: current",
+            [p.decode_ms * p.steps / replay(p, cheaper, current).ms for p in prompts],
+        )
         row(f"{name}: bound", [p.decode_ms * p.steps / bound(p, cheaper) for p in prompts])
     say("drafts kept by the target's confidence in its last 4 picks:")
     for line in confidence_table(prompts, costs):
@@ -438,7 +458,7 @@ def main(argv: list[str]) -> int:
     if len(args.traces) % 2:
         parser.error("traces come in pairs: a normal run, then its oracle run")
     pooled: dict[str, list[float]] = {}
-    for normal, oracle in zip(args.traces[::2], args.traces[1::2]):
+    for normal, oracle in zip(args.traces[::2], args.traces[1::2], strict=True):
         for name, speedups in report(normal, oracle).items():
             pooled.setdefault(name, []).extend(speedups)
     if len(args.traces) > 2:
@@ -447,8 +467,10 @@ def main(argv: list[str]) -> int:
         for name, speedups in ranked:
             finite = [s for s in speedups if not math.isnan(s)]
             if finite:
-                print(name.ljust(32) + f"mean {statistics.mean(finite):5.3f}  "
-                      f"worst {min(finite):5.3f}  n={len(finite)}")
+                print(
+                    name.ljust(32) + f"mean {statistics.mean(finite):5.3f}  "
+                    f"worst {min(finite):5.3f}  n={len(finite)}"
+                )
     return 0
 
 
