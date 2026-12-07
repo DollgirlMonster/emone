@@ -102,8 +102,9 @@ class StagingPathTests(unittest.TestCase):
     def test_download_and_conversion_arguments_use_the_work_root(self) -> None:
         for argument in (
             '--work "$WORK/${preset}-shards"',
-            '--output "$WORK/qwen38-affine-${width}bit"',
-            '--work "$WORK/qwen38-shards"',
+            'local snapshot="$WORK/${stage}-affine-${width}bit"',
+            '--output "$snapshot"',
+            '--work "$WORK/${stage}-shards"',
             '--output "$WORK/${preset}-affine"',
         ):
             with self.subTest(argument=argument):
