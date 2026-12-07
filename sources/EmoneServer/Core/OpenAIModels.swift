@@ -180,6 +180,8 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
     public let repetitionPenalty: Float?
     public let n: Int?
     public let logprobs: Bool?
+    /// Alternatives per token (0...20); only with `logprobs: true`.
+    public let topLogprobs: Int?
     public let presencePenalty: Float?
     public let frequencyPenalty: Float?
     /// Requested reasoning-effort level. Validated against the served model
@@ -232,6 +234,7 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
         repetitionPenalty: Float? = nil,
         n: Int? = nil,
         logprobs: Bool? = nil,
+        topLogprobs: Int? = nil,
         presencePenalty: Float? = nil,
         frequencyPenalty: Float? = nil,
         reasoningEffort: String? = nil,
@@ -258,6 +261,7 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
         self.repetitionPenalty = repetitionPenalty
         self.n = n
         self.logprobs = logprobs
+        self.topLogprobs = topLogprobs
         self.presencePenalty = presencePenalty
         self.frequencyPenalty = frequencyPenalty
         self.reasoningEffort = reasoningEffort
@@ -271,6 +275,7 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case model, messages, stream, temperature, stop, seed, tools, n, logprobs
         case streamOptions = "stream_options"
+        case topLogprobs = "top_logprobs"
         case topP = "top_p"
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
@@ -637,9 +642,8 @@ public enum OpenAIRequestValidator {
         guard request.n == nil || request.n == 1 else {
             throw invalid("only n=1 is supported", "n", "unsupported_value")
         }
-        guard request.logprobs != true else {
-            throw invalid("logprobs are not supported", "logprobs", "unsupported_value")
-        }
+        let logprobs = try validateLogprobs(
+            logprobs: request.logprobs, topLogprobs: request.topLogprobs)
         // A prefill-only readout is answered by a prefill alone, so max_tokens
         // means nothing to it and is ignored below; a capture during a
         // generation keeps its normal meaning. Everything else about the
@@ -862,7 +866,7 @@ public enum OpenAIRequestValidator {
                 jsonSchema: jsonSchema != nil)
         }
         // A client-supplied seed makes sampling deterministic.
-        let config = GenerationConfig(
+        var config = GenerationConfig(
             maxNewTokens: maximum,
             temperature: temperature,
             topK: topK,
@@ -873,6 +877,7 @@ public enum OpenAIRequestValidator {
             repetitionPenalty: repetitionPenalty,
             seed: request.seed,
             stopStrings: stopStrings)
+        config.logprobs = logprobs
         return ValidatedChatRequest(
             messages: messages,
             tools: tools,
@@ -1117,6 +1122,27 @@ public enum OpenAIRequestValidator {
                 "messages", "invalid_tool_call")
         }
         return result
+    }
+
+    /// `logprobs` / `top_logprobs` as `GenerationConfig.logprobs`: nil when
+    /// not asked for, else the number of alternatives (0 when only the chosen
+    /// token's is wanted). As OpenAI does, `top_logprobs` without `logprobs`
+    /// is an error rather than quietly ignored. Shared with the Responses API.
+    static func validateLogprobs(logprobs: Bool?, topLogprobs: Int?) throws -> Int? {
+        let range = 0...LogprobReader.maximumTop
+        if let topLogprobs, !range.contains(topLogprobs) {
+            throw invalid(
+                "top_logprobs must be between 0 and \(LogprobReader.maximumTop)",
+                "top_logprobs", "invalid_value")
+        }
+        guard logprobs == true else {
+            guard topLogprobs == nil || topLogprobs == 0 else {
+                throw invalid(
+                    "top_logprobs requires logprobs: true", "top_logprobs", "invalid_value")
+            }
+            return nil
+        }
+        return topLogprobs ?? 0
     }
 
     private static func invalid(

@@ -320,11 +320,6 @@ public enum ResponsesAPIMapper {
                 message: "background responses are not supported",
                 param: "background", code: "unsupported_value")
         }
-        if let topLogprobs = request.topLogprobs, topLogprobs > 0 {
-            throw ServerRequestError.invalid(
-                message: "logprobs are not supported", param: "top_logprobs",
-                code: "unsupported_value")
-        }
         if request.prompt != nil {
             throw ServerRequestError.invalid(
                 message: "prompt templates are not supported", param: "prompt",
@@ -524,7 +519,10 @@ public enum ResponsesAPIMapper {
             topK: request.topK,
             repetitionPenalty: nil,
             n: 1,
-            logprobs: nil,
+            // The Responses API returns logprobs only to a request that
+            // includes them; `top_logprobs` alone costs nothing.
+            logprobs: ResponsesAPIBuilder.includesLogprobs(request) ? true : nil,
+            topLogprobs: ResponsesAPIBuilder.includesLogprobs(request) ? request.topLogprobs : nil,
             presencePenalty: request.presencePenalty,
             frequencyPenalty: nil,
             reasoningEffort: request.reasoning?.effort,
@@ -883,19 +881,32 @@ public enum ResponsesAPIBuilder {
         return object
     }
 
-    public static func outputTextPart(_ text: String) -> [String: Any] {
-        ["type": "output_text", "text": text, "annotations": [], "logprobs": []]
+    /// `include: ["message.output_text.logprobs"]` asks for them.
+    static func includesLogprobs(_ request: ResponsesAPIRequest) -> Bool {
+        request.include?.contains("message.output_text.logprobs") == true
+    }
+
+    /// `logprobs` is the response's entries when the request included them;
+    /// an empty list otherwise, as before.
+    public static func outputTextPart(
+        _ text: String, logprobs: [ServerTokenLogprob]? = nil
+    ) -> [String: Any] {
+        [
+            "type": "output_text", "text": text, "annotations": [],
+            "logprobs": (logprobs ?? []).map { $0.jsonObject() },
+        ]
     }
 
     public static func messageItem(
         id: String,
         role: String,
         text: String,
-        status: String
+        status: String,
+        logprobs: [ServerTokenLogprob]? = nil
     ) -> [String: Any] {
         [
             "id": id, "type": "message", "role": role, "status": status,
-            "content": [outputTextPart(text)],
+            "content": [outputTextPart(text, logprobs: logprobs)],
         ]
     }
 
@@ -946,7 +957,8 @@ public enum ResponsesAPIBuilder {
             output.append(
                 messageItem(
                     id: ids.message, role: "assistant",
-                    text: completion.content, status: "completed"))
+                    text: completion.content, status: "completed",
+                    logprobs: completion.logprobs))
         }
         for (index, call) in completion.toolCalls.enumerated() {
             output.append(

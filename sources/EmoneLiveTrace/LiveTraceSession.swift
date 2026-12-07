@@ -80,6 +80,7 @@ public final class LiveTraceSession: @unchecked Sendable {
         case .prefill(let done, let total): feed.notePrefill(done: done, total: total)
         case .token(_, _, let delta): feed.noteToken(delta)
         case .tail(let tail): feed.noteTail(tail)
+        case .logprob: break
         }
     }
 

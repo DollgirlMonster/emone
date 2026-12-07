@@ -183,6 +183,9 @@ public actor CPUModelBackend: ServerInferenceBackend, PromptCacheDescribing {
         }
         let budget = min(request.maximumCompletionTokens, context - prompt.count)
         var configuration = request.generationConfig
+        guard configuration.logprobs == nil else {
+            throw CPUBackendError.unsupported("logprobs are not available on the CPU engine")
+        }
         if let node = request.jsonSchema {
             configuration.constraint = jsonConstraint(for: node)
         }
@@ -300,7 +303,7 @@ public actor CPUModelBackend: ServerInferenceBackend, PromptCacheDescribing {
             switch event {
             case .content(let text), .reasoning(let text):
                 liveGeneration.handle(.tail(text))
-            case .toolCall:
+            case .toolCall, .logprob:
                 break
             }
             onEvent(event)

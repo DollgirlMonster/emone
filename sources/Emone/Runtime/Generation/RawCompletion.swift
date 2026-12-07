@@ -5,11 +5,13 @@ import Metal
 /// producer-defined prompt progress; scalar replay reports per token, while a
 /// prefill-capable producer may report per internal chunk. `.token` fires per
 /// decoded non-stop token; `.tail` carries the detokenizer flush remainder at a
-/// stop boundary.
+/// stop boundary. `.logprob` comes immediately before its token's `.token`,
+/// and only when `GenerationConfig.logprobs` asked for it.
 public enum RawDecodeProgress: Sendable {
     case prefill(done: Int, total: Int)
     case token(index: Int, id: Int32, delta: String)
     case tail(String)
+    case logprob(TokenLogprob)
 }
 
 public enum RawCompletionStart: Sendable, Equatable {
@@ -158,6 +160,11 @@ public func runRawCompletion(
             throw GeneratorError.invalidGenerationConfig(
                 "constrained decoding does not support the MTP decode path")
         }
+        // Accepted drafts never pass through the logits row one at a time.
+        guard config.logprobs == nil else {
+            throw GeneratorError.invalidGenerationConfig(
+                "logprobs are not available on the MTP decode path")
+        }
         return try await runBlockSpeculativeCompletion(
             decoder: mtp,
             tokenizer: tokenizer,
@@ -172,9 +179,9 @@ public func runRawCompletion(
     if let dflash = producer as? DFlashSpeculativeDecoder {
         // One drafter drafts for one sequence, greedily, and never consults a
         // grammar: the same limits as MTP above.
-        guard slot == 0, config.constraint == nil else {
+        guard slot == 0, config.constraint == nil, config.logprobs == nil else {
             throw GeneratorError.invalidGenerationConfig(
-                "the DFlash decode path is single-sequence and unconstrained")
+                "the DFlash decode path is single-sequence and unconstrained, without logprobs")
         }
         return try await runBlockSpeculativeCompletion(
             decoder: dflash,
@@ -202,6 +209,11 @@ public func runRawCompletion(
     guard !fusedGreedy || config.constraint == nil else {
         throw GeneratorError.invalidGenerationConfig(
             "constrained decoding needs the logits head; the fused greedy head cannot be masked")
+    }
+    // Logprobs read the logits row, which the fused head never writes.
+    guard !fusedGreedy || config.logprobs == nil else {
+        throw GeneratorError.invalidGenerationConfig(
+            "logprobs need the logits head; the fused greedy head writes no logits")
     }
 
     let cachedPromptTokens: Int
@@ -365,12 +377,24 @@ public func runRawCompletion(
     var uncommittedBoundaryTokenIDs: [Int32] = []
     var toolCallMarkers = ToolCallMarkerCounter()
     var loopMark = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    // Only a request that asked for logprobs reads the row; the rest of the
+    // loop is unchanged for every other one.
+    var logprobReader = config.logprobs == nil ? nil : LogprobReader()
 
     while true {
         try Task.checkCancellation()
 
         let tokenID: Int32
         let tSample = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        // Before the sampler, which edits the row in place. Every step on this
+        // path has a logits row: the fused head is refused above.
+        if let topCount = config.logprobs {
+            logprobReader?.load(
+                row: scratch.logits.contents().bindMemory(
+                    to: Float16.self, capacity: scratch.sampler.vocab),
+                count: scratch.sampler.vocab, softcap: scratch.sampler.logitSoftcap,
+                topCount: topCount)
+        }
         if generated == 0, let seed = prefillSeed {
             switch seed {
             case .greedyToken(let token):
@@ -429,6 +453,13 @@ public func runRawCompletion(
         let delta = try detok.push(tokenID)
         let visible = stopMatcher.push(delta)
         let tProgress = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        if let logprobReader {
+            onProgress(
+                .logprob(
+                    TokenLogprob(
+                        id: tokenID, logprob: logprobReader.logprob(of: tokenID),
+                        top: logprobReader.top)))
+        }
         onProgress(.token(index: generated - 1, id: tokenID, delta: visible))
         fusedRunner?.totalLoopProgressNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tProgress
 

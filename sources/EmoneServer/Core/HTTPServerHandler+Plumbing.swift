@@ -202,14 +202,18 @@ extension ServerHTTPHandler {
         switch event {
         case .content(let text):
             enqueueStreamChunk(
-                chunk(id: id, created: created, delta: ["content": text], finishReason: nil),
+                chunk(
+                    id: id, created: created, delta: ["content": text], finishReason: nil,
+                    logprobs: streamState.takeLogprobs()),
                 outbox: outbox, context: context)
         case .reasoning(let text):
             enqueueStreamChunk(
                 chunk(
                     id: id, created: created, delta: ["reasoning_content": text],
-                    finishReason: nil),
+                    finishReason: nil, logprobs: streamState.takeLogprobs()),
                 outbox: outbox, context: context)
+        case .logprob(let entry):
+            streamState.holdLogprob(entry)
         case .toolCall(let call):
             enqueueToolCallChunks(
                 id: id, created: created,
@@ -240,18 +244,22 @@ extension ServerHTTPHandler {
         if !completion.toolCalls.isEmpty {
             message["tool_calls"] = completion.toolCalls.map(toolCallObject)
         }
+        var choice: [String: Any] = [
+            "index": 0,
+            "message": message,
+            "finish_reason": completion.finishReason,
+        ]
+        // Only a request that asked for logprobs carries the field, so every
+        // other response is byte for byte what it was.
+        if let logprobs = completion.logprobs {
+            choice["logprobs"] = Self.chatLogprobsObject(logprobs)
+        }
         var object: [String: Any] = [
             "id": id,
             "object": "chat.completion",
             "created": created,
             "model": responseModelID,
-            "choices": [
-                [
-                    "index": 0,
-                    "message": message,
-                    "finish_reason": completion.finishReason,
-                ]
-            ],
+            "choices": [choice],
             "usage": usageObject(completion.usage),
         ]
         // Only an `x_hidden_states` request carries one.
@@ -329,7 +337,8 @@ extension ServerHTTPHandler {
         created: Int,
         completion: ServerCompletion,
         includeUsage: Bool,
-        outbox: SSEOutbox
+        outbox: SSEOutbox,
+        remainingLogprobs: [ServerTokenLogprob] = []
     ) {
         // `hidden_states` (an `x_hidden_states` capture) rides the last data
         // chunk before [DONE]: the usage chunk when one is sent, otherwise the
@@ -338,7 +347,8 @@ extension ServerHTTPHandler {
         var finish = chunk(
             id: id, created: created,
             delta: [:],
-            finishReason: completion.finishReason)
+            finishReason: completion.finishReason,
+            logprobs: remainingLogprobs)
         if let hidden, !includeUsage { finish["hidden_states"] = hidden }
         if let frame = streamFrame(finish) {
             _ = outbox.enqueue(frame)
@@ -360,26 +370,36 @@ extension ServerHTTPHandler {
         outbox.enqueueTerminal([Self.doneFrame()], closeWhenDrained: false)
     }
 
+    /// `logprobs`, when not empty, rides the choice as OpenAI's
+    /// `{"content": [...], "refusal": null}`; a chunk with none has no field.
     func chunk(
         id: String,
         created: Int,
         delta: [String: Any],
-        finishReason: String?
+        finishReason: String?,
+        logprobs: [ServerTokenLogprob] = []
     ) -> [String: Any] {
         let encodedReason: Any = finishReason.map { $0 as Any } ?? NSNull()
+        var choice: [String: Any] = [
+            "index": 0,
+            "delta": delta,
+            "finish_reason": encodedReason,
+        ]
+        if !logprobs.isEmpty {
+            choice["logprobs"] = Self.chatLogprobsObject(logprobs)
+        }
         return [
             "id": id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": responseModelID,
-            "choices": [
-                [
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": encodedReason,
-                ]
-            ],
+            "choices": [choice],
         ]
+    }
+
+    /// A choice's `logprobs` object in the Chat Completions shape.
+    static func chatLogprobsObject(_ entries: [ServerTokenLogprob]) -> [String: Any] {
+        ["content": entries.map { $0.jsonObject() }, "refusal": NSNull()]
     }
 
     /// Enqueue one SSE frame. Encoding or backpressure failure fails the

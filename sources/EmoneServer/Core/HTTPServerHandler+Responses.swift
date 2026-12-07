@@ -209,7 +209,7 @@ extension ServerHTTPHandler {
             if let index = itemState.messageIndex {
                 slots[index] = ResponsesAPIBuilder.messageItem(
                     id: ids.message, role: "assistant", text: completion.content,
-                    status: "completed")
+                    status: "completed", logprobs: completion.logprobs)
             }
             for (ordinal, index) in itemState.callIndices.enumerated()
             where ordinal < completion.toolCalls.count {
@@ -324,6 +324,8 @@ extension ServerHTTPHandler {
                 id: id, call: call, itemState: itemState,
                 namespace: echo.namespaces[call.name],
                 outbox: outbox, context: context)
+        case .logprob(let entry):
+            itemState.holdLogprob(entry)
         }
     }
 
@@ -429,7 +431,8 @@ extension ServerHTTPHandler {
             "response.output_text.delta",
             [
                 "item_id": itemID, "output_index": index, "content_index": 0,
-                "delta": text, "logprobs": [],
+                "delta": text,
+                "logprobs": itemState.takeLogprobs().map { $0.jsonObject() },
             ],
             itemState: itemState, outbox: outbox, context: context)
     }
@@ -507,14 +510,16 @@ extension ServerHTTPHandler {
                 "response.output_text.done",
                 [
                     "item_id": itemID, "output_index": index, "content_index": 0,
-                    "text": completion.content, "logprobs": [],
+                    "text": completion.content,
+                    "logprobs": (completion.logprobs ?? []).map { $0.jsonObject() },
                 ],
                 itemState: itemState, outbox: outbox, context: context)
             responsesEvent(
                 "response.content_part.done",
                 [
                     "item_id": itemID, "output_index": index, "content_index": 0,
-                    "part": ResponsesAPIBuilder.outputTextPart(completion.content),
+                    "part": ResponsesAPIBuilder.outputTextPart(
+                        completion.content, logprobs: completion.logprobs),
                 ],
                 itemState: itemState, outbox: outbox, context: context)
             responsesEvent(
@@ -523,7 +528,8 @@ extension ServerHTTPHandler {
                     "output_index": index,
                     "item": ResponsesAPIBuilder.messageItem(
                         id: itemID, role: "assistant",
-                        text: completion.content, status: "completed"),
+                        text: completion.content, status: "completed",
+                        logprobs: completion.logprobs),
                 ],
                 itemState: itemState, outbox: outbox, context: context)
         }

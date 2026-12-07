@@ -113,6 +113,11 @@ public struct GenerationConfig: Sendable {
     /// The constraint is stateful and is advanced by the decode loop, once per
     /// generated token; see `JSONConstraint`.
     public var constraint: JSONConstraint?
+    /// Report each generated token's log-probability, with this many of the
+    /// most likely alternatives (0...`LogprobReader.maximumTop`). Nil, the
+    /// default, reads nothing: generation is exactly what it was without it.
+    /// See `TokenLogprob` for which distribution this is.
+    public var logprobs: Int?
 
     public init(
         maxNewTokens: Int = 256,
@@ -169,6 +174,10 @@ public struct GenerationConfig: Sendable {
         guard presencePenalty.isFinite else {
             throw GeneratorError.invalidGenerationConfig(
                 "presencePenalty must be finite")
+        }
+        if let logprobs, !(0...LogprobReader.maximumTop).contains(logprobs) {
+            throw GeneratorError.invalidGenerationConfig(
+                "logprobs must be between 0 and \(LogprobReader.maximumTop)")
         }
         guard minP.isFinite, minP >= 0, minP < 1 else {
             throw GeneratorError.invalidGenerationConfig(

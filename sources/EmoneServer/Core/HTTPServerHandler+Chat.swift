@@ -102,7 +102,8 @@ extension ServerHTTPHandler {
                             created: created,
                             completion: completion,
                             includeUsage: request.includeUsage,
-                            outbox: outbox)
+                            outbox: outbox,
+                            remainingLogprobs: streamState.takeLogprobs())
                     } else {
                         self.writeCompletion(
                             contextBox.value,
@@ -152,6 +153,21 @@ extension ServerHTTPHandler {
 
         var messageIndex: Int? { lock.withLock { _messageIndex } }
         var callIndices: [Int] { lock.withLock { _callIndices } }
+
+        /// Logprob entries waiting for the next text delta (see
+        /// `StreamState.holdLogprob`); the done event carries the whole list.
+        private var pendingLogprobs: [ServerTokenLogprob] = []
+
+        func holdLogprob(_ entry: ServerTokenLogprob) {
+            lock.withLock { pendingLogprobs.append(entry) }
+        }
+
+        func takeLogprobs() -> [ServerTokenLogprob] {
+            lock.withLock {
+                defer { pendingLogprobs.removeAll(keepingCapacity: true) }
+                return pendingLogprobs
+            }
+        }
 
         /// The message item's output index, allocated on first use.
         func announceMessage() -> (index: Int, first: Bool) {

@@ -159,6 +159,10 @@ extension ServerHTTPHandler {
                                 self.enqueueAnthropicToolUse(
                                     call, blockState: blockState,
                                     outbox: outbox, context: contextBox.value)
+                            case .logprob:
+                                // The Messages API has no logprobs; a request
+                                // from it never asks for them.
+                                break
                             }
                         }
                     }

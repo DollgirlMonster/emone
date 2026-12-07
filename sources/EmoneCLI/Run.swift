@@ -325,7 +325,7 @@ public func run(
                 return
             }
             switch progress {
-            case .prefill:
+            case .prefill, .logprob:
                 break
             case .token(_, _, let delta):
                 if !delta.isEmpty { stdout.write(Data(delta.utf8)) }
