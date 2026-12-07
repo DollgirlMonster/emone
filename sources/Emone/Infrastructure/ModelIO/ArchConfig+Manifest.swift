@@ -19,11 +19,16 @@ import Foundation
 public enum ArchResolutionError: Error, CustomStringConvertible {
     case unsupportedFamily(String)
     case manifestOmitsField(family: String, field: String)
+    case unsupportedGeometry(family: String, hiddenSize: Int, numLayers: Int)
 
     public var description: String {
         switch self {
         case .unsupportedFamily(let family):
             return "model declares family \(family), which this runtime does not implement"
+        case .unsupportedGeometry(let family, let hidden, let layers):
+            return "model declares family \(family) at hidden size \(hidden) and "
+                + "\(layers) layers; this runtime knows that family only as "
+                + "Qwen3.8-Flash-Next 125B-A6B (2560 x 48) and Qwen4-35B-A3B (2048 x 40)"
         case .manifestOmitsField(let family, let field):
             return "the \(family) manifest does not declare \(field); this family's "
                 + "architecture is read from the manifest, and that field cannot be "
@@ -34,12 +39,27 @@ public enum ArchResolutionError: Error, CustomStringConvertible {
 
 extension ArchConfig {
 
+    /// A model's native context from its manifest alone, without loading any
+    /// weights, so a server can state each catalog model's limit before it
+    /// loads. Nil when the manifest cannot be read; the load reports that
+    /// better than a guess here could.
+    public static func nativeContextTokens(directoryURL: URL) -> Int? {
+        guard let family = try? ManifestReader.peekFamily(directoryURL: directoryURL),
+            let arch = try? resolved(forFamily: family, directoryURL: directoryURL)
+        else { return nil }
+        return arch.nativeContextTokens
+    }
+
     /// The architecture to load a model at: its family's preset when there is
     /// one, otherwise the manifest's own declaration.
     public static func resolved(
         forFamily family: ModelFamily,
         directoryURL: URL
     ) throws -> ArchConfig {
+        if family == .qwen38flash {
+            let manifest = try ManifestReader.read(directoryURL: directoryURL)
+            return try qwen4ExpVariant(matching: manifest.arch)
+        }
         if let preset = knownArchitectures[family] { return preset }
         // Only the dense family is known to be readable this way. Anything else
         // keeps the previous behaviour: refused by name.
@@ -50,6 +70,27 @@ extension ArchConfig {
         // there is no GPU config to validate the manifest against yet.
         let manifest = try ManifestReader.read(directoryURL: directoryURL)
         return try from(manifest: manifest.arch, family: family)
+    }
+
+    /// The `.qwen38flash` preset whose geometry the manifest declares.
+    ///
+    /// A preset, not the manifest's own fields: the extension geometry is
+    /// optional in a manifest (older installs omit it), so the preset is
+    /// matched on hidden size and depth and then validated field by field
+    /// against the manifest at load -- extension fields included whenever the
+    /// manifest declares them -- as for every other family.
+    static func qwen4ExpVariant(matching arch: ManifestArch) throws -> ArchConfig {
+        guard
+            let variant = qwen4ExpVariants.first(where: {
+                $0.hiddenSize == arch.hiddenSize && $0.numLayers == arch.numLayers
+            })
+        else {
+            throw ArchResolutionError.unsupportedGeometry(
+                family: ModelFamily.qwen38flash.rawValue,
+                hiddenSize: arch.hiddenSize,
+                numLayers: arch.numLayers)
+        }
+        return variant
     }
 
     /// The architecture a manifest declares.

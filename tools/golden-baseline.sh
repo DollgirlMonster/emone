@@ -8,7 +8,7 @@
 #   tools/golden-baseline.sh --check [...]    # compare against the stored file
 #   tools/golden-baseline.sh --server [...]   # CLI and server must agree
 #
-# Targets: ornith-4, ornith-8, qwen36-4, qwen36-8, qwen38-4, qwen38-8,
+# Targets: ornith-4, ornith-8, qwen36-4, qwen36-8, qwen4-4, qwen4-8, qwen38-4, qwen38-8,
 # agentworld-4, agentworld-8, katcoder-4, katcoder-8, and the dense
 # qwen35-{2b,4b,9b}-{4,8} and qwen38-27b-{4,8}. The katcoder, qwen35 and
 # qwen38-27b targets are declared whether
@@ -263,6 +263,10 @@ for t in "${targets[@]+"${targets[@]}"}"; do
                 file="qwen3.8-flash-next-125b-a6b-4bit.txt"; q=4 ;;
     qwen38-8)   dir="qwen3.8-flash-next_125B_A6B_8Bit"
                 file="qwen3.8-flash-next-125b-a6b-8bit.txt"; q=8 ;;
+    # Qwen4-35B-A3B: the qwen4_exp kernels (hyper-connections, PLE, QSA) at
+    # the 35B shape. No baseline is stored yet: the first --capture makes it.
+    qwen4-4) dir="qwen4_35B_A3B_4Bit"; file="qwen4-35b-a3b-4bit.txt"; q=4 ;;
+    qwen4-8) dir="qwen4_35B_A3B_8Bit"; file="qwen4-35b-a3b-8bit.txt"; q=8 ;;
     qwen36-4) dir="qwen3.6_35B_A3B_4Bit"; file="qwen3.6-35b-a3b-4bit.txt"; q=4 ;;
     qwen36-8) dir="qwen3.6_35B_A3B_8Bit"; file="qwen3.6-35b-a3b-8bit.txt"; q=8 ;;
     agentworld-4) dir="qwen-agentworld_35B_A3B_4Bit"; file="qwen-agentworld-35b-a3b-4bit.txt"; q=4 ;;
@@ -284,7 +288,7 @@ for t in "${targets[@]+"${targets[@]}"}"; do
     # first --capture on an install makes it.
     qwen38-27b-4) dir="qwen3.8_27B_4Bit"; file="qwen3.8-27b-4bit.txt"; q=4 ;;
     qwen38-27b-8) dir="qwen3.8_27B_8Bit"; file="qwen3.8-27b-8bit.txt"; q=8 ;;
-    *) echo "unknown target: $t (ornith-4, ornith-8, qwen36-4, qwen36-8, qwen38-4, qwen38-8, agentworld-4, agentworld-8, katcoder-4, katcoder-8, qwen35-0.8b-4, qwen35-0.8b-8, qwen35-2b-4, qwen35-2b-8, qwen35-4b-4, qwen35-4b-8, qwen35-9b-4, qwen35-9b-8, qwen38-27b-4, qwen38-27b-8)" >&2
+    *) echo "unknown target: $t (ornith-4, ornith-8, qwen36-4, qwen36-8, qwen4-4, qwen4-8, qwen38-4, qwen38-8, agentworld-4, agentworld-8, katcoder-4, katcoder-8, qwen35-0.8b-4, qwen35-0.8b-8, qwen35-2b-4, qwen35-2b-8, qwen35-4b-4, qwen35-4b-8, qwen35-9b-4, qwen35-9b-8, qwen38-27b-4, qwen38-27b-8)" >&2
        status=1; continue ;;
   esac
   model="$ROOT/models/$dir"

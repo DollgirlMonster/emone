@@ -100,6 +100,7 @@ do {
             initialModelID: initial.id,
             reasoning: arguments.requestedReasoningLevel,
             maximumContext: arguments.maxContext,
+            ropeScalingMode: arguments.ropeScalingMode,
             loader: ModelRouter.standardLoader(arguments: arguments),
             idleTimeout: arguments.idleUnloadSeconds > 0
                 ? .seconds(arguments.idleUnloadSeconds) : nil,
@@ -253,11 +254,11 @@ do {
         // reports both again on every load and switch.
         let engine = initialEngine.map { " engine=\($0)" } ?? ""
         print(
-            "EmoneServer \(ServerVersion.current) ready at http://127.0.0.1:\(arguments.port) models=\(router.servedModels.count) initial=\(facts.modelID)\(engine) context=\(arguments.maxContext) concurrency=\(concurrency) prompt_cache=\(facts.promptCacheMode.rawValue) reasoning=\(arguments.requestedReasoningLevel.rawValue) dynamic=on"
+            "EmoneServer \(ServerVersion.current) ready at http://127.0.0.1:\(arguments.port) models=\(router.servedModels.count) initial=\(facts.modelID)\(engine) context=\(backend.maximumContext) concurrency=\(concurrency) prompt_cache=\(facts.promptCacheMode.rawValue) reasoning=\(arguments.requestedReasoningLevel.rawValue) dynamic=on"
         )
     } else {
         print(
-            "EmoneServer \(ServerVersion.current) ready at http://127.0.0.1:\(arguments.port) model=\(facts.modelID) context=\(arguments.maxContext) concurrency=\(concurrency) prefill_chunk=\(facts.prefillChunkTokens)\(facts.expertCacheSlots > 0 ? " expert_slots=\(facts.expertCacheSlots)" : "") prompt_cache=\(facts.promptCacheMode.rawValue) prompt_cache_memory_mib=\(cacheMemoryMiB)\(ttlBanner) prompt_cache_disk=\(diskCache) thinking=\(reasoning.thinking.rawValue) mtp=\(mtp)\(residencyBanner)"
+            "EmoneServer \(ServerVersion.current) ready at http://127.0.0.1:\(arguments.port) model=\(facts.modelID) context=\(backend.maximumContext) concurrency=\(concurrency) prefill_chunk=\(facts.prefillChunkTokens)\(facts.expertCacheSlots > 0 ? " expert_slots=\(facts.expertCacheSlots)" : "") prompt_cache=\(facts.promptCacheMode.rawValue) prompt_cache_memory_mib=\(cacheMemoryMiB)\(ttlBanner) prompt_cache_disk=\(diskCache) thinking=\(reasoning.thinking.rawValue) mtp=\(mtp)\(residencyBanner)"
         )
     }
     WatchdogConfiguration.shared.announce()

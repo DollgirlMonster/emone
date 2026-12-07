@@ -96,7 +96,8 @@ public enum RuntimeConfigurationError: Error, CustomStringConvertible, Equatable
     case invalidExpertCacheSlots(Int)
     case invalidPrefillChunkTokens(Int)
     case invalidYaRNContextTokens(Int)
-    case contextRequiresYaRN(Int)
+    case contextRequiresYaRN(Int, native: Int)
+    case yaRNWithinNativeContext(target: Int, native: Int)
     case yaRNContextMismatch(maxContext: Int, configured: Int)
     case yaRNUnsupportedArchitecture
     case invalidDecodeExpertExecution(String)
@@ -115,9 +116,12 @@ public enum RuntimeConfigurationError: Error, CustomStringConvertible, Equatable
         case .invalidYaRNContextTokens(let value):
             return
                 "unsupported YaRN context \(value); allowed: \(RuntimeConfiguration.supportedYaRNContextTokens)"
-        case .contextRequiresYaRN(let value):
+        case .contextRequiresYaRN(let value, let native):
             return
-                "context \(value) exceeds the native \(RuntimeConfiguration.nativeMaximumContextTokens)-token limit; enable YaRN"
+                "context \(value) exceeds this model's native \(native)-token limit; enable YaRN"
+        case .yaRNWithinNativeContext(let target, let native):
+            return
+                "this model runs \(native) tokens natively, so YaRN to \(target) would only distort its positions; drop --rope-scaling yarn and set --max-context directly"
         case .yaRNContextMismatch(let maxContext, let configured):
             return "YaRN is configured for \(configured) tokens, but max context is \(maxContext)"
         case .yaRNUnsupportedArchitecture:
@@ -140,7 +144,26 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     public static let supportedContextTokens = [
         4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144,
     ]
+    /// The native limit of every model except those that declare a longer one
+    /// (`ArchConfig.nativeContextTokens`), and the default `--max-context`.
     public static let nativeMaximumContextTokens = 262_144
+    /// Contexts past 262,144 that a model trained for them runs without YaRN.
+    /// Accepted by the argument parsers for any model; the runner refuses one
+    /// the loaded model's `nativeContextTokens` does not reach.
+    public static let extendedNativeContextTokens = [524_288, 1_048_576]
+
+    /// The context a model is served at. Without YaRN, `--max-context` is a
+    /// ceiling and each model gets the smaller of it and its own native limit:
+    /// one server switches between Qwen 4 (1M) and models trained to 262K, so
+    /// a shorter one is held to its own limit rather than refused. YaRN is
+    /// left as asked; the runner refuses it where the model already reaches
+    /// the target natively. Memory is not reserved for the ceiling: the K/V
+    /// cache and the QSA key stores grow by doubling as a conversation does.
+    public static func servedContext(
+        requested: Int, ropeScalingMode: RuntimeRoPEScalingMode, nativeContext: Int
+    ) -> Int {
+        ropeScalingMode == .none ? min(requested, nativeContext) : requested
+    }
     public static let supportedYaRNContextTokens = [524_288, 1_048_576]
     public static let defaultYaRNContextTokens = 1_048_576
     public static let maximumContextTokens = 1_048_576
@@ -525,17 +548,27 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.yarnContextTokens = yarnContextTokens
     }
 
-    public func validate(maxContext: Int) throws {
+    /// `nativeContext` is the loaded model's `ArchConfig.nativeContextTokens`;
+    /// the default is the limit every model shares, for a caller that checks
+    /// before it knows the model.
+    public func validate(
+        maxContext: Int, nativeContext: Int = RuntimeConfiguration.nativeMaximumContextTokens
+    ) throws {
         precondition(maxContext > 0, "maxContext must be positive")
         switch ropeScalingMode {
         case .none:
-            guard maxContext <= Self.nativeMaximumContextTokens else {
-                throw RuntimeConfigurationError.contextRequiresYaRN(maxContext)
+            guard maxContext <= nativeContext else {
+                throw RuntimeConfigurationError.contextRequiresYaRN(
+                    maxContext, native: nativeContext)
             }
         case .yarn:
             guard maxContext == yarnContextTokens else {
                 throw RuntimeConfigurationError.yaRNContextMismatch(
                     maxContext: maxContext, configured: yarnContextTokens)
+            }
+            guard yarnContextTokens > nativeContext else {
+                throw RuntimeConfigurationError.yaRNWithinNativeContext(
+                    target: yarnContextTokens, native: nativeContext)
             }
         }
         guard Self.prefillChunkFits(chunk: prefillChunkTokens, maxContext: maxContext) else {

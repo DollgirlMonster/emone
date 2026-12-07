@@ -162,8 +162,10 @@ extension Args {
 
         options:
           --max-new <int>           Generated-token limit (default 1024).
-          --max-context <int>       Native context limit, 1...262144 (default 262144).
-                                    With YaRN: 524288 or 1048576 (default 1048576).
+          --max-context <int>       Native context limit, 1...262144 (default 262144),
+                                    or 524288 / 1048576 for a model trained that
+                                    long (Qwen 4). With YaRN: 524288 or 1048576
+                                    (default 1048576).
           --rope-scaling <mode>     Context scaling: none or yarn (default none).
           --temperature <float>     Sampling temperature (0 = greedy). Default is
                                     the family's: 1.0 for Qwen3.8-Flash-Next,
@@ -459,7 +461,9 @@ extension Args {
             guard RuntimeConfiguration.supportedYaRNContextTokens.contains(maxContext) else {
                 throw ArgsError.invalidValue(flag: "--max-context", value: String(maxContext))
             }
-        } else if maxContext > RuntimeConfiguration.nativeMaximumContextTokens {
+        } else if maxContext > RuntimeConfiguration.nativeMaximumContextTokens,
+            !RuntimeConfiguration.extendedNativeContextTokens.contains(maxContext)
+        {
             throw ArgsError.invalidValue(flag: "--max-context", value: String(maxContext))
         }
         // Family support is checked in Run against the installed manifest;

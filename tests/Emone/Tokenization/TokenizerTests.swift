@@ -277,6 +277,45 @@ struct TokenizerTests {
         }
     }
 
+    /// Qwen 4's tokenizer.json marks the structured markers `special: true`
+    /// (same ids as Qwen 3.6). A file load must still treat them as literal
+    /// barriers, or the tokenizer refuses to load and `<tool_call>` would be
+    /// filtered out of the stream.
+    @Test("Markers flagged special in tokenizer.json still stream as literal text")
+    func qwen4SpecialFlaggedMarkersLoadAsLiteral() throws {
+        let source = try ChatMLTemplateTests.fixtureFolder()
+            .appendingPathComponent("tokenizer.json")
+        var json = try #require(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: source)) as? [String: Any])
+        var added = try #require(json["added_tokens"] as? [[String: Any]])
+        var flipped = 0
+        for index in added.indices {
+            if let content = added[index]["content"] as? String,
+                GFByteLevelDecoderConfiguration.literalChatMLMarkers.contains(content)
+            {
+                added[index]["special"] = true
+                flipped += 1
+            }
+        }
+        #expect(flipped == 6)
+        json["added_tokens"] = added
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-tokenizer-\(UUID().uuidString).json")
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let configuration = try GFByteLevelDecoderConfiguration.load(
+            from: url, tokenizer: tok.tokenizer)
+        #expect(configuration.addedTokens[tok.toolCallStartID]?.special == false)
+        #expect(configuration.addedTokens[tok.thinkEndID ?? -1]?.special == false)
+        // Stop tokens keep their own flag: they are filtered, not streamed.
+        #expect(configuration.addedTokens[tok.endOfTurnID]?.special == true)
+        let qwen4 = try GFTokenizer(
+            tokenizer: tok.tokenizer, byteLevelDecoderConfiguration: configuration)
+        var detok = GFDetokenizer(tokenizer: qwen4)
+        #expect(try detok.push(qwen4.toolCallStartID) == "<tool_call>")
+    }
+
     // MARK: - Helpers
 
     private func assertStreams(_ target: String) throws {
