@@ -220,6 +220,50 @@ public final class NgramTableReader: @unchecked Sendable {
         }
     }
 
+    /// A `gatherConcurrently` left running in the background: `wait()` joins
+    /// it and rethrows its error.
+    ///
+    /// unchecked-invariant: `failure` is written once, by the gathering thread,
+    /// before `done` is signalled, and read only after a wait on `done`;
+    /// `joined` is touched only by the thread that called `beginGather`.
+    public final class PendingGather: @unchecked Sendable {
+        fileprivate let done = DispatchSemaphore(value: 0)
+        fileprivate var failure: Error?
+        private var joined = false
+
+        fileprivate init() {}
+
+        /// Blocks until every row has landed. Safe to call more than once.
+        public func wait() throws {
+            if !joined {
+                done.wait()
+                joined = true
+            }
+            if let failure { throw failure }
+        }
+    }
+
+    /// Starts `gatherConcurrently` and returns at once, so the reads are in
+    /// flight while the caller does other work. `destination` must stay
+    /// valid, and unread, until `wait()` returns.
+    public func beginGather(
+        rows: [UInt32], into destination: UnsafeMutableRawPointer
+    ) -> PendingGather {
+        let pending = PendingGather()
+        nonisolated(unsafe) let target = destination
+        let thread = Thread {
+            do {
+                try self.gatherConcurrently(rows: rows, into: target)
+            } catch {
+                pending.failure = error
+            }
+            pending.done.signal()
+        }
+        thread.stackSize = 256 << 10
+        thread.start()
+        return pending
+    }
+
     private func readRow(_ row: UInt32, into target: UnsafeMutableRawPointer) throws {
         guard UInt64(row) < rowCount else {
             throw Failure.rowOutOfRange(row: row, rowCount: rowCount)
