@@ -83,7 +83,7 @@ struct LogprobsHTTPTests {
     }
 
     private static func dataLines(_ data: Data) throws -> [[String: Any]] {
-        try String(decoding: data, as: UTF8.self).components(separatedBy: "\n\n")
+        try data.lossyUTF8String.components(separatedBy: "\n\n")
             .compactMap { block in
                 guard
                     let line = block.split(separator: "\n").first(where: { $0.hasPrefix("data: ") })

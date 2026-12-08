@@ -12,7 +12,8 @@ struct TokenLogprobsTests {
         var reader = LogprobReader()
         row.withUnsafeBufferPointer {
             reader.load(
-                row: $0.baseAddress!, count: row.count, softcap: softcap, topCount: top)
+                row: $0.baseAddress.unsafelyUnwrapped, count: row.count, softcap: softcap,
+                topCount: top)
         }
         return reader
     }
@@ -58,6 +59,6 @@ struct TokenLogprobsTests {
         #expect(bytes == Array(text.utf8))
         #expect(GFDetokenizer.bytes(of: -1, tokenizer: tok) == nil)
         let end = try #require(GFDetokenizer.bytes(of: tok.endOfTurnID, tokenizer: tok))
-        #expect(String(decoding: end, as: UTF8.self) == "<|im_end|>")
+        #expect(end.lossyUTF8String == "<|im_end|>")
     }
 }

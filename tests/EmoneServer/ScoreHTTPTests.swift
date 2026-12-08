@@ -143,10 +143,10 @@ struct ScoreHTTPTests {
         let prompt = encode("xa")
         let split = ScoreResult.candidateTokens(
             prompt: prompt, candidates: ["c", "b"], promptText: "xa", encode: encode)
-        #expect(split[0].tokens == [Int32(Character("c").asciiValue!)])
+        #expect(split[0].tokens == [Int32(UInt8(ascii: "c"))])
         #expect(split[0].clean)
         // "xa" + "b" merges across the boundary: tokenized alone instead.
-        #expect(split[1].tokens == [Int32(Character("b").asciiValue!)])
+        #expect(split[1].tokens == [Int32(UInt8(ascii: "b"))])
         #expect(!split[1].clean)
     }
 }

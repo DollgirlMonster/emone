@@ -22,7 +22,7 @@ public struct ServerTokenLogprob: Equatable, Sendable {
         init(id: Int32, logprob: Float, tokenizer: GFTokenizer) {
             let bytes = GFDetokenizer.bytes(of: id, tokenizer: tokenizer) ?? []
             self.init(
-                token: String(decoding: bytes, as: UTF8.self), bytes: bytes,
+                token: bytes.lossyUTF8String, bytes: bytes,
                 logprob: logprob)
         }
 
