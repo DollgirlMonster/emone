@@ -30,14 +30,20 @@ final class GDN {
     /// `gdn_delta_step_rows<ROWS, Dk / 32>` by ROWS (2, 4): the sequential
     /// prefill recurrence with ROWS value rows a simdgroup, the same bits.
     private let deltaRowsPSOs: [Int: MTLComputePipelineState]
-    /// Value rows a simdgroup carries in the sequential prefill recurrence
-    /// (`EMONE_GDN_STEP_ROWS`, 1 = `gdn_delta_step_prefill`, 2 or 4 =
-    /// `gdn_delta_step_rows`); tests set it. A count without a pipeline, or
+    /// Value rows a simdgroup carries in a verify block's (`stepwise`)
+    /// sequential recurrence: 1 = `gdn_delta_step_prefill`, 2 or 4 =
+    /// `gdn_delta_step_rows`; tests set it. A count without a pipeline, or
     /// one that does not divide `valueHeadDim / 4`, takes the one-row kernel.
+    /// Other prefill keeps the one-row kernel.
     var stepRowsPerSimd = GDN.stepRowsDefault
+    /// `EMONE_GDN_STEP_ROWS=1|2|4`; unset, 4. Measured (M1 Max, c2948bd,
+    /// usual prompts, every answer identical): the recurrence of a 16-row
+    /// verify block 8.22 -> 3.22 GPU ms at four rows a simdgroup (2 rows:
+    /// 1.63 -> 0.78), a verify pass 34.5 -> 30.6 ms, speedup 1.26 -> 1.32x
+    /// (two rows a simdgroup 1.335x, the same within noise).
     static let stepRowsDefault: Int =
         ProcessInfo.processInfo.environment["EMONE_GDN_STEP_ROWS"]
-        .flatMap { Int($0) }.flatMap { [1, 2, 4].contains($0) ? $0 : nil } ?? 1
+        .flatMap { Int($0) }.flatMap { [1, 2, 4].contains($0) ? $0 : nil } ?? 4
     /// The value rows a simdgroup actually carries: `stepRowsPerSimd` when
     /// its pipeline exists and it divides `valueHeadDim / 4`, else 1.
     var stepRowsInUse: Int {
@@ -459,7 +465,7 @@ final class GDN {
             encoder.releaseEncoder()
             return
         }
-        let rowsPerSimd = stepRowsInUse
+        let rowsPerSimd = stepwise ? stepRowsInUse : 1
         encoder.setComputePipelineState(deltaRowsPSOs[rowsPerSimd] ?? deltaPrefillPSO)
         encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
         encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
