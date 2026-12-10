@@ -26,6 +26,9 @@ import EmoneValidationSupport
         var prefills: [(Int, Int)] = []
         var tokens: [(Int, Int32, String)] = []
         var tails: [String] = []
+        var logprobs: [TokenLogprob] = []
+        /// Every event in order, as "p", "t" or "l", for ordering checks.
+        var order: [Character] = []
     }
 
     final class CountingProducer: LogitProducer, ContextWindowReporting, @unchecked Sendable {
@@ -152,9 +155,16 @@ import EmoneValidationSupport
             prefillConfig: .off
         ) { progress in
             switch progress {
-            case .prefill(let done, let total): collected.prefills.append((done, total))
-            case .token(let index, let id, let delta): collected.tokens.append((index, id, delta))
+            case .prefill(let done, let total):
+                collected.prefills.append((done, total))
+                collected.order.append("p")
+            case .token(let index, let id, let delta):
+                collected.tokens.append((index, id, delta))
+                collected.order.append("t")
             case .tail(let text): collected.tails.append(text)
+            case .logprob(let entry):
+                collected.logprobs.append(entry)
+                collected.order.append("l")
             }
         }
         return (collected, result)

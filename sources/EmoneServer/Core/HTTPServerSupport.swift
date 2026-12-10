@@ -311,4 +311,20 @@ final class StreamState: @unchecked Sendable {
             return toolIndex
         }
     }
+
+    /// Logprob entries that arrived ahead of the text they belong to. A chunk
+    /// takes whatever is waiting, and the finish chunk takes the rest, so the
+    /// stream's entries concatenate to exactly the non-streamed list.
+    private var pendingLogprobs: [ServerTokenLogprob] = []
+
+    func holdLogprob(_ entry: ServerTokenLogprob) {
+        lock.withLock { pendingLogprobs.append(entry) }
+    }
+
+    func takeLogprobs() -> [ServerTokenLogprob] {
+        lock.withLock {
+            defer { pendingLogprobs.removeAll(keepingCapacity: true) }
+            return pendingLogprobs
+        }
+    }
 }

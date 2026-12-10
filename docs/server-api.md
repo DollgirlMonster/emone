@@ -130,8 +130,40 @@ its `model` field rather than the alias that was asked for.
   token, so a thought would have to be written as part of the document. The
   server says so in its reasoning note rather than ignoring the level a client
   asked for.
-- **Logprobs**, `n > 1`, `background: true`, prompt templates, hosted
-  conversations, containers and MCP servers are refused by name.
+- **Logprobs.** Chat Completions takes `logprobs: true` with `top_logprobs`
+  (0-20); the Responses API takes `top_logprobs` with
+  `include: ["message.output_text.logprobs"]`, and without that `include`
+  computes nothing. Each entry has `token`, `logprob`, `bytes` (the token's
+  own bytes, since a byte-level piece can be part of a UTF-8 character) and
+  `top_logprobs`. The numbers are the model's own distribution: the head's
+  logits after any logit softcap, before temperature, penalties, top-k/p or a
+  grammar mask (vLLM's default, `raw_logprobs`), so they do not move with the
+  sampling settings. Every sampled token is reported except the stop token,
+  reasoning and tool-call markup included. A stream attaches each entry to the
+  next text chunk and the rest to the finish chunk, so the entries concatenate
+  to the non-streamed list; a `-infinity` logprob is sent as `-9999`, as
+  OpenAI does. A request that asks for them reads the full logits row on the
+  CPU every token (about 0.16 ms, 0.24 ms with 20 alternatives, on an M1 Max
+  at Qwen's 248K vocabulary) and does not use MTP or DFlash speculation;
+  every other request is unchanged. The CPU engine refuses them.
+- **Scoring** (`POST /v1/x/score`, an emone extension): the exact
+  log-probability of fixed candidates after raw text, with no chat template.
+  The body is `{"model", "prompt", "candidates": [" He", " Fae", ...]}`; each
+  candidate is scored directly after the prompt (spell any leading space).
+  Every number is read from the full logits row, so a candidate far outside
+  any top-k list is still exact, and a multi-token candidate is the chain rule
+  over its own tokens (`token_logprobs`, summed in `logprob`). The prompt is
+  prefilled once and every candidate's first token is read from that row; a
+  longer candidate is teacher-forced from a snapshot of the post-prompt state,
+  so candidates never see one another. A candidate takes its tokens from the
+  joint tokenization of prompt + candidate when that begins with the prompt's
+  own tokens, and is tokenized alone otherwise (`boundary_clean: false`).
+  Like a prefill-only `x_hidden_states` probe it overwrites the live sequence,
+  so it needs `--prompt-cache-mode multi-prefix` or `off`, one sequence at a
+  time and chunked prefill; cache entries survive it. A backend that cannot
+  score (the CPU engine) answers 501.
+- `n > 1`, `background: true`, prompt templates, hosted conversations,
+  containers and MCP servers are refused by name.
 - **Output cap.** Omitting `max_tokens` / `max_output_tokens` lets the model
   run to the context window. The Messages API requires `max_tokens`, as the
   real one does, and clamps it to the server's context window: Claude Code

@@ -15,7 +15,9 @@ import EmoneMemory
 /// server's own tools are the client's, and no client knows about Emone
 /// memory. A memory tool the client would have to run is a memory tool
 /// nothing runs.
-public actor MemoryBackend: ServerInferenceBackend, PromptTokenCounting, ResidencyManaging {
+public actor MemoryBackend: ServerInferenceBackend, PromptTokenCounting, ResidencyManaging,
+    ContinuationScoring
+{
     private let inner: any ServerInferenceBackend
     private let service: MemoryService
     private let configuration: MemoryConfiguration
@@ -103,6 +105,14 @@ public actor MemoryBackend: ServerInferenceBackend, PromptTokenCounting, Residen
             throw ServerRequestError.unsupportedOperation("count_tokens")
         }
         return try await counting.countPromptTokens(request)
+    }
+
+    /// Scoring reads raw text, so no memory fragment is added: forwarded as is.
+    public func score(_ request: ScoreRequest) async throws -> ScoreResult {
+        guard let scoring = inner as? any ContinuationScoring else {
+            throw ServerRequestError.unsupportedOperation("score")
+        }
+        return try await scoring.score(request)
     }
 
     /// Forwards to the model underneath. The unload endpoint asks the

@@ -48,6 +48,10 @@ public enum ServerInferenceEvent: Equatable, Sendable {
     /// reasoning, and so nothing that judges the answer ever reads it.
     case reasoning(String)
     case toolCall(ParsedToolCall)
+    /// A generated token's logprob, only when the request asked for them. It
+    /// arrives before the text it belongs to, which the stop matcher may
+    /// still be holding back, so a stream attaches it to the next chunk.
+    case logprob(ServerTokenLogprob)
 }
 
 public struct ServerCompletion: Equatable, Sendable {
@@ -80,6 +84,10 @@ public struct ServerCompletion: Equatable, Sendable {
     /// The hidden-state readout a `x_hidden_states` request asked for; nil for
     /// every other request.
     public let hiddenStates: HiddenStatesPayload?
+    /// Every generated token's logprob entry, in order, when the request asked
+    /// for them; nil otherwise. Covers each sampled token, the reasoning and
+    /// tool-call markup included -- the stop token excepted.
+    public let logprobs: [ServerTokenLogprob]?
 
     public init(
         content: String,
@@ -90,8 +98,10 @@ public struct ServerCompletion: Equatable, Sendable {
         stopSequence: String? = nil,
         reasoning: String = "",
         unrequestedReasoning: Int = 0,
-        hiddenStates: HiddenStatesPayload? = nil
+        hiddenStates: HiddenStatesPayload? = nil,
+        logprobs: [ServerTokenLogprob]? = nil
     ) {
+        self.logprobs = logprobs
         self.content = content
         self.reasoning = reasoning
         self.unrequestedReasoning = unrequestedReasoning
@@ -362,6 +372,8 @@ private final class GenerationDecodeState: @unchecked Sendable {
     var shouldStop = false
     /// Frontier checkpoints captured mid-prefill, banked after the generation.
     var frontierCaptures: [FrontierCapture] = []
+    /// The logprob entries so far, when the request asked for them.
+    var logprobs: [ServerTokenLogprob] = []
 
     init(decoder: StructuredAssistantDecoder, output: AssistantOutput) {
         self.decoder = decoder
@@ -1649,6 +1661,8 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         // loops alone, in a window of its own.
         var streamedEvents: @Sendable (ServerInferenceEvent) -> Void = onEvent
         if request.prefillReply != nil { streamedEvents = { _ in } }
+        // The progress closure below runs concurrently, so it needs a constant.
+        let logprobEvents = streamedEvents
         let state = GenerationDecodeState(
             decoder: decoder,
             output: AssistantOutput(
@@ -1665,8 +1679,12 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         //
         // A capture request also takes the plain runner: the hook lives in the
         // runner's chunked prefill, and the speculative decoders drive their own.
+        //
+        // So does a logprobs request: accepted drafts never pass through the
+        // logits row one token at a time.
         let speculative =
             config.isPureGreedy && config.constraint == nil && request.hiddenStates == nil
+            && config.logprobs == nil
         var dflashServes = false
         if speculative, let dflashDecoder {
             dflashServes = await dflashCanServe(
@@ -1782,6 +1800,10 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                             publish(try state.decoder.consume(tokenID: tokenID, delta: delta), true)
                         case .tail(let text):
                             publish(try state.decoder.consumeTail(text), false)
+                        case .logprob(let logprob):
+                            let entry = ServerTokenLogprob(logprob, tokenizer: renderTokenizer)
+                            state.logprobs.append(entry)
+                            logprobEvents(.logprob(entry))
                         }
                     } catch {
                         state.decodingError = error
@@ -1921,7 +1943,9 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             // unrequested.
             unrequestedReasoning: renderTokenizer.thinkingMode.isEnabled
                 ? 0 : state.output.reasoning.count,
-            hiddenStates: hiddenStates)
+            hiddenStates: hiddenStates,
+            logprobs: config.logprobs == nil || request.prefillReply != nil
+                ? nil : state.logprobs)
     }
 
     /// Publish this turn's KV range to the prompt cache, and persist a snapshot
@@ -2370,5 +2394,82 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 result.decodeSeconds > 0
                     ? occupancy.busyMillis / (result.decodeSeconds * 1000) * 100 : 0,
                 occupancy.busyMillis / Double(tokens)))
+    }
+}
+
+extension ServerModelSession: ContinuationScoring {
+    /// Scores on slot 0's runner with the same cache bypass as the hidden-state
+    /// readout: the live KV is overwritten and then reset, so nothing resumes
+    /// on it, while every cache entry and its snapshot survives.
+    public func score(_ request: ScoreRequest) async throws -> ScoreResult {
+        func refuse(_ message: String) -> ServerRequestError {
+            .invalid(message: message, param: nil, code: "unsupported_value")
+        }
+        // The same rules as a prefill-only hidden-state probe: scoring resets
+        // the runner, which single-prefix cannot restore the live
+        // conversation from, and it runs slot 0's sequence.
+        guard promptCacheMode != .singlePrefix else {
+            throw refuse(
+                "scoring would discard the live conversation, which "
+                    + "--prompt-cache-mode single-prefix cannot restore; use multi-prefix or off")
+        }
+        guard slots == 1 else {
+            throw refuse("scoring needs a server running one sequence at a time (--concurrency 1)")
+        }
+        guard prefillConfig.mode == .chunked else {
+            throw refuse("scoring needs chunked prefill, which is switched off")
+        }
+        let slot = try await acquireSlot()
+        defer { releaseSlot(slot) }
+        let prompt = tokenizer.encode(request.prompt)
+        guard !prompt.isEmpty else {
+            throw ServerRequestError.invalid(
+                message: "prompt tokenizes to nothing", param: "prompt", code: "invalid_value")
+        }
+        let split = ScoreResult.candidateTokens(
+            prompt: prompt, candidates: request.candidates, promptText: request.prompt,
+            encode: { tokenizer.encode($0) })
+        guard split.allSatisfy({ !$0.tokens.isEmpty }) else {
+            throw ServerRequestError.invalid(
+                message: "a candidate tokenizes to nothing", param: "candidates",
+                code: "invalid_value")
+        }
+        let longest = split.map(\.tokens.count).max() ?? 0
+        guard prompt.count + longest <= maxContext else {
+            throw ServerRequestError.invalid(
+                message: "prompt and candidate are \(prompt.count + longest) tokens; "
+                    + "the context is \(maxContext)",
+                param: "prompt", code: "context_length_exceeded")
+        }
+        activePromptCacheEntryID = nil
+        defer {
+            mtpDecoder?.reset()
+        }
+        let scores: [CandidateScore]
+        do {
+            scores = try await scoreCandidates(
+                producer: runner, context: prompt, candidates: split.map(\.tokens),
+                prefillConfig: prefillConfig, scratch: scratches[slot],
+                logitSoftcap: Float(model.config.finalLogitSoftcap),
+                // Diagnostic: re-run the context for each multi-token
+                // candidate instead of restoring a snapshot, to check one
+                // path against the other.
+                branchFromSnapshot: ProcessInfo.processInfo.environment["EMONE_SCORE_REPREFILL"]
+                    != "1")
+        } catch {
+            await runner.resetSequence(slot: 0)
+            throw error
+        }
+        await runner.resetSequence(slot: 0)
+        return ScoreResult(
+            model: request.model, promptTokens: prompt.count,
+            candidates: zip(request.candidates, zip(scores, split)).map { text, pair in
+                ScoredCandidate(
+                    text: text, tokens: pair.0.tokens,
+                    tokenTexts: pair.0.tokens.map {
+                        tokenizer.decode([$0], skipSpecialTokens: false)
+                    },
+                    tokenLogprobs: pair.0.logprobs, boundaryClean: pair.1.clean)
+            })
     }
 }

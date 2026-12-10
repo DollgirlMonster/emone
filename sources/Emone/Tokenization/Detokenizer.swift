@@ -180,6 +180,25 @@ public struct GFDetokenizer {
         drain(final: true)
     }
 
+    /// One token's own bytes, on its own: what a logprob entry reports. A
+    /// byte-level piece may be part of a UTF-8 scalar, which is why OpenAI's
+    /// `bytes` field exists; an added token is its literal text, special or
+    /// not. Nil for an id the vocabulary does not have.
+    public static func bytes(of id: Int32, tokenizer: GFTokenizer) -> [UInt8]? {
+        guard id >= 0, let token = tokenizer.tokenizer.convertIdToToken(Int(id)) else {
+            return nil
+        }
+        if let added = tokenizer.byteLevelDecoderConfiguration.addedTokens[id] {
+            return Array(added.content.utf8)
+        }
+        var bytes: [UInt8] = []
+        for scalar in token.unicodeScalars {
+            guard let byte = byteLevelScalarToByte[scalar.value] else { return nil }
+            bytes.append(byte)
+        }
+        return bytes
+    }
+
     /// Emits all bytes except a valid but incomplete UTF-8 scalar at the end.
     /// `String(decoding:as:)` supplies the reference decoder's replacement
     /// behavior for malformed byte sequences and a truncated final scalar.

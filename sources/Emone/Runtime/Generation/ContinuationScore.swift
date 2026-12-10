@@ -91,25 +91,9 @@ public func scoreContinuation(
     }
     await producer.resetSequence(slot: 0)
 
-    var position = 0
-    if !sequential, prefillConfig.mode == .chunked,
-        let chunked = producer as? any ChunkedPrefillRunner
-    {
-        let result = try await chunked.prefillChunked(
-            tokens: context[...], startPosition: 0, outputMode: .logits,
-            config: prefillConfig, into: scratch.logits
-        ) { _ in }
-        guard result.seed == .logitsWritten else {
-            throw PrefillError.unsupportedPrefillSeed(
-                "scoring needs prefill logits but the producer returned \(result.seed)")
-        }
-        position = result.newPosition
-    } else {
-        for token in context {
-            try await producer.produce(token: token, position: position, into: scratch.logits)
-            position += 1
-        }
-    }
+    var position = try await prefillForScoring(
+        producer: producer, context: context, prefillConfig: prefillConfig,
+        scratch: scratch, sequential: sequential)
 
     var nlls: [Double] = []
     nlls.reserveCapacity(continuation.count)
