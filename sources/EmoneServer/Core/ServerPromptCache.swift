@@ -259,15 +259,12 @@ struct ServerPromptCache: Sendable {
             }),
             entry.assistantTurn.rawStopReason == .endOfTurn
                 || entry.assistantTurn.rawStopReason == .maxTokens,
-            let renderedTail = try? tokenizer.applyChatTemplate(continuation)
+            var bridge = Self.textBridge(
+                assistant: entry.assistantTurn.message,
+                continuation: continuation, tokenizer: tokenizer)
         else {
             return nil
         }
-        // The bridge begins with the cached turn's closing <|im_end|>, then
-        // the rendered tail (which includes the generation suffix).
-        var bridge =
-            [tokenizer.endOfTurnID]
-            + tokenizer.encode("\n" + renderedTail, addBOS: false)
         if entry.assistantTurn.rawStopReason == .maxTokens {
             // S14: the uncommitted boundary token (the last generated token,
             // never committed to KV) must be replayed first — but apply the
@@ -280,6 +277,26 @@ struct ServerPromptCache: Sendable {
             return nil
         }
         return (entry.kvBackedTokenIDs + bridge, entry.kvPosition)
+    }
+
+    /// The cached turn's closing <|im_end|>, then the rendered tail (which
+    /// includes the generation suffix). A template-rendered tokenizer (Qwen 4)
+    /// renders the tail against the cached turn, since its template opens every
+    /// render with a system block that does not belong mid-conversation; the
+    /// manual renderer keeps its text-level tail, so those prompts do not move.
+    static func textBridge(
+        assistant: GFTokenizer.Message,
+        continuation: [GFTokenizer.Message],
+        tokenizer: GFTokenizer
+    ) -> [Int32]? {
+        if tokenizer.rendersWithTemplate {
+            return try? tokenizer.encodeTextContinuation(
+                assistant: assistant, continuation: continuation)
+        }
+        guard let renderedTail = try? tokenizer.applyChatTemplate(continuation) else {
+            return nil
+        }
+        return [tokenizer.endOfTurnID] + tokenizer.encode("\n" + renderedTail, addBOS: false)
     }
 
     private func matchToolContinuation(

@@ -70,6 +70,26 @@ same prefix are never rewritten.
 `prompt_cache frontier_stored tokens=N state_bytes=B`, and
 `frontier_restore_failed` / `frontier disk_write_failed` on stderr.
 
+Every way the cache can do nothing now says so, so a run that prefills the
+whole context each turn shows why in its log:
+
+- `prompt_cache frontier=off reason=no_disk_tier|EMONE_FRONTIER_CACHE`, once
+  per session: no checkpoints are placed or restored.
+- `prompt_cache bypass reason=reasoning_level requested=X loaded=Y
+  prefill_tokens=N`: the request asked for another reasoning level than the
+  session loaded, so nothing is matched or published for it.
+- `prompt_cache miss prompt_tokens=N frontier_rows=K deepest_shared=D`: a full
+  prefill with the cache on. `D` is how far the best checkpoint matched; a row
+  is used only when it matches whole.
+- `prompt_cache frontier_skipped reason=over_cap|capture_failed|evicted_on_arrival|position_mismatch`:
+  a checkpoint not kept. `over_cap` is normal for the deepest rung of a long
+  prompt (the cap is 2 GiB); the shallower rungs may still fit.
+- `prompt_cache snapshot_skipped reason=over_cap ... kept=live_only`: the
+  turn's state is over the store's cap (4 GiB, or the RAM limit with no SSD
+  tier), so it cannot be saved, but the entry stays for the live tier and the
+  next turn of the same conversation still resumes (`tier=live`). It used to be
+  dropped, which made every turn past the cap a full prefill.
+
 ### The system-prompt anchor
 
 Aligned rungs alone never cover a prompt shorter than one chunk, and on

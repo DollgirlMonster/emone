@@ -465,6 +465,8 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     private var promptCache: ServerPromptCache
     private let promptStateStore: ServerPromptStateStore?
     var activePromptCacheEntryID: UUID?
+    /// Set once the session has said why it runs without frontier checkpoints.
+    private var frontierOffNoted = false
     /// Where the token-prefix frontier checkpoints go (see FrontierTracker),
     /// and the ones that exist. Each `frontierEntries` row is a chunk-aligned
     /// KV+GDN snapshot in `promptStateStore` whose `tokens` is the exact
@@ -572,17 +574,21 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         // Reasoning effort is defined per family; reject it before the
         // tokenizer bakes an unsupported control into its rendering. An
         // unreadable manifest is left for Model.load, which reports it better.
-        if reasoningEffort != nil,
-            let family = try? ManifestReader.peekFamily(directoryURL: modelDirectory)
-        {
+        let manifestFamily = try? ManifestReader.peekFamily(directoryURL: modelDirectory)
+        if reasoningEffort != nil, let family = manifestFamily {
             try family.validateReasoning(
                 thinkingMode: thinkingMode,
                 effort: reasoningEffort)
         }
+        // The level written out (`RequestReasoning.loaded`): requests name
+        // the family default explicitly, so the session must too, or every
+        // request reads as a reasoning switch and bypasses the prompt cache.
+        let loadedReasoning = RequestReasoning.loaded(
+            family: manifestFamily, thinkingMode: thinkingMode, effort: reasoningEffort)
         let tokenizer = try await GFTokenizer.load(
             from: tokenizerFolder,
-            thinkingMode: thinkingMode,
-            reasoningEffort: reasoningEffort)
+            thinkingMode: loadedReasoning.thinkingMode,
+            reasoningEffort: loadedReasoning.effort)
         // A caller managing model residency supplies its own context so one
         // MTLCommandQueue and one compiled shader library survive across
         // unload/reload cycles (MetalContext.deinit documents that queue
@@ -895,9 +901,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             model: model,
             tokenizer: tokenizer,
             tokenizerFolder: tokenizerFolder,
-            loadedReasoning: RequestReasoning(
-                thinkingMode: thinkingMode,
-                effort: reasoningEffort),
+            loadedReasoning: loadedReasoning,
             runner: runner,
             mtpDecoder: mtpDecoder,
             dflashDecoder: dflashDecoder,
@@ -1139,6 +1143,52 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         return !requested.matches(loadedReasoning) && requested.effort != loadedReasoning.effort
     }
 
+    /// The line a full prefill logs with the multi-prefix cache on: how many
+    /// frontier rows were held, and how far the deepest of them matched this
+    /// render (a row is used only when it matches whole). `deepest_shared`
+    /// close to `prompt_tokens` with no hit means the render changed near
+    /// the end; near zero means an early change, such as the system prompt.
+    private func missLine(promptIDs: [Int32], frontierOn: Bool) -> String {
+        guard frontierOn else {
+            return "Emone prompt_cache miss prompt_tokens=\(promptIDs.count) frontier=off"
+        }
+        let shared = frontierEntries.map { row in
+            zip(row.tokens, promptIDs).prefix { $0 == $1 }.count
+        }
+        return "Emone prompt_cache miss prompt_tokens=\(promptIDs.count) "
+            + "frontier_rows=\(frontierEntries.count) "
+            + "deepest_shared=\(shared.max() ?? 0)"
+    }
+
+    /// The line logged when a turn's state is over the store's cap and its
+    /// entry is kept for the live tier only.
+    static func liveOnlyLine(tokens: Int, bytes: Int, limit: Int) -> String {
+        "Emone prompt_cache snapshot_skipped reason=over_cap tokens=\(tokens) "
+            + "state_bytes=\(bytes) limit_bytes=\(limit) kept=live_only"
+    }
+
+    /// The line a reasoning bypass logs: which level the request asked for,
+    /// which one the session loaded, and what the bypass costs.
+    static func reasoningBypassLine(
+        requested: RequestReasoning, loaded: RequestReasoning, promptTokens: Int
+    ) -> String {
+        "Emone prompt_cache bypass reason=reasoning_level "
+            + "requested=\(requested.logLabel) loaded=\(loaded.logLabel) "
+            + "prefill_tokens=\(promptTokens)"
+    }
+
+    /// Logged once per session when the multi-prefix cache runs without its
+    /// token-prefix frontier, so "no frontier hits" has a stated reason.
+    static func frontierOffLine(hasDiskTier: Bool, enabledByEnvironment: Bool) -> String {
+        guard hasDiskTier else {
+            return "Emone prompt_cache frontier=off reason=no_disk_tier "
+                + "(needs --prompt-cache-disk and --prompt-cache-disk-mib; "
+                + "tools/serve.sh sets both)"
+        }
+        let reason = enabledByEnvironment ? "unknown" : "EMONE_FRONTIER_CACHE"
+        return "Emone prompt_cache frontier=off reason=\(reason)"
+    }
+
     private func resolveCacheStart(
         cacheRequest: ValidatedChatRequest,
         promptIDs: [Int32],
@@ -1160,10 +1210,27 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             // Single-prefix has no snapshots, only the live KV, so it clears.
             if promptCacheMode != .multiPrefix { promptCache.invalidate() }
             activePromptCacheEntryID = nil
+            // Said every time: a client that always asks for another level
+            // than the server loaded gets no cache at all, and before this
+            // line nothing showed why.
+            if promptCacheMode != .off, let requestedReasoning {
+                let line = Self.reasoningBypassLine(
+                    requested: requestedReasoning, loaded: loadedReasoning,
+                    promptTokens: promptIDs.count)
+                print(line)
+            }
             return (promptIDs, .reset, [], nil)
         }
         let frontierOn = frontierCacheActive
-        if frontierOn { frontier.observe(promptIDs) }
+        if frontierOn {
+            frontier.observe(promptIDs)
+        } else if promptCacheMode == .multiPrefix, !frontierOffNoted {
+            frontierOffNoted = true
+            let line = Self.frontierOffLine(
+                hasDiskTier: promptStateStore?.persistsToDisk == true,
+                enabledByEnvironment: Self.frontierCacheEnabled())
+            print(line)
+        }
         var (effectivePromptIDs, completionStart) = try await messageShapedStart(
             cacheRequest: cacheRequest, promptIDs: promptIDs, renderTokenizer: renderTokenizer)
         // Token-prefix frontier fallback. The message-shaped cache above keys
@@ -1179,6 +1246,11 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         {
             effectivePromptIDs = promptIDs
             completionStart = .resume(cachedPromptTokens: restored)
+        }
+        if case .reset = completionStart, promptCacheMode == .multiPrefix {
+            // A full prefill with the cache on: say what was there, so a miss
+            // can be told from a bypass or a cold start in the log.
+            print(missLine(promptIDs: promptIDs, frontierOn: frontierOn))
         }
         // S12: an identical-prompt replay whose render equals the entry's
         // KV-backed prefix has nothing to prefill (cached == prompt count).
@@ -1461,9 +1533,16 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         tokens: [Int32], snapshot: InferenceStateSnapshot
     ) async {
         guard let store = promptStateStore, !tokens.isEmpty,
-            snapshot.descriptor.position == tokens.count,
             !frontierEntries.contains(where: { $0.tokens == tokens })
         else { return }
+        guard snapshot.descriptor.position == tokens.count else {
+            FileHandle.standardError.write(
+                Data(
+                    ("Emone prompt_cache frontier_skipped reason=position_mismatch "
+                        + "tokens=\(tokens.count) state_position=\(snapshot.descriptor.position)\n")
+                        .utf8))
+            return
+        }
         let entry = Self.makeFrontierEntry(domain: promptCacheDomain, tokens: tokens)
         let saved = await store.save(entry: entry, snapshot: snapshot)
         if let diskError = saved.diskError {
@@ -1472,7 +1551,13 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                     ("Emone prompt_cache frontier disk_write_failed error=\(diskError)\n").utf8)
             )
         }
-        guard store.contains(entry.id) else { return }  // evicted on arrival
+        guard store.contains(entry.id) else {
+            // The store had no room for it next to what it already holds.
+            print(
+                "Emone prompt_cache frontier_skipped reason=evicted_on_arrival "
+                    + "tokens=\(tokens.count) state_bytes=\(snapshot.payload.count)")
+            return
+        }
         frontierClock += 1
         frontierEntries.append(FrontierEntry(tokens: tokens, id: entry.id, lastUse: frontierClock))
         if frontierEntries.count > Self.frontierMaximumEntries {
@@ -1987,6 +2072,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 stopStringFiltered: stopStringFiltered)
             {
                 promptStateStore?.remove(entryIDs: publication.evictedEntryIDs)
+                var captured = true
                 do {
                     guard let promptStateStore else {
                         throw ServerPromptStateStoreError.missing(
@@ -2025,6 +2111,20 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                                 + "disk_bytes=\(saved.diskBytes) "
                                 + "entry=\(entry.id.uuidString.lowercased())")
                     }
+                } catch InferenceStateSnapshotError.exceedsLimit(let bytes, let limit) {
+                    // Over the store's cap: a state this size cannot be saved,
+                    // but the live KV still holds exactly this conversation.
+                    // Keep the entry as live-only, so the next turn resumes it
+                    // (tier=live) instead of re-prefilling the whole context.
+                    // It has no backing, so it is good only while it stays the
+                    // active entry: the block below drops it as soon as another
+                    // entry replaces it, and a restore of it misses cleanly.
+                    // Before this, every turn past the cap (Qwen 4: about 180K
+                    // tokens at the 4 GiB ceiling, far less with a RAM-only
+                    // store) dropped the entry and paid for a full prefill.
+                    print(
+                        Self.liveOnlyLine(
+                            tokens: publication.entry.kvPosition, bytes: bytes, limit: limit))
                 } catch {
                     // S24: a snapshot that cannot be captured or verified is
                     // never left published without backing; drop the entry so
@@ -2033,7 +2133,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                         Data(
                             ("Emone prompt_cache snapshot_failed error=\(error)\n").utf8))
                     promptCache.remove(entryIDs: [publication.entry.id])
-                    activePromptCacheEntryID = nil
+                    captured = false
                 }
                 if let previousActive,
                     previousActive != publication.entry.id,
@@ -2041,7 +2141,9 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
                 {
                     promptCache.remove(entryIDs: [previousActive])
                 }
-                activePromptCacheEntryID = publication.entry.id
+                // Not the removed entry's id: the next request would read it
+                // as the live state's owner and find nothing behind it.
+                activePromptCacheEntryID = captured ? publication.entry.id : nil
             } else {
                 activePromptCacheEntryID = nil
             }

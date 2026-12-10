@@ -650,6 +650,61 @@ struct ServerPromptCacheTests {
         #expect(withOn != withOff, "the bridge must carry each request's own generation prompt")
     }
 
+    /// Qwen 4 renders through its bundled template, which opens every render
+    /// with "Reasoning effort is set to ...". The text bridge used to render
+    /// the new user turn on its own, so a resumed conversation got a second
+    /// system block between the cached answer and the new question: a hit,
+    /// on a prompt the client never sent. The bridge has to be exactly the
+    /// end of the request's own render.
+    @Test func qwen4TextContinuationBridgeIsTheEndOfTheRequestsRender() async throws {
+        let folder = try #require(
+            Bundle.module.url(
+                forResource: "Qwen4ChatMLTokenizer", withExtension: nil,
+                subdirectory: "Fixtures"))
+        let tokenizer = try await GFTokenizer.load(from: folder)
+        #expect(tokenizer.rendersWithTemplate)
+        let initial = request(messages: [
+            GFTokenizer.Message(role: .user, content: "first")
+        ])
+        let initialPrompt = tokenizer.encode(
+            try tokenizer.applyChatTemplate(initial.messages), addBOS: false)
+        // A leading newline the template trims away, so the direct token
+        // prefix misses and the match has to bridge by message shape.
+        let generated = tokenizer.encode("\nanswer", addBOS: false)
+        let kvBacked = initialPrompt + generated
+        var cache = ServerPromptCache()
+        cache.publish(
+            domain: domain, request: initial, content: "answer", calls: [],
+            result: rawResult(
+                prompt: initialPrompt, kvBacked: kvBacked,
+                boundary: tokenizer.endOfTurnID, reason: .endOfTurn))
+
+        let continuation = request(
+            messages: initial.messages + [
+                GFTokenizer.Message(role: .assistant, content: "answer"),
+                GFTokenizer.Message(role: .user, content: "second"),
+            ])
+        let rendered = tokenizer.encode(
+            try tokenizer.applyChatTemplate(continuation.messages), addBOS: false)
+        #expect(!rendered.prefix(kvBacked.count).elementsEqual(kvBacked))
+        let match = cache.match(
+            domain: domain, request: continuation, renderedPromptIDs: rendered,
+            tokenizer: tokenizer)
+        guard case .hit(_, let effective, let cached) = match else {
+            Issue.record("expected a text continuation hit")
+            return
+        }
+        #expect(cached == kvBacked.count)
+        let bridge = Array(effective.dropFirst(cached))
+        #expect(bridge.first == tokenizer.endOfTurnID)
+        #expect(rendered.suffix(bridge.count).elementsEqual(bridge))
+        let text = tokenizer.decode(effective, skipSpecialTokens: false)
+        #expect(text.components(separatedBy: "Reasoning effort is set to").count == 2)
+        #expect(
+            text.hasSuffix(
+                "<|im_start|>user\nsecond<|im_end|>\n<|im_start|>assistant\n<think></think>"))
+    }
+
     private func request(
         messages: [GFTokenizer.Message],
         tools: [GFTokenizer.FunctionDefinition] = []
