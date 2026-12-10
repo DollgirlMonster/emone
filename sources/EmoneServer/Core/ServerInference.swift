@@ -1164,17 +1164,34 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     /// level it was rendered at. Frontier checkpoints stay in the session's
     /// domain: they match by exact token prefix, which already tells levels
     /// apart wherever the level changes the render.
-    private func cacheDomain(for requested: RequestReasoning?) -> ServerPromptCacheDomain {
+    ///
+    /// The level is the one the template was actually given, not the one the
+    /// client asked for: Qwen 4's template rejects medium, so a medium request
+    /// renders at the template's default (high), and the domain says so.
+    private func cacheDomain(
+        for requested: RequestReasoning?, renderTokenizer: GFTokenizer
+    ) -> ServerPromptCacheDomain {
         guard let requested, reasoningSwitched(requested) else { return promptCacheDomain }
-        return promptCacheDomain.atReasoningLevel(requested.logLabel)
+        return promptCacheDomain.atReasoningLevel(
+            Self.renderedLevel(requested: requested, renderTokenizer: renderTokenizer))
+    }
+
+    /// The level a request's render was made at, as a cache-domain label:
+    /// off, the effort the template accepted, or `default` when the template
+    /// rejected the requested effort and applied its own.
+    static func renderedLevel(
+        requested: RequestReasoning, renderTokenizer: GFTokenizer
+    ) -> String {
+        guard requested.thinkingMode.isEnabled else { return "off" }
+        return renderTokenizer.renderedReasoningEffort ?? "default"
     }
 
     /// Said once per level per load: the request's level differs from the
     /// loaded one, and its turns are cached under their own level.
     static func reasoningLevelLine(
-        requested: RequestReasoning, loaded: RequestReasoning
+        requested: RequestReasoning, rendered: String, loaded: RequestReasoning
     ) -> String {
-        "Emone prompt_cache reasoning_level=\(requested.logLabel) "
+        "Emone prompt_cache reasoning_level=\(requested.logLabel) rendered=\(rendered) "
             + "loaded=\(loaded.logLabel) cached_separately=true"
     }
 
@@ -1260,7 +1277,11 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             reasoningSwitched(requestedReasoning),
             notedReasoningLevels.insert(requestedReasoning.logLabel).inserted
         {
-            print(Self.reasoningLevelLine(requested: requestedReasoning, loaded: loadedReasoning))
+            let rendered = Self.renderedLevel(
+                requested: requestedReasoning, renderTokenizer: renderTokenizer)
+            print(
+                Self.reasoningLevelLine(
+                    requested: requestedReasoning, rendered: rendered, loaded: loadedReasoning))
         }
         let frontierOn = frontierCacheActive
         if frontierOn {
@@ -1274,7 +1295,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         }
         var (effectivePromptIDs, completionStart) = try await messageShapedStart(
             cacheRequest: cacheRequest, promptIDs: promptIDs, renderTokenizer: renderTokenizer,
-            domain: cacheDomain(for: requestedReasoning))
+            domain: cacheDomain(for: requestedReasoning, renderTokenizer: renderTokenizer))
         // Token-prefix frontier fallback. The message-shaped cache above keys
         // on whole-message equality, so an edit to any earlier message (a
         // mutated system prompt) drops it to a full re-prefill. A checkpoint
@@ -2039,7 +2060,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         if !reasoningForbidsCacheReuse(request.reasoning) {
             publishCacheEntry(
                 cacheRequest: cacheRequest,
-                domain: cacheDomain(for: request.reasoning),
+                domain: cacheDomain(for: request.reasoning, renderTokenizer: renderTokenizer),
                 content: generated,
                 calls: calls,
                 result: request.prefillReply == nil

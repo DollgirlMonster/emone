@@ -64,6 +64,38 @@ struct PromptCacheReasoningTests {
         }
     }
 
+    /// Qwen 4's template accepts xhigh, high, low and off and raises on
+    /// medium, which every request from a harness set to Med carried: each
+    /// one failed with a 500. The tokenizer now gives the template its own
+    /// default instead, and the cache domain is labelled with what rendered.
+    @Test("A medium request on Qwen 4 renders, and is cached under what rendered")
+    func qwen4MediumRendersAtTheTemplateDefault() async throws {
+        let folder = try #require(
+            Bundle.module.url(
+                forResource: "Qwen4ChatMLTokenizer", withExtension: nil,
+                subdirectory: "Fixtures"))
+        let medium = try await GFTokenizer.load(
+            from: folder, thinkingMode: .on, reasoningEffort: .medium)
+        let prompt = try medium.applyChatTemplate([
+            GFTokenizer.Message(role: .user, content: "Hi")
+        ])
+        #expect(prompt.contains("Reasoning effort is set to high."))
+        #expect(
+            ServerModelSession.renderedLevel(
+                requested: RequestReasoning(thinkingMode: .on, effort: .medium),
+                renderTokenizer: medium) == "default")
+        let low = try await GFTokenizer.load(
+            from: folder, thinkingMode: .on, reasoningEffort: .low)
+        #expect(
+            ServerModelSession.renderedLevel(
+                requested: RequestReasoning(thinkingMode: .on, effort: .low),
+                renderTokenizer: low) == "low")
+        #expect(
+            ServerModelSession.renderedLevel(
+                requested: RequestReasoning(thinkingMode: .off, effort: nil),
+                renderTokenizer: low) == "off")
+    }
+
     @Test("The skip lines name their reason")
     func skipLines() {
         let bypass = ServerModelSession.reasoningBypassLine(
@@ -77,8 +109,9 @@ struct PromptCacheReasoningTests {
         #expect(
             ServerModelSession.reasoningLevelLine(
                 requested: RequestReasoning(thinkingMode: .on, effort: .medium),
+                rendered: "default",
                 loaded: RequestReasoning(thinkingMode: .on, effort: .xhigh))
-                == "Emone prompt_cache reasoning_level=medium loaded=xhigh "
+                == "Emone prompt_cache reasoning_level=medium rendered=default loaded=xhigh "
                 + "cached_separately=true")
         #expect(
             ServerModelSession.frontierOffLine(hasDiskTier: false, enabledByEnvironment: true)

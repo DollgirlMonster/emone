@@ -48,6 +48,37 @@ struct Qwen4TemplateRenderTests {
         #expect(prompt.hasSuffix("<|im_start|>assistant\n<think>"))
     }
 
+    @Test("Medium, which the template rejects, renders at the template's default")
+    func mediumFallsBackToTheTemplateDefault() async throws {
+        let tok = try await Self.load("Qwen4ChatMLTokenizer", thinking: .on, effort: .medium)
+        #expect(tok.reasoningEffort == .medium)
+        #expect(tok.renderedReasoningEffort == nil)
+        #expect(tok.rendersWithTemplate)
+        let prompt = try tok.applyChatTemplate([Message(role: .user, content: "Hi")])
+        #expect(
+            prompt.hasPrefix("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"))
+        #expect(prompt.hasSuffix("<|im_start|>assistant\n<think>"))
+        let ids = try tok.encodeToolChat(
+            messages: [Message(role: .user, content: "Weather?")],
+            tools: [
+                GFTokenizer.FunctionDefinition(
+                    name: "get_weather", description: "Weather for a city",
+                    parameters: .object(["type": .string("object")]))
+            ])
+        let text = tok.decode(ids, skipSpecialTokens: false)
+        #expect(text.contains("Reasoning effort is set to high."))
+    }
+
+    @Test("Efforts the template accepts are passed through unchanged")
+    func acceptedEffortsPassThrough() async throws {
+        for effort in [ModelReasoningEffort.low, .xhigh] {
+            let tok = try await Self.load("Qwen4ChatMLTokenizer", thinking: .on, effort: effort)
+            #expect(tok.renderedReasoningEffort == effort.rawValue)
+            let prompt = try tok.applyChatTemplate([Message(role: .user, content: "Hi")])
+            #expect(prompt.contains("Reasoning effort is set to \(effort.rawValue)."))
+        }
+    }
+
     @Test("A system message follows the effort block, and earlier reasoning is kept")
     func historyKeepsReasoningInItsField() async throws {
         let tok = try await Self.load("Qwen4ChatMLTokenizer")
