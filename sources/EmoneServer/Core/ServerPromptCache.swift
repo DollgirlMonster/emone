@@ -20,7 +20,7 @@ struct ServerPromptCacheDomain: Codable, Sendable, Equatable {
     /// the render (Qwen 4 writes it into the first line of every prompt), so
     /// an entry is only continued at its own level. Nil is omitted from the
     /// JSON, so entries written before this field still decode and match.
-    var reasoningLevel: String? = nil
+    var reasoningLevel: String?
 
     /// The same model and runtime at another reasoning level (nil: the
     /// session's loaded level).
