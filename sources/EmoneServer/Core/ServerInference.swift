@@ -467,6 +467,8 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     var activePromptCacheEntryID: UUID?
     /// Set once the session has said why it runs without frontier checkpoints.
     private var frontierOffNoted = false
+    /// Reasoning levels already announced by `reasoningLevelLine`.
+    private var notedReasoningLevels: Set<String> = []
     /// Where the token-prefix frontier checkpoints go (see FrontierTracker),
     /// and the ones that exist. Each `frontierEntries` row is a chunk-aligned
     /// KV+GDN snapshot in `promptStateStore` whose `tokens` is the exact
@@ -1138,9 +1140,42 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     /// (`messageShapedStart`) the entry serves either level, and an agent can
     /// turn thinking off for an easy turn without paying for its whole history
     /// again.
+    ///
+    /// Only the single-prefix cache still bypasses on such a switch: it has
+    /// one entry and no snapshots. The multi-prefix cache keys the request
+    /// under its own level instead (`cacheDomain(for:)`), so a client that
+    /// always asks for another level than the server loaded (a harness set to
+    /// medium against Qwen 4's xhigh) gets a working cache at that level
+    /// rather than none. Before, every such request bypassed silently: no
+    /// hit, nothing stored, the whole conversation prefilled every turn.
     private func reasoningForbidsCacheReuse(_ requested: RequestReasoning?) -> Bool {
+        reasoningSwitched(requested) && promptCacheMode != .multiPrefix
+    }
+
+    /// Whether this request renders at another effort than the session loaded.
+    private func reasoningSwitched(_ requested: RequestReasoning?) -> Bool {
         guard let requested else { return false }
         return !requested.matches(loadedReasoning) && requested.effort != loadedReasoning.effort
+    }
+
+    /// The cache domain a request's message-shaped entries live in: the
+    /// session's own at the loaded level, and the same model under the
+    /// requested level otherwise, so an entry is only ever continued at the
+    /// level it was rendered at. Frontier checkpoints stay in the session's
+    /// domain: they match by exact token prefix, which already tells levels
+    /// apart wherever the level changes the render.
+    private func cacheDomain(for requested: RequestReasoning?) -> ServerPromptCacheDomain {
+        guard let requested, reasoningSwitched(requested) else { return promptCacheDomain }
+        return promptCacheDomain.atReasoningLevel(requested.logLabel)
+    }
+
+    /// Said once per level per load: the request's level differs from the
+    /// loaded one, and its turns are cached under their own level.
+    static func reasoningLevelLine(
+        requested: RequestReasoning, loaded: RequestReasoning
+    ) -> String {
+        "Emone prompt_cache reasoning_level=\(requested.logLabel) "
+            + "loaded=\(loaded.logLabel) cached_separately=true"
     }
 
     /// The line a full prefill logs with the multi-prefix cache on: how many
@@ -1221,6 +1256,12 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             }
             return (promptIDs, .reset, [], nil)
         }
+        if promptCacheMode == .multiPrefix, let requestedReasoning,
+            reasoningSwitched(requestedReasoning),
+            notedReasoningLevels.insert(requestedReasoning.logLabel).inserted
+        {
+            print(Self.reasoningLevelLine(requested: requestedReasoning, loaded: loadedReasoning))
+        }
         let frontierOn = frontierCacheActive
         if frontierOn {
             frontier.observe(promptIDs)
@@ -1232,7 +1273,8 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             print(line)
         }
         var (effectivePromptIDs, completionStart) = try await messageShapedStart(
-            cacheRequest: cacheRequest, promptIDs: promptIDs, renderTokenizer: renderTokenizer)
+            cacheRequest: cacheRequest, promptIDs: promptIDs, renderTokenizer: renderTokenizer,
+            domain: cacheDomain(for: requestedReasoning))
         // Token-prefix frontier fallback. The message-shaped cache above keys
         // on whole-message equality, so an edit to any earlier message (a
         // mutated system prompt) drops it to a full re-prefill. A checkpoint
@@ -1296,13 +1338,14 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     private func messageShapedStart(
         cacheRequest: ValidatedChatRequest,
         promptIDs: [Int32],
-        renderTokenizer: GFTokenizer
+        renderTokenizer: GFTokenizer,
+        domain: ServerPromptCacheDomain
     ) async throws -> (effectivePromptIDs: [Int32], start: RawCompletionStart) {
         let effectivePromptIDs: [Int32]
         let completionStart: RawCompletionStart
         if promptCacheMode == .singlePrefix {
             switch promptCache.match(
-                domain: promptCacheDomain,
+                domain: domain,
                 request: cacheRequest,
                 renderedPromptIDs: promptIDs,
                 tokenizer: renderTokenizer)
@@ -1326,7 +1369,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             }
         } else if promptCacheMode == .multiPrefix {
             switch promptCache.match(
-                domain: promptCacheDomain,
+                domain: domain,
                 request: cacheRequest,
                 renderedPromptIDs: promptIDs,
                 tokenizer: renderTokenizer)
@@ -1996,6 +2039,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         if !reasoningForbidsCacheReuse(request.reasoning) {
             publishCacheEntry(
                 cacheRequest: cacheRequest,
+                domain: cacheDomain(for: request.reasoning),
                 content: generated,
                 calls: calls,
                 result: request.prefillReply == nil
@@ -2042,6 +2086,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
     /// doomed restore.
     private func publishCacheEntry(
         cacheRequest: ValidatedChatRequest,
+        domain: ServerPromptCacheDomain,
         content: String,
         calls: [ParsedToolCall],
         result: RawDecodeResult,
@@ -2054,7 +2099,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
             activePromptCacheEntryID = nil
         } else if promptCacheMode == .singlePrefix {
             let publication = promptCache.publish(
-                domain: promptCacheDomain,
+                domain: domain,
                 request: cacheRequest,
                 content: content,
                 calls: calls,
@@ -2064,7 +2109,7 @@ public actor ServerModelSession: ServerInferenceBackend, PromptTokenCounting, Pr
         } else if promptCacheMode == .multiPrefix {
             let previousActive = activePromptCacheEntryID
             if let publication = promptCache.publish(
-                domain: promptCacheDomain,
+                domain: domain,
                 request: cacheRequest,
                 content: content,
                 calls: calls,

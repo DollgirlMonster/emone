@@ -75,6 +75,12 @@ struct PromptCacheReasoningTests {
                 == "Emone prompt_cache bypass reason=reasoning_level requested=low "
                 + "loaded=xhigh prefill_tokens=1234")
         #expect(
+            ServerModelSession.reasoningLevelLine(
+                requested: RequestReasoning(thinkingMode: .on, effort: .medium),
+                loaded: RequestReasoning(thinkingMode: .on, effort: .xhigh))
+                == "Emone prompt_cache reasoning_level=medium loaded=xhigh "
+                + "cached_separately=true")
+        #expect(
             ServerModelSession.frontierOffLine(hasDiskTier: false, enabledByEnvironment: true)
                 .hasPrefix("Emone prompt_cache frontier=off reason=no_disk_tier"))
         #expect(

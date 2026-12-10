@@ -15,6 +15,20 @@ struct ServerPromptCacheDomain: Codable, Sendable, Equatable {
     let kvStorage: String
     let fp16RingEnabled: Bool
     let templateSHA256: String
+    /// The reasoning level a request rendered at, when it is not the level
+    /// the session loaded with; nil at the loaded level. The level changes
+    /// the render (Qwen 4 writes it into the first line of every prompt), so
+    /// an entry is only continued at its own level. Nil is omitted from the
+    /// JSON, so entries written before this field still decode and match.
+    var reasoningLevel: String? = nil
+
+    /// The same model and runtime at another reasoning level (nil: the
+    /// session's loaded level).
+    func atReasoningLevel(_ level: String?) -> ServerPromptCacheDomain {
+        var domain = self
+        domain.reasoningLevel = level
+        return domain
+    }
 }
 
 struct CachedAssistantTurn: Codable, Sendable, Equatable {

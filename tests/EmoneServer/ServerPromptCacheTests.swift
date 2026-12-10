@@ -62,6 +62,75 @@ struct ServerPromptCacheTests {
         #expect(effective[cached] == tokenizer.endOfTurnID)
     }
 
+    /// A harness set to medium against a session loaded at xhigh used to get
+    /// no cache at all. Its turns are now kept under their own level: they
+    /// continue at that level and never at the loaded one.
+    @Test func entriesAtAnotherReasoningLevelOnlyContinueAtThatLevel() async throws {
+        let tokenizer = try await GFTokenizer.load(from: TokenizerFixture.folder())
+        let medium = domain.atReasoningLevel("medium")
+        let initial = request(messages: [
+            GFTokenizer.Message(role: .user, content: "first")
+        ])
+        let prompt = tokenizer.encode(
+            try tokenizer.applyChatTemplate(initial.messages),
+            addBOS: false)
+        let kvBacked = prompt + tokenizer.encode("answer", addBOS: false)
+        var cache = ServerPromptCache()
+        cache.publish(
+            domain: medium,
+            request: initial,
+            content: "answer",
+            calls: [],
+            result: rawResult(
+                prompt: prompt,
+                kvBacked: kvBacked,
+                boundary: tokenizer.endOfTurnID,
+                reason: .endOfTurn))
+        let continuation = request(
+            messages: initial.messages + [
+                GFTokenizer.Message(role: .assistant, content: "answer"),
+                GFTokenizer.Message(role: .user, content: "second"),
+            ])
+        let rendered = tokenizer.encode(
+            try tokenizer.applyChatTemplate(continuation.messages),
+            addBOS: false)
+
+        let atLoaded = cache.match(
+            domain: domain, request: continuation,
+            renderedPromptIDs: rendered, tokenizer: tokenizer)
+        #expect(atLoaded == .miss)
+        let atOther = cache.match(
+            domain: domain.atReasoningLevel("low"), request: continuation,
+            renderedPromptIDs: rendered, tokenizer: tokenizer)
+        #expect(atOther == .miss)
+        let atMedium = cache.match(
+            domain: medium, request: continuation,
+            renderedPromptIDs: rendered, tokenizer: tokenizer)
+        guard case .hit(_, _, let cached) = atMedium else {
+            Issue.record("expected a hit at the level the entry was rendered at")
+            return
+        }
+        #expect(cached == kvBacked.count)
+    }
+
+    /// Entries on disk from before the level field must still decode and
+    /// match the loaded level, and a loaded-level domain writes no new key.
+    @Test func reasoningLevelIsOptionalInTheDomainJSON() throws {
+        let encoded = try JSONEncoder().encode(domain)
+        let object = try #require(
+            try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["reasoningLevel"] == nil)
+        #expect(try JSONDecoder().decode(ServerPromptCacheDomain.self, from: encoded) == domain)
+
+        let medium = domain.atReasoningLevel("medium")
+        #expect(medium != domain)
+        #expect(medium.atReasoningLevel(nil) == domain)
+        let round = try JSONDecoder().decode(
+            ServerPromptCacheDomain.self, from: try JSONEncoder().encode(medium))
+        #expect(round == medium)
+        #expect(round.reasoningLevel == "medium")
+    }
+
     @Test func mismatchedLineageDomainAndUnsafeStopsMiss() async throws {
         let tokenizer = try await GFTokenizer.load(from: TokenizerFixture.folder())
         let initial = request(messages: [

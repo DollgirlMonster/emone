@@ -267,8 +267,11 @@ final class ServerPromptStateStore: @unchecked Sendable {
         _ = evictDiskIfNeeded()
         return state.withLock { state in
             state.diskLRU.compactMap {
+                // Every reasoning level of this model: a session serves
+                // requests at levels other than the one it loaded, and those
+                // entries must survive an idle unload like the rest.
                 guard let entry = state.disk[$0]?.metadata.entry,
-                    entry.domain == domain
+                    entry.domain.atReasoningLevel(nil) == domain.atReasoningLevel(nil)
                 else { return nil }
                 return entry
             }
