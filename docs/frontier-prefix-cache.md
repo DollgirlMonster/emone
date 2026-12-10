@@ -70,6 +70,30 @@ same prefix are never rewritten.
 `prompt_cache frontier_stored tokens=N state_bytes=B`, and
 `frontier_restore_failed` / `frontier disk_write_failed` on stderr.
 
+Every way the cache can do nothing now says so, so a run that prefills the
+whole context each turn shows why in its log:
+
+- `prompt_cache frontier=off reason=no_disk_tier|EMONE_FRONTIER_CACHE`, once
+  per session: no checkpoints are placed or restored.
+- `prompt_cache reasoning_level=X loaded=Y cached_separately=true`, once per
+  level per load (multi-prefix): requests at level `X` are cached under their
+  own level, beside the loaded one.
+- `prompt_cache bypass reason=reasoning_level requested=X loaded=Y
+  prefill_tokens=N` (single-prefix only): the request asked for another
+  reasoning level than the session loaded, so nothing is matched or published
+  for it.
+- `prompt_cache miss prompt_tokens=N frontier_rows=K deepest_shared=D`: a full
+  prefill with the cache on. `D` is how far the best checkpoint matched; a row
+  is used only when it matches whole.
+- `prompt_cache frontier_skipped reason=over_cap|capture_failed|evicted_on_arrival|position_mismatch`:
+  a checkpoint not kept. `over_cap` is normal for the deepest rung of a long
+  prompt (the cap is 2 GiB); the shallower rungs may still fit.
+- `prompt_cache snapshot_skipped reason=over_cap ... kept=live_only`: the
+  turn's state is over the store's cap (4 GiB, or the RAM limit with no SSD
+  tier), so it cannot be saved, but the entry stays for the live tier and the
+  next turn of the same conversation still resumes (`tier=live`). It used to be
+  dropped, which made every turn past the cap a full prefill.
+
 ### The system-prompt anchor
 
 Aligned rungs alone never cover a prompt shorter than one chunk, and on
@@ -86,14 +110,22 @@ Measured on an M1 Max, 16K chunks, October's 9.2K-token prompt: the first
 conversation 87-91 s -> 94.7 s; the next new conversation 87-101 s -> 5.7 s
 (`tier=frontier-ssd cached_tokens=9174`).
 
-### A reasoning switch bypasses the cache
+### A reasoning switch is cached under its own level
 
-A request at another reasoning level than the server loaded (a client's side
-call with `enable_thinking: false`, say) used to clear the whole message-shaped
-cache, so the main conversation's next turn re-prefilled everything. It now
-bypasses it: it neither matches nor publishes, and in multi-prefix mode the
-other entries stay and restore from their snapshots. Single-prefix, which has
-only the live KV, still clears.
+A request at another reasoning effort than the server loaded (a client's side
+call with thinking off, or a harness set to medium against Qwen 4, which
+`--reasoning on` loads at xhigh) used to clear the whole message-shaped cache,
+and later bypassed it: it neither matched nor published. A client that always
+asks for another level than the loaded one therefore got no cache at all, and
+prefilled the whole conversation every turn with no log line.
+
+In multi-prefix mode such a request now matches and publishes under a cache
+domain that carries its level, so its conversation resumes like any other,
+and an entry is only ever continued at the level it was rendered at. The
+loaded level's entries are untouched. A reload (idle unload, restart) brings
+back the entries of every level of the same model. Frontier checkpoints match
+by exact token prefix, so they are shared across levels where the renders
+agree. Single-prefix, which has only the live KV, still bypasses and clears.
 
 ## 2. `--prompt-cache-memory-ttl-seconds <n>`
 

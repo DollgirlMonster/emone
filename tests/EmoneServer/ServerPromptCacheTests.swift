@@ -62,6 +62,75 @@ struct ServerPromptCacheTests {
         #expect(effective[cached] == tokenizer.endOfTurnID)
     }
 
+    /// A harness set to medium against a session loaded at xhigh used to get
+    /// no cache at all. Its turns are now kept under their own level: they
+    /// continue at that level and never at the loaded one.
+    @Test func entriesAtAnotherReasoningLevelOnlyContinueAtThatLevel() async throws {
+        let tokenizer = try await GFTokenizer.load(from: TokenizerFixture.folder())
+        let medium = domain.atReasoningLevel("medium")
+        let initial = request(messages: [
+            GFTokenizer.Message(role: .user, content: "first")
+        ])
+        let prompt = tokenizer.encode(
+            try tokenizer.applyChatTemplate(initial.messages),
+            addBOS: false)
+        let kvBacked = prompt + tokenizer.encode("answer", addBOS: false)
+        var cache = ServerPromptCache()
+        cache.publish(
+            domain: medium,
+            request: initial,
+            content: "answer",
+            calls: [],
+            result: rawResult(
+                prompt: prompt,
+                kvBacked: kvBacked,
+                boundary: tokenizer.endOfTurnID,
+                reason: .endOfTurn))
+        let continuation = request(
+            messages: initial.messages + [
+                GFTokenizer.Message(role: .assistant, content: "answer"),
+                GFTokenizer.Message(role: .user, content: "second"),
+            ])
+        let rendered = tokenizer.encode(
+            try tokenizer.applyChatTemplate(continuation.messages),
+            addBOS: false)
+
+        let atLoaded = cache.match(
+            domain: domain, request: continuation,
+            renderedPromptIDs: rendered, tokenizer: tokenizer)
+        #expect(atLoaded == .miss)
+        let atOther = cache.match(
+            domain: domain.atReasoningLevel("low"), request: continuation,
+            renderedPromptIDs: rendered, tokenizer: tokenizer)
+        #expect(atOther == .miss)
+        let atMedium = cache.match(
+            domain: medium, request: continuation,
+            renderedPromptIDs: rendered, tokenizer: tokenizer)
+        guard case .hit(_, _, let cached) = atMedium else {
+            Issue.record("expected a hit at the level the entry was rendered at")
+            return
+        }
+        #expect(cached == kvBacked.count)
+    }
+
+    /// Entries on disk from before the level field must still decode and
+    /// match the loaded level, and a loaded-level domain writes no new key.
+    @Test func reasoningLevelIsOptionalInTheDomainJSON() throws {
+        let encoded = try JSONEncoder().encode(domain)
+        let object = try #require(
+            try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["reasoningLevel"] == nil)
+        #expect(try JSONDecoder().decode(ServerPromptCacheDomain.self, from: encoded) == domain)
+
+        let medium = domain.atReasoningLevel("medium")
+        #expect(medium != domain)
+        #expect(medium.atReasoningLevel(nil) == domain)
+        let round = try JSONDecoder().decode(
+            ServerPromptCacheDomain.self, from: try JSONEncoder().encode(medium))
+        #expect(round == medium)
+        #expect(round.reasoningLevel == "medium")
+    }
+
     @Test func mismatchedLineageDomainAndUnsafeStopsMiss() async throws {
         let tokenizer = try await GFTokenizer.load(from: TokenizerFixture.folder())
         let initial = request(messages: [
@@ -648,6 +717,61 @@ struct ServerPromptCacheTests {
         #expect(withOn.prefix(kvBacked.count).elementsEqual(kvBacked))
         #expect(withOff.prefix(kvBacked.count).elementsEqual(kvBacked))
         #expect(withOn != withOff, "the bridge must carry each request's own generation prompt")
+    }
+
+    /// Qwen 4 renders through its bundled template, which opens every render
+    /// with "Reasoning effort is set to ...". The text bridge used to render
+    /// the new user turn on its own, so a resumed conversation got a second
+    /// system block between the cached answer and the new question: a hit,
+    /// on a prompt the client never sent. The bridge has to be exactly the
+    /// end of the request's own render.
+    @Test func qwen4TextContinuationBridgeIsTheEndOfTheRequestsRender() async throws {
+        let folder = try #require(
+            Bundle.module.url(
+                forResource: "Qwen4ChatMLTokenizer", withExtension: nil,
+                subdirectory: "Fixtures"))
+        let tokenizer = try await GFTokenizer.load(from: folder)
+        #expect(tokenizer.rendersWithTemplate)
+        let initial = request(messages: [
+            GFTokenizer.Message(role: .user, content: "first")
+        ])
+        let initialPrompt = tokenizer.encode(
+            try tokenizer.applyChatTemplate(initial.messages), addBOS: false)
+        // A leading newline the template trims away, so the direct token
+        // prefix misses and the match has to bridge by message shape.
+        let generated = tokenizer.encode("\nanswer", addBOS: false)
+        let kvBacked = initialPrompt + generated
+        var cache = ServerPromptCache()
+        cache.publish(
+            domain: domain, request: initial, content: "answer", calls: [],
+            result: rawResult(
+                prompt: initialPrompt, kvBacked: kvBacked,
+                boundary: tokenizer.endOfTurnID, reason: .endOfTurn))
+
+        let continuation = request(
+            messages: initial.messages + [
+                GFTokenizer.Message(role: .assistant, content: "answer"),
+                GFTokenizer.Message(role: .user, content: "second"),
+            ])
+        let rendered = tokenizer.encode(
+            try tokenizer.applyChatTemplate(continuation.messages), addBOS: false)
+        #expect(!rendered.prefix(kvBacked.count).elementsEqual(kvBacked))
+        let match = cache.match(
+            domain: domain, request: continuation, renderedPromptIDs: rendered,
+            tokenizer: tokenizer)
+        guard case .hit(_, let effective, let cached) = match else {
+            Issue.record("expected a text continuation hit")
+            return
+        }
+        #expect(cached == kvBacked.count)
+        let bridge = Array(effective.dropFirst(cached))
+        #expect(bridge.first == tokenizer.endOfTurnID)
+        #expect(rendered.suffix(bridge.count).elementsEqual(bridge))
+        let text = tokenizer.decode(effective, skipSpecialTokens: false)
+        #expect(text.components(separatedBy: "Reasoning effort is set to").count == 2)
+        #expect(
+            text.hasSuffix(
+                "<|im_start|>user\nsecond<|im_end|>\n<|im_start|>assistant\n<think></think>"))
     }
 
     private func request(

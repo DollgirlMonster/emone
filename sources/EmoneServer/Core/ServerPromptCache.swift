@@ -15,6 +15,20 @@ struct ServerPromptCacheDomain: Codable, Sendable, Equatable {
     let kvStorage: String
     let fp16RingEnabled: Bool
     let templateSHA256: String
+    /// The reasoning level a request rendered at, when it is not the level
+    /// the session loaded with; nil at the loaded level. The level changes
+    /// the render (Qwen 4 writes it into the first line of every prompt), so
+    /// an entry is only continued at its own level. Nil is omitted from the
+    /// JSON, so entries written before this field still decode and match.
+    var reasoningLevel: String? = nil
+
+    /// The same model and runtime at another reasoning level (nil: the
+    /// session's loaded level).
+    func atReasoningLevel(_ level: String?) -> ServerPromptCacheDomain {
+        var domain = self
+        domain.reasoningLevel = level
+        return domain
+    }
 }
 
 struct CachedAssistantTurn: Codable, Sendable, Equatable {
@@ -259,15 +273,12 @@ struct ServerPromptCache: Sendable {
             }),
             entry.assistantTurn.rawStopReason == .endOfTurn
                 || entry.assistantTurn.rawStopReason == .maxTokens,
-            let renderedTail = try? tokenizer.applyChatTemplate(continuation)
+            var bridge = Self.textBridge(
+                assistant: entry.assistantTurn.message,
+                continuation: continuation, tokenizer: tokenizer)
         else {
             return nil
         }
-        // The bridge begins with the cached turn's closing <|im_end|>, then
-        // the rendered tail (which includes the generation suffix).
-        var bridge =
-            [tokenizer.endOfTurnID]
-            + tokenizer.encode("\n" + renderedTail, addBOS: false)
         if entry.assistantTurn.rawStopReason == .maxTokens {
             // S14: the uncommitted boundary token (the last generated token,
             // never committed to KV) must be replayed first — but apply the
@@ -280,6 +291,26 @@ struct ServerPromptCache: Sendable {
             return nil
         }
         return (entry.kvBackedTokenIDs + bridge, entry.kvPosition)
+    }
+
+    /// The cached turn's closing <|im_end|>, then the rendered tail (which
+    /// includes the generation suffix). A template-rendered tokenizer (Qwen 4)
+    /// renders the tail against the cached turn, since its template opens every
+    /// render with a system block that does not belong mid-conversation; the
+    /// manual renderer keeps its text-level tail, so those prompts do not move.
+    static func textBridge(
+        assistant: GFTokenizer.Message,
+        continuation: [GFTokenizer.Message],
+        tokenizer: GFTokenizer
+    ) -> [Int32]? {
+        if tokenizer.rendersWithTemplate {
+            return try? tokenizer.encodeTextContinuation(
+                assistant: assistant, continuation: continuation)
+        }
+        guard let renderedTail = try? tokenizer.applyChatTemplate(continuation) else {
+            return nil
+        }
+        return [tokenizer.endOfTurnID] + tokenizer.encode("\n" + renderedTail, addBOS: false)
     }
 
     private func matchToolContinuation(

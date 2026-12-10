@@ -48,6 +48,40 @@ struct ServerPromptStateStoreTests {
         #expect(restored.snapshot == snapshot)
     }
 
+    /// A reload (idle unload, restart) must bring back the turns a session
+    /// cached at other reasoning levels, and nothing from another model that
+    /// shares the directory.
+    @Test func reloadKeepsEveryReasoningLevelOfThisModelOnly() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = ServerPromptCacheStorageConfiguration(
+            memoryLimitBytes: 0,
+            diskDirectory: root,
+            diskLimitBytes: 1_024)
+        let other = ServerPromptCacheDomain(
+            modelID: "other-model",
+            sourceSnapshotHash: "snapshot",
+            runtimeProfileHash: "profile",
+            maximumContext: 16_384,
+            kvStorage: "fp16",
+            fp16RingEnabled: true,
+            templateSHA256: "template")
+        let loaded = makeEntry(tokens: [1, 2])
+        let medium = makeEntry(tokens: [3, 4], domain: domain.atReasoningLevel("medium"))
+        let foreign = makeEntry(tokens: [5, 6], domain: other)
+        let writer = try ServerPromptStateStore(configuration: configuration)
+        for entry in [loaded, medium, foreign] {
+            _ = await writer.save(
+                entry: entry,
+                snapshot: makeSnapshot(position: 2, payload: Data([1, 2, 3, 4, 5, 6, 7])))
+        }
+
+        let reader = try ServerPromptStateStore(configuration: configuration)
+        let found = reader.loadEntries(domain: domain)
+        #expect(Set(found.map(\.id)) == [loaded.id, medium.id])
+        #expect(found.first { $0.id == medium.id }?.domain.reasoningLevel == "medium")
+    }
+
     @Test func memoryLRUEvictsOldestUnbackedSnapshot() async throws {
         let store = try ServerPromptStateStore(
             configuration: ServerPromptCacheStorageConfiguration(
@@ -169,10 +203,12 @@ struct ServerPromptStateStoreTests {
         #expect(!store.persistsToDisk)
     }
 
-    private func makeEntry(tokens: [Int32]) -> ServerPromptCacheEntry {
+    private func makeEntry(
+        tokens: [Int32], domain: ServerPromptCacheDomain? = nil
+    ) -> ServerPromptCacheEntry {
         ServerPromptCacheEntry(
             id: UUID(),
-            domain: domain,
+            domain: domain ?? self.domain,
             inputMessages: [GFTokenizer.Message(role: .user, content: "prompt")],
             tools: [],
             assistantTurn: CachedAssistantTurn(

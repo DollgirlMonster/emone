@@ -323,11 +323,15 @@ public func runRawCompletion(
                 position = boundary
                 // Best-effort: a checkpoint that cannot be captured (or is over
                 // the caller's ceiling) only means a later request re-prefills
-                // that span. The prefill itself already succeeded.
-                if let snapshot = try? capturing.captureInferenceState(
-                    maximumBytes: captureMaxBytes)
-                {
+                // that span. The prefill itself already succeeded. Logged, so
+                // a frontier that never stores anything says why.
+                do {
+                    let snapshot = try capturing.captureInferenceState(
+                        maximumBytes: captureMaxBytes)
                     onCapture(boundary, snapshot)
+                } catch {
+                    let line = frontierCaptureSkippedLine(position: boundary, error: error)
+                    FileHandle.standardError.write(Data(line.utf8))
                 }
             }
         }
@@ -811,4 +815,16 @@ func capturePositions(
         }
     }
     return kept
+}
+
+/// The line a skipped frontier capture logs. Over the ceiling is the common
+/// case past a long context: the deepest rung of the ladder is the largest
+/// state, and the shallower rungs below it may still fit.
+func frontierCaptureSkippedLine(position: Int, error: any Error) -> String {
+    if case InferenceStateSnapshotError.exceedsLimit(let bytes, let limit) = error {
+        return "Emone prompt_cache frontier_skipped reason=over_cap tokens=\(position) "
+            + "state_bytes=\(bytes) limit_bytes=\(limit)\n"
+    }
+    return "Emone prompt_cache frontier_skipped reason=capture_failed tokens=\(position) "
+        + "error=\(error)\n"
 }

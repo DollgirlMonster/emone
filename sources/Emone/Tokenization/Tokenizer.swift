@@ -899,6 +899,44 @@ public struct GFTokenizer: @unchecked Sendable {
     /// is *before* it, and most bundled templates then drop its thinking; so
     /// the head is cut from a render that also ends in a user query, at that
     /// query's `<|im_start|>`.
+    /// The bridge from a cached text turn to the user turns that follow it,
+    /// for a tokenizer that renders through its bundled template
+    /// (`rendersWithTemplate`): the turn's closing `<|im_end|>` onward, ending
+    /// on the generation prompt.
+    ///
+    /// The tail cannot be rendered on its own there. Qwen 4's template opens
+    /// every render with its "Reasoning effort is set to ..." system block, so
+    /// `applyChatTemplate(continuation)` put a second system block in the
+    /// middle of the conversation: a prompt the client never sent, resumed as
+    /// a cache hit. Rendered here against a stand-in turn instead, exactly as
+    /// `encodeToolResultContinuation` renders tool results, so the opening
+    /// block is in both renders and cancels out.
+    public func encodeTextContinuation(
+        assistant: Message,
+        continuation: [Message]
+    ) throws -> [Int32] {
+        guard !continuation.isEmpty else {
+            throw GFTokenizerError.invalidChatTemplate("text continuation needs a turn")
+        }
+        let anchor = [
+            Message(role: .user, content: "."),
+            Message(role: .assistant, content: assistant.content ?? ""),
+        ]
+        let head = try renderTemplate(
+            messages: anchor, tools: [], addGenerationPrompt: false,
+            reasoningField: rendersWithTemplate)
+        let full = try renderTemplate(
+            messages: anchor + continuation, tools: [], addGenerationPrompt: true,
+            reasoningField: rendersWithTemplate)
+        guard head.count >= 2, full.count > head.count, full.starts(with: head),
+            head[head.count - 2] == endOfTurnID
+        else {
+            throw GFTokenizerError.invalidChatTemplate(
+                "the continuation does not extend the assistant turn's render")
+        }
+        return Array(full[(head.count - 2)...])
+    }
+
     public func encodeToolResultContinuation(
         cachedMessages: [Message],
         assistant: Message,

@@ -268,4 +268,38 @@ public struct RequestReasoning: Sendable, Equatable {
     /// Whether a session loaded at `loaded` can serve this request without
     /// resolving a different tokenizer.
     public func matches(_ loaded: RequestReasoning) -> Bool { self == loaded }
+
+    /// What a session loaded with these settings actually renders at, with
+    /// the family's default effort written out.
+    ///
+    /// Every request names its effort: with no reasoning field it carries
+    /// `ServerReasoningProfile.effectiveEffort`, the family default. A session
+    /// loaded with `--thinking on` and no effort used to keep `effort: nil`,
+    /// so on an effort family every request compared unequal to the loaded
+    /// level. The server then took each one for a mid-session reasoning
+    /// switch: it bypassed the prompt cache, published nothing and prefilled
+    /// the whole conversation every turn (Qwen 4 under the launcher's
+    /// `--thinking on`). Loading at the written-out level makes the default
+    /// request equal to the session, and makes the session's own tokenizer
+    /// render that level rather than the template's private default -- which
+    /// for Qwen 4 is `high`, not the family's `xhigh`.
+    ///
+    /// Binary families, thinking off and an unknown family keep the settings
+    /// as given.
+    public static func loaded(
+        family: ModelFamily?,
+        thinkingMode: ModelThinkingMode,
+        effort: ModelReasoningEffort?
+    ) -> RequestReasoning {
+        let effective =
+            family?.effectiveReasoningEffort(thinkingMode: thinkingMode, effort: effort)
+            ?? effort
+        return RequestReasoning(thinkingMode: thinkingMode, effort: effective)
+    }
+
+    /// Short form for log lines: `off`, `on`, or the effort level.
+    public var logLabel: String {
+        guard thinkingMode.isEnabled else { return "off" }
+        return effort?.rawValue ?? "on"
+    }
 }
