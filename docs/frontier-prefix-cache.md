@@ -75,9 +75,11 @@ whole context each turn shows why in its log:
 
 - `prompt_cache frontier=off reason=no_disk_tier|EMONE_FRONTIER_CACHE`, once
   per session: no checkpoints are placed or restored.
-- `prompt_cache reasoning_level=X loaded=Y cached_separately=true`, once per
-  level per load (multi-prefix): requests at level `X` are cached under their
-  own level, beside the loaded one.
+- `prompt_cache reasoning_level=X rendered=R loaded=Y cached_separately=true`,
+  once per level per load (multi-prefix): requests at level `X` are cached
+  under the level the template rendered (`R`), beside the loaded one. `R` is
+  `default` when the template rejects `X` and applies its own effort, as
+  Qwen 4's does for medium (it renders high).
 - `prompt_cache bypass reason=reasoning_level requested=X loaded=Y
   prefill_tokens=N` (single-prefix only): the request asked for another
   reasoning level than the session loaded, so nothing is matched or published
@@ -126,6 +128,18 @@ loaded level's entries are untouched. A reload (idle unload, restart) brings
 back the entries of every level of the same model. Frontier checkpoints match
 by exact token prefix, so they are shared across levels where the renders
 agree. Single-prefix, which has only the live KV, still bypasses and clears.
+
+### An effort the template rejects renders at the template's default
+
+One family can ship templates with different effort sets. Qwen3.8-Flash-Next's
+accepts low, medium and xhigh; Qwen 4's accepts xhigh, high, low and off and
+raises on anything else. The tokenizer used to pass the requested effort
+straight through, so on Qwen 4 every medium request failed with a 500
+(`Jinja.TemplateException ... Unexpected reasoning effort medium`). The
+tokenizer now probes the template at load: an effort it accepts is passed
+through, one it rejects is left out so the template applies its own default
+(high on Qwen 4), and the cache domain is keyed on what rendered, not on what
+was asked.
 
 ## 2. `--prompt-cache-memory-ttl-seconds <n>`
 

@@ -131,6 +131,14 @@ public struct GFTokenizer: @unchecked Sendable {
     /// template's own default. Cleared when thinking is off because every
     /// supported template ignores effort without thinking.
     public let reasoningEffort: ModelReasoningEffort?
+    /// The `reasoning_effort` the bundled template is actually given: the
+    /// requested effort when the template accepts it, else nil, which selects
+    /// the template's own default. One family can ship templates with
+    /// different effort sets: Qwen3.8-Flash-Next accepts low, medium and xhigh,
+    /// Qwen 4 (same family) accepts xhigh, high, low and off and raises on
+    /// medium. Without this, a medium request on Qwen 4 failed every render
+    /// that goes through the template (tool chats, the frontier anchor).
+    public let renderedReasoningEffort: String?
     /// The instruction the bundled template injects at the head of the system
     /// block for the active thinking/effort context (Qwen3.8-style templates
     /// inject an effort sentence; binary templates inject nothing). Derived
@@ -314,10 +322,14 @@ public struct GFTokenizer: @unchecked Sendable {
         // an off-mode tokenizer stores none rather than an inert value.
         let activeEffort = thinkingMode.isEnabled ? reasoningEffort : nil
         self.reasoningEffort = activeEffort
+        let template = chatTemplateOverride.map { ChatTemplateArgument.literal($0) }
+        let renderedEffort = Self.acceptedTemplateEffort(
+            tokenizer, template: template, thinkingEnabled: thinkingMode.isEnabled,
+            requested: activeEffort)
+        self.renderedReasoningEffort = renderedEffort
         let context = Self.templateContext(
             thinkingEnabled: thinkingMode.isEnabled,
-            reasoningEffort: activeEffort)
-        let template = chatTemplateOverride.map { ChatTemplateArgument.literal($0) }
+            templateEffort: renderedEffort)
         self.generationSuffix = Self.deriveGenerationSuffix(
             tokenizer, template: template, thinkingEnabled: thinkingMode.isEnabled,
             context: context)
@@ -350,11 +362,11 @@ public struct GFTokenizer: @unchecked Sendable {
     /// absent key selects the template's own default level).
     private static func templateContext(
         thinkingEnabled: Bool,
-        reasoningEffort: ModelReasoningEffort?
+        templateEffort: String?
     ) -> [String: any Sendable] {
         var context: [String: any Sendable] = ["enable_thinking": thinkingEnabled]
-        if let reasoningEffort {
-            context["reasoning_effort"] = reasoningEffort.rawValue
+        if let templateEffort {
+            context["reasoning_effort"] = templateEffort
         }
         return context
     }
@@ -362,7 +374,37 @@ public struct GFTokenizer: @unchecked Sendable {
     private var templateContext: [String: any Sendable] {
         Self.templateContext(
             thinkingEnabled: thinkingMode.isEnabled,
-            reasoningEffort: reasoningEffort)
+            templateEffort: renderedReasoningEffort)
+    }
+
+    /// The effort value to hand the bundled template: the requested one when
+    /// a probe render accepts it, else nil (the template's own default) when
+    /// that renders, else the requested one unchanged, so a template that
+    /// rejects both still fails loudly rather than silently. A tokenizer with
+    /// no template renders manually and keeps the requested value.
+    private static func acceptedTemplateEffort(
+        _ tokenizer: any Tokenizer,
+        template: ChatTemplateArgument?,
+        thinkingEnabled: Bool,
+        requested: ModelReasoningEffort?
+    ) -> String? {
+        guard let requested else { return nil }
+        guard tokenizer.hasChatTemplate else { return requested.rawValue }
+        let probe: [Tokenizers.Message] = [["role": "user", "content": ""]]
+        func renders(_ effort: String?) -> Bool {
+            let rendered = try? tokenizer.applyChatTemplate(
+                messages: probe,
+                chatTemplate: template,
+                addGenerationPrompt: true,
+                truncation: false,
+                maxLength: nil,
+                tools: [],
+                additionalContext: templateContext(
+                    thinkingEnabled: thinkingEnabled, templateEffort: effort))
+            return rendered != nil
+        }
+        if renders(requested.rawValue) { return requested.rawValue }
+        return renders(nil) ? nil : requested.rawValue
     }
 
     private struct ResolvedSpecialTokens {
