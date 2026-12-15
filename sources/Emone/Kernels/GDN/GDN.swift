@@ -30,20 +30,53 @@ final class GDN {
     /// `gdn_delta_step_rows<ROWS, Dk / 32>` by ROWS (2, 4): the sequential
     /// prefill recurrence with ROWS value rows a simdgroup, the same bits.
     private let deltaRowsPSOs: [Int: MTLComputePipelineState]
-    /// Value rows a simdgroup carries in the sequential prefill recurrence
-    /// (`EMONE_GDN_STEP_ROWS`, 1 = `gdn_delta_step_prefill`, 2 or 4 =
-    /// `gdn_delta_step_rows`); tests set it. A count without a pipeline, or
+    /// Value rows a simdgroup carries in a verify block's (`stepwise`)
+    /// sequential recurrence: 1 = `gdn_delta_step_prefill`, 2 or 4 =
+    /// `gdn_delta_step_rows`; tests set it. A count without a pipeline, or
     /// one that does not divide `valueHeadDim / 4`, takes the one-row kernel.
+    /// Other sequential prefill takes `prefillRowsPerSimd`.
     var stepRowsPerSimd = GDN.stepRowsDefault
-    static let stepRowsDefault: Int =
-        ProcessInfo.processInfo.environment["EMONE_GDN_STEP_ROWS"]
-        .flatMap { Int($0) }.flatMap { [1, 2, 4].contains($0) ? $0 : nil } ?? 1
-    /// The value rows a simdgroup actually carries: `stepRowsPerSimd` when
-    /// its pipeline exists and it divides `valueHeadDim / 4`, else 1.
-    var stepRowsInUse: Int {
-        let rows = stepRowsPerSimd
-        return deltaRowsPSOs[rows] != nil && config.valueHeadDim % (4 * rows) == 0 ? rows : 1
+    /// `EMONE_GDN_STEP_ROWS=1|2|4`; unset, 4. Measured (M1 Max, c2948bd,
+    /// usual prompts, every answer identical): the recurrence of a 16-row
+    /// verify block 8.22 -> 3.22 GPU ms at four rows a simdgroup (2 rows:
+    /// 1.63 -> 0.78), a verify pass 34.5 -> 30.6 ms, speedup 1.26 -> 1.32x
+    /// (two rows a simdgroup 1.335x, the same within noise).
+    static let stepRowsDefault = rowsSetting("EMONE_GDN_STEP_ROWS", default: 4)
+    /// Value rows a simdgroup carries in plain decode's recurrence: 1 =
+    /// `gdn_delta_step_decode`, 2 or 4 = `gdn_delta_step_rows` over one token,
+    /// whose arithmetic is decode's operation for operation, so the output
+    /// and state are its bits (`GDNRowsKernelTests`); tests set it.
+    var decodeRowsPerSimd = GDN.decodeRowsDefault
+    /// `EMONE_GDN_DECODE_ROWS=1|2|4`; unset, 4. Measured (M1 Max, three
+    /// interleaved rounds, four greedy prompts of 256 tokens, every output
+    /// identical to one row): Qwen 3.6 4-bit 64.6 -> 66.1 tok/s median (+2.3%),
+    /// Qwen 4 4-bit 38.8 -> 39.0 (within noise).
+    static let decodeRowsDefault = rowsSetting("EMONE_GDN_DECODE_ROWS", default: 4)
+    /// Value rows a simdgroup carries in prefill's sequential recurrence when
+    /// it is not a verify block: a GDN without the chunked kernel, and a chunk
+    /// that snapshots the state after its first token. 1 =
+    /// `gdn_delta_step_prefill`, 2 or 4 = `gdn_delta_step_rows`, the same
+    /// bits (`GDNRowsKernelTests`); tests set it.
+    var prefillRowsPerSimd = GDN.prefillRowsDefault
+    /// `EMONE_GDN_PREFILL_ROWS=1|2|4`; unset, 4. Measured (M1 Max, three
+    /// interleaved rounds, a 7,899-token prompt, the same first token): Qwen
+    /// 3.5 0.8B 8-bit, which has no chunked kernel, 57.7 -> 52.2 s median
+    /// (-9.5%); Qwen 3.6 4-bit forced sequential 13.2 -> 10.8 s, against 10.5 s
+    /// on its chunked kernel, so the chunked rows keep the chunked kernel.
+    static let prefillRowsDefault = rowsSetting("EMONE_GDN_PREFILL_ROWS", default: 4)
+
+    private static func rowsSetting(_ name: String, default fallback: Int) -> Int {
+        ProcessInfo.processInfo.environment[name]
+            .flatMap { Int($0) }.flatMap { [1, 2, 4].contains($0) ? $0 : nil } ?? fallback
     }
+    /// The value rows a simdgroup actually carries when `rows` are asked
+    /// for: `rows` when its pipeline exists and it divides `valueHeadDim / 4`,
+    /// else 1.
+    func rowsInUse(_ rows: Int) -> Int {
+        deltaRowsPSOs[rows] != nil && config.valueHeadDim % (4 * rows) == 0 ? rows : 1
+    }
+    /// `rowsInUse(stepRowsPerSimd)`: a verify block's.
+    var stepRowsInUse: Int { rowsInUse(stepRowsPerSimd) }
     /// The chunked (WY-form) prefill recurrence, when the shape has a
     /// variant (`keyHeadDim` 32, 64 or 128; `valueHeadDim` a multiple of 32)
     /// and the profile turns it on (`ModelProfile.prefillGDNChunked`). It sums
@@ -397,7 +430,11 @@ final class GDN {
         guard let encoder = commandBuffer.timedComputeEncoder() else {
             throw MetalError.commandEncoderFailed
         }
-        encoder.setComputePipelineState(deltaDecodePSO)
+        // `gdn_delta_step_rows` over one token when decode carries several
+        // value rows a simdgroup: decode's arithmetic, a quarter of the waves.
+        let rowsPerSimd = rowsInUse(decodeRowsPerSimd)
+        encoder.setComputePipelineState(
+            rowsPerSimd > 1 ? deltaRowsPSOs[rowsPerSimd] ?? deltaDecodePSO : deltaDecodePSO)
         encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
         encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
         encoder.setBuffer(bProj, offset: bProjOffset, index: 2)
@@ -406,13 +443,47 @@ final class GDN {
         encoder.setBuffer(state, offset: stateOffset, index: 5)
         encoder.setBuffer(y, offset: yOffset, index: 6)
         setHeadDims(encoder, startingAt: 7)
+        if rowsPerSimd > 1 {
+            setSequentialArguments(
+                encoder, rows: 1, state: state, stateOffset: stateOffset,
+                checkpointState: nil, checkpointStateOffset: 0, checkpointRows: 1)
+        }
         encoder.dispatchThreadgroups(
             MTLSize(
                 width: config.numVHeads,
-                height: config.valueHeadDim / 4,
+                height: config.valueHeadDim / (4 * rowsPerSimd),
                 depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
         encoder.releaseEncoder()
+    }
+
+    /// Buffers 11 ... 16 of the sequential recurrence kernels
+    /// (`gdn_delta_step_prefill`, `gdn_delta_step_rows`): the row count and
+    /// stride, and the checkpoint after rows 0 ..< `checkpointRows`, each a
+    /// whole [Hv, Dv, Dk] state apart, when `checkpointState` is given.
+    private func setSequentialArguments(
+        _ encoder: MTLComputeCommandEncoder, rows: Int,
+        state: MTLBuffer, stateOffset: Int,
+        checkpointState: MTLBuffer?, checkpointStateOffset: Int, checkpointRows: Int
+    ) {
+        var rowCount = UInt32(rows)
+        var rowStride = UInt32(config.qkvDim)
+        encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 11)
+        encoder.setBytes(&rowStride, length: MemoryLayout<UInt32>.size, index: 12)
+        // The disabled-checkpoint path binds `state` again, so it must use the
+        // same slot offset; binding offset 0 there would read another slot.
+        if let checkpointState {
+            encoder.setBuffer(checkpointState, offset: checkpointStateOffset, index: 13)
+        } else {
+            encoder.setBuffer(state, offset: stateOffset, index: 13)
+        }
+        var checkpointEnabled = checkpointState != nil
+        encoder.setBytes(&checkpointEnabled, length: MemoryLayout<Bool>.size, index: 14)
+        var checkpointRowCount = UInt32(checkpointState == nil ? 0 : checkpointRows)
+        var checkpointStride = UInt32(
+            config.numVHeads * config.valueHeadDim * config.keyHeadDim)
+        encoder.setBytes(&checkpointRowCount, length: MemoryLayout<UInt32>.size, index: 15)
+        encoder.setBytes(&checkpointStride, length: MemoryLayout<UInt32>.size, index: 16)
     }
 
     /// Prefill: the recurrence runs over `rows` inside the kernel; state
@@ -459,7 +530,7 @@ final class GDN {
             encoder.releaseEncoder()
             return
         }
-        let rowsPerSimd = stepRowsInUse
+        let rowsPerSimd = rowsInUse(stepwise ? stepRowsPerSimd : prefillRowsPerSimd)
         encoder.setComputePipelineState(deltaRowsPSOs[rowsPerSimd] ?? deltaPrefillPSO)
         encoder.setBuffer(convOut, offset: convOutOffset, index: 0)
         encoder.setBuffer(aProj, offset: aProjOffset, index: 1)
@@ -469,26 +540,11 @@ final class GDN {
         encoder.setBuffer(state, offset: stateOffset, index: 5)
         encoder.setBuffer(y, offset: yOffset, index: 6)
         setHeadDims(encoder, startingAt: 7)
-        var rowCount = UInt32(rows)
-        var rowStride = UInt32(config.qkvDim)
-        encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.size, index: 11)
-        encoder.setBytes(&rowStride, length: MemoryLayout<UInt32>.size, index: 12)
-        // The disabled-checkpoint path binds `state` again, so it must use the
-        // same slot offset; binding offset 0 there would read another slot.
-        if let checkpointState {
-            encoder.setBuffer(checkpointState, offset: checkpointStateOffset, index: 13)
-        } else {
-            encoder.setBuffer(state, offset: stateOffset, index: 13)
-        }
-        var checkpointEnabled = checkpointState != nil
-        encoder.setBytes(&checkpointEnabled, length: MemoryLayout<Bool>.size, index: 14)
-        // `checkpointRows` states after rows 0 ..< checkpointRows, each a whole
-        // [Hv, Dv, Dk] state apart (the MTP pair keeps only row 0).
-        var checkpointRowCount = UInt32(checkpointState == nil ? 0 : checkpointRows)
-        var checkpointStride = UInt32(
-            config.numVHeads * config.valueHeadDim * config.keyHeadDim)
-        encoder.setBytes(&checkpointRowCount, length: MemoryLayout<UInt32>.size, index: 15)
-        encoder.setBytes(&checkpointStride, length: MemoryLayout<UInt32>.size, index: 16)
+        // The MTP pair keeps only row 0's state; a verify block all but the last.
+        setSequentialArguments(
+            encoder, rows: rows, state: state, stateOffset: stateOffset,
+            checkpointState: checkpointState, checkpointStateOffset: checkpointStateOffset,
+            checkpointRows: checkpointRows)
         encoder.dispatchThreadgroups(
             MTLSize(
                 width: config.numVHeads,

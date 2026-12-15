@@ -1236,9 +1236,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// `EMONE_VERIFY_ROWS_STREAM=<n>` from n rows, `=0` never). The GDN
     /// conv and recurrence and full attention take decode's arithmetic too
     /// (`encodeLinearAttentionPrefill`, `encodeVerifyRowsAttention`; the
-    /// recurrence carries `EMONE_GDN_STEP_ROWS` value rows a simdgroup,
-    /// `GDN.stepRowsDefault`), so the block's last row is the bits R decode
-    /// steps produce (`EMONE_FASTPATH_EXACT=1` checks it end to end).
+    /// recurrence carries four value rows a simdgroup, `GDN.stepRowsDefault`;
+    /// `EMONE_GDN_STEP_ROWS=1` for one), so the block's last row is the bits
+    /// R decode steps produce (`EMONE_FASTPATH_EXACT=1` checks it end to end).
     static let verifyRows =
         ProcessInfo.processInfo.environment["EMONE_VERIFY_ROWS"] == "1"
     /// The verify kernels' settings, for a run's header or load line:
