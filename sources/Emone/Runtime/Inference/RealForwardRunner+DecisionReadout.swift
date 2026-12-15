@@ -92,12 +92,25 @@ public final class DecisionBranchPoint: @unchecked Sendable {
     let runnerID: ObjectIdentifier
     let states: [MTLBuffer?]
     let tails: [MTLBuffer?]
+    /// The sparse indexer's pooled block at `position`, per layer
+    /// (`QSAIndexer.branchTail`); empty without an indexer.
+    let qsaTail: [Int: Data]
+    /// The n-gram block's carried window and hashed token context; nil
+    /// without one.
+    let pleWindow: Data?
+    let pleContext: [Int32]
 
-    init(position: Int, runnerID: ObjectIdentifier, states: [MTLBuffer?], tails: [MTLBuffer?]) {
+    init(
+        position: Int, runnerID: ObjectIdentifier, states: [MTLBuffer?], tails: [MTLBuffer?],
+        qsaTail: [Int: Data] = [:], pleWindow: Data? = nil, pleContext: [Int32] = []
+    ) {
         self.position = position
         self.runnerID = runnerID
         self.states = states
         self.tails = tails
+        self.qsaTail = qsaTail
+        self.pleWindow = pleWindow
+        self.pleContext = pleContext
     }
 }
 
@@ -113,17 +126,30 @@ public enum DecisionReadoutError: Error, CustomStringConvertible, Equatable {
 }
 
 extension RealForwardRunner {
-    /// Why this runner cannot serve a decision readout; nil when it can. The
-    /// branch point covers KV and Gated-DeltaNet state only, so any other
-    /// per-sequence state (PLE window, QSA indexer, the ANE's shadow tokens)
-    /// would silently desync on a rewind.
+    /// Diagnostic only, never exact: `EMONE_DIAG_BRANCH_SKIP_EXTRAS=1` makes a
+    /// restore put back K/V and the GDN state but not the indexer tail or the
+    /// n-gram window, the negative control for `EmoneCLI branch-check`.
+    public static let diagnosticBranchSkipExtras =
+        ProcessInfo.processInfo.environment["EMONE_DIAG_BRANCH_SKIP_EXTRAS"] == "1"
+
+    /// Why this runner cannot take a branch point; nil when it can. A branch
+    /// point carries every per-sequence state the inference-state snapshot
+    /// does (`captureInferenceState`): K/V by rewind, the Gated-DeltaNet state
+    /// and conv tails, the sparse indexer's partial pooled block, and the
+    /// n-gram block's window and context. Anything else (the ANE's shadow
+    /// tokens) would silently desync on a rewind, so it is refused.
+    public var branchPointRefusal: String? {
+        if slots != 1 { return "a branch point needs a single-slot runner" }
+        if kv == nil { return "a branch point needs a KV cache" }
+        if anePrefill != nil { return "a branch point cannot rewind ANE prefill state" }
+        return nil
+    }
+
+    /// Why this runner cannot serve a decision readout; nil when it can: a
+    /// branch point, and one residual stream to read rows from.
     public var decisionReadoutRefusal: String? {
-        if slots != 1 { return "decision readout needs a single-slot runner" }
-        if kv == nil { return "decision readout needs a KV cache" }
+        if let refusal = branchPointRefusal { return refusal }
         if residualStreamCount != 1 { return "decision readout reads one residual stream" }
-        if pleBlock != nil { return "decision readout cannot branch a PLE window" }
-        if qsaIndexer != nil { return "decision readout cannot branch a QSA indexer" }
-        if anePrefill != nil { return "decision readout cannot branch ANE prefill state" }
         return nil
     }
 
@@ -290,7 +316,7 @@ extension RealForwardRunner {
     /// Records the current end of the sequence as a point to return to. The
     /// copy is a GPU blit, awaited here so the point is complete when returned.
     public func makeDecisionBranchPoint() async throws -> DecisionBranchPoint {
-        if let refusal = decisionReadoutRefusal { throw DecisionReadoutError.unsupported(refusal) }
+        if let refusal = branchPointRefusal { throw DecisionReadoutError.unsupported(refusal) }
         try await forwardStepGate.acquire()
         do {
             let point = try encodeBranchCopy(saving: true, into: nil)
@@ -314,6 +340,13 @@ extension RealForwardRunner {
             guard let kv else { throw DecisionReadoutError.unsupported("no KV cache") }
             _ = try encodeBranchCopy(saving: false, into: point)
             try kv.rewind(slot: 0, to: point.position)
+            if !Self.diagnosticBranchSkipExtras {
+                qsaIndexer?.restoreBranchTail(point.qsaTail, position: point.position)
+                if let pleBlock, let window = point.pleWindow {
+                    try pleBlock.restoreWindow(window)
+                    pleContext = point.pleContext
+                }
+            }
             resetTransientState()
             await forwardStepGate.release()
         } catch {
@@ -373,9 +406,15 @@ extension RealForwardRunner {
         blit.endEncoding()
         cb.commitEncoded()
         try waitForCompletion(cb)
-        return existing
-            ?? DecisionBranchPoint(
-                position: kv.position(slot: 0), runnerID: ObjectIdentifier(self),
-                states: states, tails: tails)
+        if let existing { return existing }
+        // The CPU-visible pieces, read after the blit's wait, so after every
+        // earlier command buffer on the queue has completed.
+        let position = kv.position(slot: 0)
+        return DecisionBranchPoint(
+            position: position, runnerID: ObjectIdentifier(self),
+            states: states, tails: tails,
+            qsaTail: qsaIndexer?.branchTail(position: position) ?? [:],
+            pleWindow: pleBlock?.windowData(),
+            pleContext: pleBlock == nil ? [] : pleContext)
     }
 }

@@ -180,6 +180,19 @@ final class PLEBlock {
             xpad[xpadIndex].contents().assumingMemoryBound(to: UInt8.self), count: windowBytes)
     }
 
+    /// The carried window as it stands, for a branch point.
+    func windowData() -> Data {
+        Data(bytes: xpad[xpadIndex].contents(), count: windowBytes)
+    }
+
+    /// Puts back a window `windowData()` returned.
+    func restoreWindow(_ window: Data) throws {
+        try window.withUnsafeBytes { raw in
+            var offset = 0
+            try restoreWindow(from: raw, offset: &offset)
+        }
+    }
+
     /// Replaces the carried window with a snapshot's.
     func restoreWindow(from bytes: UnsafeRawBufferPointer, offset: inout Int) throws {
         guard offset + windowBytes <= bytes.count, let base = bytes.baseAddress else {

@@ -250,6 +250,47 @@ final class QSAIndexer {
         }
     }
 
+    /// A branch point's share of the indexer at `position`: the pooled block
+    /// that holds `position`, per layer. Raw keys and earlier blocks are only
+    /// ever written past the point, so a rewind needs nothing else; this block
+    /// is the one a branch's keys pool into while it is still partial. Read
+    /// only after the command buffers that wrote it have completed.
+    func branchTail(position: Int) -> [Int: Data] {
+        let bytes = headDim * MemoryLayout<Float16>.stride
+        let offset = position / compressRatio * bytes
+        var tail: [Int: Data] = [:]
+        for (layer, pool) in pooled {
+            // Every layer in use is listed, so a restore can tell one first
+            // used by the branch; a block past the buffer (never, at a valid
+            // position) is listed empty.
+            tail[layer] =
+                offset + bytes <= pool.length
+                ? Data(bytes: pool.contents().advanced(by: offset), count: bytes) : Data()
+        }
+        return tail
+    }
+
+    /// Puts back what `branchTail(position:)` saved. A layer first used after
+    /// the point is dropped: everything it holds was written by the branch,
+    /// and a later first use allocates it afresh, as after `reset()`.
+    func restoreBranchTail(_ tail: [Int: Data], position: Int) {
+        let bytes = headDim * MemoryLayout<Float16>.stride
+        let offset = position / compressRatio * bytes
+        for layer in Array(pooled.keys) where tail[layer] == nil {
+            rawKeys[layer] = nil
+            pooled[layer] = nil
+        }
+        for (layer, block) in tail {
+            guard let pool = pooled[layer], block.count == bytes, offset + bytes <= pool.length
+            else { continue }
+            block.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(pool.contents().advanced(by: offset), base, bytes)
+                }
+            }
+        }
+    }
+
     /// Replaces all indexer state with a snapshot's. Throws on a layout that
     /// does not fit this indexer; the caller resets the runner on any throw.
     func restoreSnapshot(
