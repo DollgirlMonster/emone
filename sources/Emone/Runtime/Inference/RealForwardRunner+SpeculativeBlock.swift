@@ -428,6 +428,16 @@ extension RealForwardRunner {
         samplingVocab: Int, logitSoftcap: Float
     ) throws -> SpeculativeBlockSession {
         if let refusal = decisionReadoutRefusal { throw SpeculativeBlockError.unsupported(refusal) }
+        // A speculative block keeps a prefix of its rows, which the branch
+        // point's PLE window and indexer tail do not cover (they restore the
+        // whole block's start, not row r); refused until the block commits
+        // them per row.
+        if pleBlock != nil {
+            throw SpeculativeBlockError.unsupported("cannot keep a PLE window per row")
+        }
+        if qsaIndexer != nil {
+            throw SpeculativeBlockError.unsupported("cannot keep a QSA indexer per row")
+        }
         guard Self.verifyRows else {
             throw SpeculativeBlockError.unsupported(
                 "needs EMONE_VERIFY_ROWS=1 (verify on decode's arithmetic)")
